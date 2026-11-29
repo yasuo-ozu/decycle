@@ -3,6 +3,16 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A trait that `decycle::check` rejects is still announced. The check reports with `abort!`, which
+  made the call that answers announce's attribute query output only the error, so the trait and its
+  trampoline were never emitted and a `#[decycle] use` of the trait had nothing to expand (it
+  reported nothing, or an unresolved import, depending on rustc). The check now sets the forwarded
+  query as the dummy of the expansion, so that the use reports its own error next to the check's.
+
 ## [0.8.0] — 2026-11-30
 
 ### Changed

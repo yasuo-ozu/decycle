@@ -310,7 +310,13 @@ pub fn __finalize(input: TokenStream) -> TokenStream {
 #[proc_macro_error]
 #[proc_macro]
 pub fn check(input: TokenStream) -> TokenStream {
-    announce::check::checker(input.into(), &[], |c| {
+    let input: proc_macro2::TokenStream = input.into();
+    // An `abort!` in the check must not lose announce's query: with the query as the dummy, the
+    // item and its trampoline are still emitted, next to the errors.
+    if let Ok(query) = parse2::<announce::format::Input>(input.clone()) {
+        set_dummy(query.answer(&[]));
+    }
+    announce::check::checker(input, &[], |c| {
         let structural = parse_check_args(&c.args)?;
         match &c.item {
             Item::Trait(item_trait) => {

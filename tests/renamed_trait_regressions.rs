@@ -9,17 +9,17 @@
 #![allow(dead_code)]
 
 pub mod d {
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub trait Walk {
         fn walk(&self, depth: usize) -> usize;
     }
 
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub trait X {
         fn x(&self, depth: usize) -> usize;
     }
 
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub trait Y {
         fn y(&self, depth: usize) -> usize;
     }

@@ -8,7 +8,7 @@ pub mod real {
 }
 
 pub mod stand {
-    #[decycle::announce::announce(crate = ::decycle::announce, mock = crate::real::Size)]
+    #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::real::Size)]
     pub trait Sz {
         fn size(&self) -> usize;
     }

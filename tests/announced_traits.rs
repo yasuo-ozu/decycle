@@ -45,7 +45,7 @@ fn absolute_type_across_crates() {
 mod same_crate_types {
     pub struct MyTy(pub usize);
 
-    #[decycle::announce::announce(crate = ::decycle::announce, allow_std_prelude = true, decycle::check)]
+    #[decycle::announce::announce(announce = ::decycle::announce, allow_std_prelude = true, decycle::check)]
     pub trait Produce {
         fn produce(&self) -> crate::same_crate_types::MyTy;
         fn name(&self, bytes: Vec<u8>) -> String;
@@ -71,7 +71,7 @@ fn announced_trait_is_an_ordinary_trait() {
 // `decycle::check(structural)` checks the rules of the structural engine, which accepts a default on
 // a generic parameter (the ranked engine does not; see `tests/ui/check_default_param.rs`). A use site
 // may leave the defaulted argument out.
-#[decycle::announce::announce(crate = ::decycle::announce, decycle::check(structural))]
+#[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
 pub trait Weigh<T = u8> {
     fn weigh(&self, t: T, depth: usize) -> usize;
 }
@@ -117,7 +117,7 @@ fn structural_check_accepts_a_defaulted_parameter() {
 // name by the `as` of the `#[decycle] use`: the module's impls spell `Walk`, and the trait itself is
 // a plain `use` beside it (the two live in different namespaces).
 mod renamed_trampoline {
-    #[decycle::announce::announce(crate = ::decycle::announce, macro_name = WalkMac)]
+    #[decycle::announce::announce(announce = ::decycle::announce, macro_name = WalkMac)]
     pub trait Walk {
         fn walk(&self, depth: usize) -> usize;
     }

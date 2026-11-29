@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 // Local trait that exists only in this crate
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 pub trait LocalTrait {
     fn local_method(&self) -> usize;
 }
@@ -153,7 +153,7 @@ pub fn dollar_crate_helper() -> usize {
     7
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 pub trait DollarCrateDefault {
     fn base(&self) -> usize;
     fn with_helper(&self) -> usize {
@@ -166,7 +166,7 @@ pub trait DollarCrateDefault {
     }
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 pub trait RepetitionDefault {
     fn base2(&self) -> usize;
     fn summed(&self) -> usize {
@@ -191,7 +191,7 @@ pub mod real {
 }
 
 pub mod stand {
-    #[decycle::announce::announce(crate = ::decycle::announce, mock = crate::real::Weigh)]
+    #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::real::Weigh)]
     pub trait Weigh {
         fn weigh(&self, depth: usize) -> usize;
         fn doubled(&self) -> usize {
@@ -204,7 +204,7 @@ pub mod stand {
 // copy names a type of this crate by its absolute path: announce type-checks the mock copy in a
 // hidden module, and the path must resolve at every use site.
 pub mod stand_renamed {
-    #[decycle::announce::announce(crate = ::decycle::announce, mock = crate::real_unit::Measure)]
+    #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::real_unit::Measure)]
     pub trait MeasureStandIn {
         fn measure(&self, depth: usize) -> crate::tys::Unit;
     }
@@ -223,7 +223,7 @@ pub mod tys {
 
 // Validated at its definition by `decycle::check`, and announced with a type of this crate.
 pub mod checked {
-    #[decycle::announce::announce(crate = ::decycle::announce, decycle::check)]
+    #[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
     pub trait FromTys {
         fn unit(&self, depth: usize) -> crate::tys::Unit;
     }

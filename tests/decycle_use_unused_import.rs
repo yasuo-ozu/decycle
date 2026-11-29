@@ -4,7 +4,7 @@
 #![deny(warnings)]
 
 pub mod d {
-    #[decycle::announce::announce(crate = ::decycle::announce, macro_name = WalkMac)]
+    #[decycle::announce::announce(announce = ::decycle::announce, macro_name = WalkMac)]
     pub trait Walk {
         fn walk(&self, depth: usize) -> usize;
     }
@@ -17,7 +17,7 @@ pub mod real {
 }
 
 pub mod stand {
-    #[decycle::announce::announce(crate = ::decycle::announce, mock = crate::real::Size)]
+    #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::real::Size)]
     pub trait Size2 {
         fn size(&self, depth: usize) -> usize;
     }

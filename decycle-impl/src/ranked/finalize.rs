@@ -3100,12 +3100,12 @@ pub struct FinalizeArgs {
 
 impl Parse for FinalizeArgs {
     /// The wire form `__finalize!` receives: an announce trampoline input
-    /// `@announce_format "1" [decycle::__finalize!] ENTRY* REST` (the prefix is the version of
+    /// `@announce_format "2" [decycle::__finalize!] ENTRY* REST` (the prefix is the version of
     /// announce's wire format: optional here, and a different version is an error). Each ENTRY is
     /// one foreign `#[decycle]` trait, newest first; REST is decycle's own header
     /// `"decycle" "VERSION" { traits, } { impls, } LEVEL BOOL [renames] {also_rank}?`.
     fn parse(input: ParseStream) -> Result<Self> {
-        let announce_input: announce::helper::Input = input.parse()?;
+        let announce_input: announce::format::Input = input.parse()?;
         let working_list: Vec<Path> = announce_input.list.0.iter().map(|c| c.path()).collect();
         let rest = announce_input.rest;
         let mut args = syn::parse::Parser::parse2(
@@ -3196,11 +3196,11 @@ fn parse_rest(input: ParseStream) -> Result<FinalizeArgs> {
 impl FinalizeArgs {
     /// The continuation list the trampoline walks: every `#[decycle] use`d trait's announce macro,
     /// then `__finalize` (`working_list`, each as `path!`).
-    pub fn cont_list(&self) -> announce::helper::ContList {
+    pub fn cont_list(&self) -> announce::format::ContList {
         self.working_list
             .iter()
             .cloned()
-            .map(announce::helper::Cont::bang)
+            .map(announce::format::Cont::bang)
             .collect()
     }
 
@@ -4188,13 +4188,23 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
 
 // Traits that reach a `#[decycle] use` site through an announce trampoline: the receiving end. A
 // trait is made available to `#[decycle] use` by announcing it where it is defined
-// (`#[announce(crate = ::decycle::announce)]`, optionally with `mock = path` and `decycle::check`).
+// (`#[announce(announce = ::decycle::announce)]`, optionally with `mock = path` and `decycle::check`).
 
 /// The carried item of one trampoline entry, as a trait. An item that is not a trait is rejected at
 /// the user's `#[decycle] use` (`entry.key`), not at the definition, which may be in another crate.
-fn entry_trait(entry: &announce::helper::Entry) -> ItemTrait {
-    match syn::parse2::<Item>(entry.item.clone()) {
+///
+/// The item is the one a callback emits (`Entry::item_resolved`): the relative types of a trait
+/// announced with a `repeater` are written through it, and the errors of its table are reported.
+fn entry_trait(entry: &announce::format::Entry) -> ItemTrait {
+    match entry.item_resolved() {
         Ok(Item::Trait(t)) => t,
+        Err(errors) if matches!(entry.item(), Ok(Item::Trait(_))) => {
+            for e in errors {
+                proc_macro_error::emit_error!(e.span(), "{}", e);
+            }
+            proc_macro_error::abort_if_dirty();
+            unreachable!()
+        }
         _ => abort!(
             syn::spanned::Spanned::span(&entry.key),
             "#[decycle] use: `{}` is not a trait",
@@ -4216,7 +4226,7 @@ fn entry_trait(entry: &announce::helper::Entry) -> ItemTrait {
 /// last segment, or an alias given by an `as`. Otherwise the module's impls are not the stand-in's,
 /// and that is an error.
 fn carried_name(
-    entry: &announce::helper::Entry,
+    entry: &announce::format::Entry,
     item_ident: &Ident,
     renames: &[(Ident, Ident)],
 ) -> Ident {
@@ -4249,7 +4259,7 @@ fn carried_name(
 /// An entry with a `mock(path)` META also records an absolute `path` (see [`MOCK_ATTR`]) for the
 /// places that name the trait itself.
 pub(crate) fn receive_carried_trait(
-    entry: &announce::helper::Entry,
+    entry: &announce::format::Entry,
     renames: &[(Ident, Ident)],
 ) -> ItemTrait {
     let mut trait_item = entry_trait(entry);

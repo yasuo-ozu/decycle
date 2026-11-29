@@ -12,34 +12,34 @@
 
 use decycle::decycle;
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 trait Compute<T> {
     type Output;
     fn compute(&self, input: T) -> Self::Output;
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 trait Process {
     fn process(&self);
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 trait Validate<T> {
     fn validate(&self, data: T) -> bool;
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 trait Transform<From, To> {
     fn transform(&self, from: From) -> To;
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 trait Cache<K, V> {
     fn get(&self, key: K) -> ::core::option::Option<V>;
     fn put(&self, key: K, value: V);
 }
 
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 trait Serialize<T> {
     fn serialize(&self, data: T) -> ::std::vec::Vec<u8>;
 }

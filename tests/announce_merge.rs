@@ -6,7 +6,7 @@ mod merged {
     // `#[decycle]` first: it expands to `#[announce(.., allow_std_prelude = true)]`, which meets the
     // `#[announce]` below. `Option` and `String` are accepted because the options are OR-ed.
     #[decycle::decycle]
-    #[decycle::announce::announce(crate = ::decycle::announce, decycle::check)]
+    #[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
     pub trait CountA {
         fn count_a(&self) -> usize;
         fn tagged_a(&self, tag: String) -> Option<usize>;
@@ -14,7 +14,7 @@ mod merged {
 
     // `#[announce]` first: it sees `#[decycle]` as an attribute that expands, and the announcement
     // that `#[decycle]` makes is merged into it.
-    #[decycle::announce::announce(crate = ::decycle::announce, decycle::check)]
+    #[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
     #[decycle::decycle]
     pub trait CountB {
         fn count_b(&self) -> usize;
@@ -113,10 +113,10 @@ mod announced_inside {
     pub use crate::merged::CountA;
 
     #[derive(Clone, Debug, PartialEq)]
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub struct Plain(pub u8);
 
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub trait Local {
         fn local(&self) -> u8;
     }

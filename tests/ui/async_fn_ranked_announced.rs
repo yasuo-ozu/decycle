@@ -3,7 +3,7 @@
 //! rejection of the trait's own `async fn` (`async_fn_ranked.rs`) does not apply, and the impl's
 //! `async fn` is what is reported. (Add `decycle::check` to the trait to get the error at its
 //! definition: `check_async_fn.rs`.)
-#[decycle::announce::announce(crate = ::decycle::announce)]
+#[decycle::announce::announce(announce = ::decycle::announce)]
 pub trait Ev {
     async fn ev(&self, depth: u64) -> u64;
 }

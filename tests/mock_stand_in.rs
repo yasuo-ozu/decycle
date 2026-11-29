@@ -97,7 +97,7 @@ mod local {
         fn count(&self, depth: usize) -> usize;
     }
     pub mod stand {
-        #[decycle::announce::announce(crate = ::decycle::announce, mock = crate::local::Count)]
+        #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::local::Count)]
         pub trait Count {
             fn count(&self, depth: usize) -> usize;
         }
@@ -173,7 +173,7 @@ fn announce_std_mock() {
 // by that alias (`use .. as Cnt`), and the impls are matched under it.
 mod local_named {
     pub mod stand {
-        #[decycle::announce::announce(crate = ::decycle::announce, mock = crate::local::Count)]
+        #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::local::Count)]
         pub trait Tally {
             fn count(&self, depth: usize) -> usize;
         }

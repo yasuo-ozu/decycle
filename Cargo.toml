@@ -23,11 +23,11 @@ decycle-macro = { path = "macro", version = "0.7.0" }
 decycle-impl = { path = "decycle-impl", version = "0.7.0", optional = true }
 # Re-exported as `decycle::announce`: a trait outside a `#[decycle] mod` is announced with it, so that
 # other crates can `#[decycle] use` it. Optional so that a crate which announces nothing does not
-# carry it. `default-features = false` leaves out announce's `proc-macro-api` feature (its `helper`,
-# `machinery` and `type_leak`, built on proc-macro2 and syn): `#[announce]` itself needs only `core`,
+# carry it. `default-features = false` leaves out announce's `proc-macro-api` feature (its `format`,
+# `check`, `machinery` and `type_leak`, built on proc-macro2 and syn): `#[announce]` itself needs only `core`,
 # so a `#![no_std]` crate can announce a trait with this dependency. (`decycle-macro` and
 # `decycle-impl` run on the host and take announce with its default features.)
-announce = { version = "0.2.0", optional = true, default-features = false }
+announce = { version = "0.3.0", optional = true, default-features = false }
 
 [features]
 default = ["std", "api", "announce"]
@@ -53,7 +53,7 @@ graph_bridge = { path = "tests/graph_bridge" }
 attrcount = { path = "tests/attrcount" }
 trybuild = "1.0"
 # A plain `#[announce(mock = ..)]` trait (`announce_std::fmt::Display`) used with `#[decycle] use`.
-announce-std = "0.2.0"
+announce-std = "0.3.0"
 [dev-dependencies.syn]
 version = "2.0"
 # `analysis::analyze_module` takes a `syn::ItemMod`, so the reachability test builds one; that is

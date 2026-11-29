@@ -3,6 +3,31 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking: announce 0.3.** `decycle`, `decycle-macro`, `decycle-impl`, the re-export
+  `decycle::announce` and the dev-dependency `announce-std` take 0.3.0. Every call of the trampoline
+  chain now starts with `@announce_format "2"`, which a trampoline made by announce 0.2 does not read:
+  a trait announced by announce 0.2 (or by decycle 0.7, which re-exports it) cannot be `#[decycle]
+  use`d by this version, and the crate that defines it has to move to announce 0.3 too. A
+  `macro_rules!` callback that parses what the trampolines call matches
+  `(@announce_format "2" [$($list:tt)*] ..)`.
+- The option of `#[announce]` that names the announce crate is `announce = path` (it was `crate =
+  path`; announce 0.3 still reads `crate = ..`, as `announce = ..`, but reports an error). So
+  `#[decycle]` on a trait outside a module expands to `#[announce(announce = ::decycle::announce,
+  allow_std_prelude = true)]`, or `announce = PATH::announce` with `decycle = PATH`, and the hint of
+  the removed `mock` option names `announce = ..`.
+- `decycle::check` runs once, while `#[announce]` expands, on the trait as written there: a `#[cfg]`
+  inside the trait is not evaluated yet and the attribute macros below `#[announce]` have not run. It
+  cannot be called by hand any more.
+- `#[decycle] use` accepts a trait announced with a `repeater = ..`. The carried trait is
+  `Entry::item_resolved`: its relative types are written through the repeater, so they name the
+  trait's own types and not the items of the same name in the module, and the errors that the
+  announcement carries (a relative trait path, for example) are reported at the `use`. The MSRV stays
+  1.71 (announce 0.3 needs 1.57).
+
 ## [0.7.0] — 2026-10-18
 
 ### Changed

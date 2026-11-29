@@ -10,7 +10,7 @@
 /// absolutely, as announce requires of every trait path.
 mod prelude_bounds {
     #[decycle::announce::announce(
-        crate = ::decycle::announce,
+        announce = ::decycle::announce,
         allow_std_prelude = true,
         decycle::check
     )]
@@ -76,7 +76,7 @@ mod prelude_bounds {
 mod absolute_types {
     pub struct MyTy(pub usize);
 
-    #[decycle::announce::announce(crate = ::decycle::announce, decycle::check)]
+    #[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
     pub trait Produce {
         /// `crate::absolute_types::MyTy` is the absolute spelling of a type of this module.
         fn produce(&self, depth: u32) -> crate::absolute_types::MyTy;

@@ -12,7 +12,7 @@
 use decycle::decycle;
 
 pub mod x {
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub trait Tr {
         fn f(&self) -> usize;
     }

@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 mod defs {
-    #[decycle::announce::announce(crate = ::decycle::announce)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
     pub trait Gen<T: ::core::clone::Clone> {
         #[cfg(any())]
         fn gone(&self);

@@ -84,13 +84,13 @@ pub mod ranked_bounded {
 
 /// A trait announced with `decycle::check`, in a `no_std` crate. `announce` is built here without its
 /// `proc-macro-api` feature, so this exercises `#[announce]` and the check on a core-only target.
-#[decycle::announce::announce(crate = ::decycle::announce, decycle::check)]
+#[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
 pub trait Announced {
     fn depth(&self) -> u32;
 }
 
 /// The same trait, announced for the structural engine (`decycle::check(structural)`).
-#[decycle::announce::announce(crate = ::decycle::announce, decycle::check(structural))]
+#[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
 pub trait AnnouncedStructural<T = u32> {
     fn depth(&self, t: T) -> u32;
 }

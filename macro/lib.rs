@@ -76,7 +76,7 @@ impl Parse for Args {
                 abort!(
                     kw.span,
                     "`mock` was an option of `#[decycle]` on a trait, which was removed in 0.6";
-                    help = "announce the trait with `#[::decycle::announce::announce(crate = ::decycle::announce, mock = path::to::RealTrait)]`"
+                    help = "announce the trait with `#[::decycle::announce::announce(announce = ::decycle::announce, mock = path::to::RealTrait)]`"
                 )
             } else if input.peek(alter_macro_name) {
                 let kw: alter_macro_name = input.parse()?;
@@ -267,7 +267,7 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
         // `Clone`, ..) stay accepted, as they were before the trait was announced.
         let item = proc_macro2::TokenStream::from(input);
         quote! {
-            #[#decycle_path::announce::announce(crate = #decycle_path::announce, allow_std_prelude = true)]
+            #[#decycle_path::announce::announce(announce = #decycle_path::announce, allow_std_prelude = true)]
             #item
         }
         .into()
@@ -303,12 +303,14 @@ pub fn __finalize(input: TokenStream) -> TokenStream {
 }
 
 /// The implementation of `decycle::check`: validates a trait at its definition (see the docs of
-/// `decycle::check`). Run by `#[announce(.., decycle::check)]` as `check! { (), TRAIT }`, and by
-/// `#[announce(.., decycle::check(structural))]` as `check! { (structural), TRAIT }`.
+/// `decycle::check`). `#[announce(.., decycle::check)]` calls it once, with the attribute query, and
+/// `announce::check::checker` answers the query and runs the check, with the arguments (none, or
+/// `structural`), on the trait as written there (`#[cfg]` inside it is not evaluated yet). It cannot
+/// be called by hand.
 #[proc_macro_error]
 #[proc_macro]
 pub fn check(input: TokenStream) -> TokenStream {
-    announce::helper::check(input.into(), &[], |c| {
+    announce::check::checker(input.into(), &[], |c| {
         let structural = parse_check_args(&c.args)?;
         match &c.item {
             Item::Trait(item_trait) => {

@@ -32,6 +32,7 @@ use syn::{
 mod analyze;
 mod codegen;
 mod collect;
+mod member_bindings;
 mod rho;
 
 pub(crate) use analyze::*;

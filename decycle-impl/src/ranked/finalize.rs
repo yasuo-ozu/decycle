@@ -3298,9 +3298,10 @@ fn decoy_rank_name() -> Ident {
 /// Every solver rules the step impl out for the pair; for `self.base()` the old solver reports
 /// `E0283` on its own, but the next-generation one rules it out through the caller's where-bounds.
 /// With the twin, two impls are left, which every solver reports as `E0283` at the call. A rank
-/// that is pinned (by a where-bound, or the `Self: XxxRanked<..>` bounds decycle emits) is
-/// unaffected: no rank decycle spells, `()` or `(R,)`, unifies with the decoy, and nothing outside
-/// the generated module names it.
+/// that is pinned (by a where-bound, a supertrait, or the `Self: XxxRanked<..>` bounds decycle
+/// emits) is unaffected: no rank decycle spells, `()` or `(R,)`, unifies with the decoy, and
+/// nothing outside the generated module names it. A ranked supertrait holds at the decoy as it does
+/// at the floor, through the supertrait's own twin for the same self type.
 fn decoy_rank() -> Type {
     let decoy = decoy_rank_name();
     parse_quote!(#decoy)

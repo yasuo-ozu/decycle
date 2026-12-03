@@ -78,8 +78,10 @@ as **0.9.0**, not as a 0.8 patch.
   same rank (`EvalRanked<Rank>: BaseRanked<Rank>`), so a subtrait impl's body can call the
   supertrait's methods on `Self` and on cycle members at any depth, chains (`A: B`, `B: C`) and
   several supertraits (`Eval: Base + Other`) included, and generic impls (`impl<T> Eval for Wrap<T>
-  where T: Eval`) get the `T: Base` they need from `T: Eval`. The supertrait's re-entry fns are
-  registered for `Self` in the subtrait's frames, so a recursion past the floor that enters the
+  where T: Eval`) get the `T: Base` they need from `T: Eval`. The supertrait also pins
+  `self.base()` in an `Eval` impl, as a `Self: Base` bound does; with neither, the call is `E0283`
+  (see **Fixed**). The supertrait's re-entry fns are registered for `Self` in the subtrait's
+  frames, so a recursion past the floor that enters the
   supertrait's chain finds them. A supertrait implemented outside the module for some type of the
   subtrait, and one named by a path (`crate::m::Base`, the opt-out), stay the real trait as written:
   the impls work, but a subtrait impl's body can call that supertrait's methods only through its

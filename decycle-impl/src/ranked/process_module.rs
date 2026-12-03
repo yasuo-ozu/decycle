@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use syn::spanned::Spanned;
 use syn::*;
 use crate::helper::type_head_ident;
+use crate::names::{use_leaves, UseLeaf};
 use template_quote::quote;
 
 /// A `super::super::…`-rooted path (2+ leading `super` segments) written by the user
@@ -71,24 +72,17 @@ fn process_trait_path(item: &Item) -> Vec<Path> {
                 "#[decycle] is not supported on a trait alias"
             )
         }
-        Item::Use(ItemUse { tree, .. }) => {
-            fn process_use_tree(tree: &UseTree) -> Vec<Path> {
-                match tree {
-                    UseTree::Path(UsePath { tree, .. }) => process_use_tree(tree),
-                    UseTree::Name(UseName { ident })
-                    | UseTree::Rename(UseRename { rename: ident, .. }) => {
-                        vec![crate::ident_to_path(ident)]
-                    }
-                    UseTree::Glob(use_glob) => {
-                        abort!(use_glob, "glob is not supported in #[decycle] use")
-                    }
-                    UseTree::Group(UseGroup { items, .. }) => {
-                        items.iter().flat_map(process_use_tree).collect()
-                    }
+        Item::Use(ItemUse { tree, .. }) => use_leaves(tree)
+            .into_iter()
+            .map(|leaf| match leaf {
+                UseLeaf::Name(ident) | UseLeaf::Rename { local: ident, .. } => {
+                    crate::ident_to_path(ident)
                 }
-            }
-            process_use_tree(tree)
-        }
+                UseLeaf::Glob(use_glob) => {
+                    abort!(use_glob, "glob is not supported in #[decycle] use")
+                }
+            })
+            .collect(),
         _ => unreachable!(),
     }
 }
@@ -97,26 +91,16 @@ fn process_trait_path(item: &Item) -> Vec<Path> {
 /// from a `#[decycle] use` item — see `finalize::TraitRename`/L-C1. A plain `UseName`
 /// (`use path::T;`) needs no entry: the local name already matches the original.
 fn collect_trait_renames(item: &Item) -> Vec<(Ident, Ident)> {
-    fn walk(tree: &UseTree, out: &mut Vec<(Ident, Ident)>) {
-        match tree {
-            UseTree::Path(UsePath { tree, .. }) => walk(tree, out),
-            UseTree::Rename(UseRename { ident, rename, .. }) => {
-                out.push((ident.clone(), rename.clone()));
-            }
-            UseTree::Name(_) | UseTree::Glob(_) => (),
-            UseTree::Group(UseGroup { items, .. }) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-        }
-    }
     let Item::Use(ItemUse { tree, .. }) = item else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    walk(tree, &mut out);
-    out
+    use_leaves(tree)
+        .into_iter()
+        .filter_map(|leaf| match leaf {
+            UseLeaf::Rename { original, local } => Some((original.clone(), local.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(crate) fn is_local_impl_bound_target(ty: &Type, impl_type_params: &HashSet<Ident>) -> bool {
@@ -133,12 +117,10 @@ pub(crate) fn is_local_impl_bound_target(ty: &Type, impl_type_params: &HashSet<I
 /// Does `im` implement a routed trait in the spelling the engine takes over — a single segment after
 /// `self::`-normalisation?
 fn impls_routed_trait(im: &ItemImpl, all_traits: &HashSet<Ident>) -> bool {
-    let Some((_, trait_path, _)) = im.trait_.as_ref() else {
-        return false;
-    };
-    let mut tp = trait_path.clone();
-    crate::helper::strip_leading_self(&mut tp);
-    tp.segments.len() == 1 && all_traits.contains(&tp.segments[0].ident)
+    im.trait_
+        .as_ref()
+        .and_then(|(_, trait_path, _)| crate::names::routed_ident(trait_path))
+        .is_some_and(|ident| all_traits.contains(ident))
 }
 
 /// `impl Tr for self::Term` → `impl Tr for Term`, the spelling a cycle member is matched by — unless
@@ -148,7 +130,7 @@ fn bare_self_type(im: &mut ItemImpl) {
         return;
     };
     let mut bare = path.clone();
-    crate::helper::strip_leading_self(&mut bare);
+    crate::names::strip_leading_self(&mut bare);
     let shadowed = bare.segments.len() == 1
         && im
             .generics
@@ -166,9 +148,7 @@ fn self_ty_spelled_by_path(ty: &Type) -> bool {
     let Type::Path(TypePath { qself: None, path }) = ty else {
         return false;
     };
-    let mut probe = path.clone();
-    crate::helper::strip_leading_self(&mut probe);
-    probe.leading_colon.is_some() || probe.segments.len() > 1
+    crate::names::bare_ident(path).is_none()
 }
 
 fn has_assoc_constraints(path: &Path) -> bool {
@@ -211,15 +191,7 @@ fn validate_impl_where_bounds(
     all_traits: &HashSet<Ident>,
     cycle_self_heads: &HashSet<Ident>,
 ) {
-    let impl_type_params: HashSet<Ident> = item_impl
-        .generics
-        .params
-        .iter()
-        .filter_map(|param| match param {
-            GenericParam::Type(ty) => Some(ty.ident.clone()),
-            _ => None,
-        })
-        .collect();
+    let impl_type_params = crate::names::type_param_idents(&item_impl.generics);
 
     let Some(where_clause) = &item_impl.generics.where_clause else {
         return;
@@ -241,7 +213,7 @@ fn validate_impl_where_bounds(
             };
             let mut path = path.clone();
             let was_self_qualified = path.segments.len() > 1;
-            crate::helper::strip_leading_self(&mut path);
+            crate::names::strip_leading_self(&mut path);
             // Single-segment match only (after self::-normalization) — a multi-segment
             // path (`some::mod::Foo`) merely sharing a last segment with a #[decycle]
             // trait is a DIFFERENT item; matching on the last segment alone was a false
@@ -281,7 +253,7 @@ fn validate_impl_where_bounds(
                 // different item from the local `Stmt`, and reading it as rank-lowerable skipped
                 // the abort below and let `finalize` rank-lower a foreign type — a wall of
                 // unprovable `TrRanked<…>` errors in place of one legible rejection.
-                let head_ok = crate::helper::local_type_head_ident(bounded_ty)
+                let head_ok = crate::names::local_type_head_ident(bounded_ty)
                     .is_some_and(|h| cycle_self_heads.contains(&h));
                 // F6: the earlier wording ("...on non-local type") described what the check
                 // rejects, but the check doesn't actually key on locality — a bound on a
@@ -324,6 +296,67 @@ fn validate_impl_where_bounds(
     }
 }
 
+/// The ranked engine's edges, for [`crate::premise_flow`]: a predicate with a bound naming
+/// a routed trait in the bare (or `self::`-qualified) spelling, on a target the rank chain descends.
+///
+/// `routed_traits` is the full set of `#[decycle]`-routed trait idents: a cross-trait edge (`X: Tr2`
+/// inside an impl of `Tr`) is stripped downstream exactly like an own-trait one
+/// (`remove_cyclic_bounds` keys on every routed trait). `participants` are the head idents of the
+/// impls the engine takes over — the targets `remove_cyclic_bounds` reads a bare bound as an edge
+/// on, besides `Self` and the impl's own type parameters. A bare bound on any other target
+/// (`crate::other::Leaf: Tr`, `u8: Tr`, or the parts `peel` keeps of a wrapped bound) is no edge but
+/// a premise on the original trait, which `finalize` keeps un-lowered, and it is shared like any
+/// other premise. (Not sharing it left a sibling unable to prove what the rank chain reaching this
+/// impl demands, so its re-entry fn was never registered, and a recursion past the floor panicked.)
+///
+/// `im`, `pred` and `participants` must be taken from the impls as `finalize` gets them, after
+/// `nesting::defuse_nesting` renamed the module's own cycle types: before that, the member `Stmt`
+/// and `crate::other::Stmt` have the same head.
+fn is_ranked_edge(
+    im: &ItemImpl,
+    pred: &WherePredicate,
+    routed_traits: &HashSet<Ident>,
+    participants: &HashSet<Ident>,
+) -> bool {
+    is_bare_trait_pred(pred, routed_traits)
+        && targets_participant(pred, participants, &crate::premise_flow::impl_param_idents(im))
+}
+
+/// Does the predicate carry a bound the engine treats as a cycle edge — a bare (or
+/// `self::`-qualified, which peel/validate normalise the same way) reference to **any** routed
+/// trait? Matching only the group's own trait missed two spellings of the same edge: `B: self::Tr`
+/// (identical to `B: Tr` everywhere else in the engine) and a cross-trait `X: Tr2`, which
+/// `remove_cyclic_bounds` strips and rank-lowers exactly like an own-trait bound.
+fn is_bare_trait_pred(pred: &WherePredicate, routed_traits: &HashSet<Ident>) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    pt.bounds
+        .iter()
+        .any(|b| crate::names::is_routed_bound(b, routed_traits))
+}
+
+/// Is the predicate's bounded type one the ranked chain descends — `Self`, one of the impl's own type
+/// parameters (`params`), or a type whose head is a participant? The same test as
+/// `finalize::remove_cyclic_bounds`, which keys the head by its last segment.
+fn targets_participant(
+    pred: &WherePredicate,
+    heads: &HashSet<Ident>,
+    params: &HashSet<String>,
+) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    if let syn::Type::Path(syn::TypePath { qself: None, path }) = &pt.bounded_ty {
+        if path.is_ident("Self")
+            || (path.segments.len() == 1 && params.contains(&path.segments[0].ident.to_string()))
+        {
+            return true;
+        }
+    }
+    crate::helper::type_head_ident(&pt.bounded_ty).is_some_and(|h| heads.contains(&h))
+}
+
 /// The cyclic bounds of `im` for [`crate::premise_flow`]: each bound (`is_edge`) naming a routed
 /// trait on an adopted head (the head of a peeled bound is the member it obligates; `Self` is `im`'s
 /// own self type), with the impls of `impls` of that trait for that head, which may discharge it. A
@@ -335,30 +368,7 @@ fn ranked_cycle_edges(
     adopted_heads: &HashSet<Ident>,
     is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
 ) -> Vec<crate::premise_flow::CycleEdge> {
-    let type_params: HashSet<Ident> = im
-        .generics
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            GenericParam::Type(t) => Some(t.ident.clone()),
-            _ => None,
-        })
-        .collect();
-    let binder_of = |b: Option<&BoundLifetimes>| -> Vec<Lifetime> {
-        b.into_iter()
-            .flat_map(|b| &b.lifetimes)
-            .filter_map(|p| match p {
-                GenericParam::Lifetime(l) => Some(l.lifetime.clone()),
-                _ => None,
-            })
-            .collect()
-    };
-    let trait_ident_of = |path: &Path| -> Option<Ident> {
-        let mut path = path.clone();
-        crate::helper::strip_leading_self(&mut path);
-        (path.leading_colon.is_none() && path.segments.len() == 1)
-            .then(|| path.segments[0].ident.clone())
-    };
+    let type_params = crate::names::type_param_idents(&im.generics);
     let mut out = Vec::new();
     for pred in im.generics.where_clause.iter().flat_map(|wc| &wc.predicates) {
         let WherePredicate::Type(pt) = pred else {
@@ -373,7 +383,7 @@ fn ranked_cycle_edges(
             }
             other => other.clone(),
         };
-        let Some(head) = crate::helper::local_type_head_ident(&target) else {
+        let Some(head) = crate::names::local_type_head_ident(&target) else {
             continue;
         };
         if type_params.contains(&head) || !adopted_heads.contains(&head) {
@@ -383,38 +393,17 @@ fn ranked_cycle_edges(
             let TypeParamBound::Trait(tb) = bound else {
                 continue;
             };
-            let Some(trait_ident) = trait_ident_of(&tb.path).filter(|t| all_traits.contains(t))
-            else {
+            if !crate::names::bare_ident(&tb.path).is_some_and(|t| all_traits.contains(t)) {
                 continue;
-            };
-            let candidates = impls
-                .iter()
-                .enumerate()
-                .filter(|(_, j)| {
-                    j.trait_
-                        .as_ref()
-                        .and_then(|(_, path, _)| trait_ident_of(path))
-                        .is_some_and(|t| t == trait_ident)
-                        && crate::helper::local_type_head_ident(&j.self_ty)
-                            .is_some_and(|h| h == head)
-                })
-                .map(|(k, _)| k)
-                .collect();
-            let mut binder = binder_of(pt.lifetimes.as_ref());
-            binder.extend(binder_of(tb.lifetimes.as_ref()));
-            out.push(crate::premise_flow::CycleEdge {
-                target: target.clone(),
-                trait_path: tb.path.clone(),
-                binder,
-                candidates,
-            });
+            }
+            out.push(crate::premise_flow::CycleEdge::new(target.clone(), pt, tb, impls));
         }
     }
     out
 }
 
 /// For each impl of one routed trait, which of its siblings' premises it may inherit — the
-/// obligation-reachability scoping behind [`crate::ranked::sharing::share_side_predicates`].
+/// obligation-reachability scoping of [`crate::premise_flow`]'s by-name pass.
 ///
 /// `members` are the adopted impls of `trait_ident`, in group order; the result is indexed the same
 /// way: `sources[i]` lists the indices of the members whose premises member `i`'s rank chain can
@@ -433,8 +422,6 @@ fn ranked_cycle_edges(
 /// of the impl's own generic params names no other member (and a param *shadowing* a member's name
 /// must not fabricate an edge), so it contributes none.
 fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>> {
-    use safegraph::algo::dfs::Dfs;
-    use safegraph::graph::Graph;
     // Node key per member: its self type's head ident. An un-headed self type (`&A`, `(A, B)`)
     // gets a synthetic key no bound can name: it can obligate others, never be obligated by ident.
     let keys: Vec<String> = members
@@ -450,15 +437,7 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
     let mut edges: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (i, im) in members.iter().enumerate() {
-        let impl_type_params: HashSet<Ident> = im
-            .generics
-            .params
-            .iter()
-            .filter_map(|param| match param {
-                GenericParam::Type(ty) => Some(ty.ident.clone()),
-                _ => None,
-            })
-            .collect();
+        let impl_type_params = crate::names::type_param_idents(&im.generics);
         let Some(where_clause) = &im.generics.where_clause else {
             continue;
         };
@@ -470,12 +449,8 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
                 continue;
             }
             let names_this_trait = pt.bounds.iter().any(|b| {
-                let TypeParamBound::Trait(TraitBound { path, .. }) = b else {
-                    return false;
-                };
-                let mut path = path.clone();
-                crate::helper::strip_leading_self(&mut path);
-                path.segments.len() == 1 && path.segments[0].ident == *trait_ident
+                matches!(b, TypeParamBound::Trait(TraitBound { path, .. })
+                    if crate::names::routed_ident(path) == Some(trait_ident))
             });
             if !names_this_trait {
                 continue;
@@ -490,7 +465,7 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             // sibling's own leaf premises into `A` — `A<NotClone>: Tr` stopped holding, while
             // renaming the foreign type made the identical program compile. Same rule as
             // `peel::cycle_types_within`.
-            let Some(head) = crate::helper::local_type_head_ident(&pt.bounded_ty) else {
+            let Some(head) = crate::names::local_type_head_ident(&pt.bounded_ty) else {
                 continue;
             };
             let head = head.to_string();
@@ -502,40 +477,25 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             }
         }
     }
-    // Reuse the crate's own graph machinery (the same `safegraph` backing `crate::analysis`) for
-    // the reachability walk, mirroring how `analysis.rs` builds and reads its obligation graph.
+    // The reachability walk, over the crate's own graph machinery (`crate::graph`, which backs
+    // `crate::analysis` too), by head name.
     let mut names: Vec<String> = member_heads.iter().map(|s| s.to_string()).collect();
     names.sort();
-    let mut graph: safegraph::VecGraph<String, ()> = Default::default();
-    graph.scope_mut(|mut ctx| {
-        let index: std::collections::HashMap<String, _> = names
-            .iter()
-            .map(|name| {
-                let ix = ctx
-                    .insert_node(name.clone())
-                    .expect("insertion into a fresh VecGraph cannot fail");
-                (name.clone(), ix)
-            })
-            .collect();
-        for (from, to) in &edges {
-            ctx.insert_edge((), [index[from], index[to]])
-                .expect("both endpoints were just inserted");
-        }
-    });
-    let reach: std::collections::HashMap<String, HashSet<String>> = graph.scope(|ctx| {
-        ctx.node_indices()
-            .map(|ix| ix.to_ix())
-            .map(|ix| {
-                let set: HashSet<String> = Dfs::new(ctx, ix).map(|n| ctx.node(n).clone()).collect();
-                (ctx.node(ix).clone(), set)
-            })
-            .collect()
-    });
+    let position = |name: &String| {
+        names
+            .binary_search(name)
+            .expect("every key and every edge endpoint is a node")
+    };
+    let graph = crate::graph::compose(
+        names.iter().cloned(),
+        edges.iter().map(|(from, to)| (position(from), position(to), ())),
+    );
+    let reach = crate::graph::reachable(&graph);
     (0..members.len())
         .map(|i| {
-            let reachable = &reach[&keys[i]];
+            let reachable = &reach[position(&keys[i])];
             (0..members.len())
-                .filter(|j| *j != i && reachable.contains(&keys[*j]))
+                .filter(|j| *j != i && reachable.contains(&position(&keys[*j])))
                 .collect()
         })
         .collect()
@@ -775,15 +735,7 @@ fn process_module_inner(
     // validation below only rejects heads that genuinely cannot be made rankable.
     for item in contents.iter_mut() {
         if let Item::Impl(im) = item {
-            let impl_type_params: HashSet<Ident> = im
-                .generics
-                .params
-                .iter()
-                .filter_map(|param| match param {
-                    GenericParam::Type(ty) => Some(ty.ident.clone()),
-                    _ => None,
-                })
-                .collect();
+            let impl_type_params = crate::names::type_param_idents(&im.generics);
             crate::ranked::peel::peel_cyclic_bounds(im, &all_traits, &cycle_self_heads, &|ty| {
                 is_local_impl_bound_target(ty, &impl_type_params)
             });
@@ -831,7 +783,7 @@ fn process_module_inner(
                 if adopts(item_impl) {
                     let mut normalized_impl = item_impl.clone();
                     let trait_path = &mut normalized_impl.trait_.as_mut().unwrap().1;
-                    crate::helper::strip_leading_self(trait_path);
+                    crate::names::strip_leading_self(trait_path);
                     return (None, Some(normalized_impl));
                 }
             }
@@ -853,36 +805,35 @@ fn process_module_inner(
     // of the trait", so a standalone acyclic impl silently inherited a cycle's premises (`C<T>`
     // acquiring `T: Clone` rejects code that is valid without the macro), and two disjoint cycles of
     // one trait unioned each other's. Scope each impl's inheritance to the impls its own cyclic
-    // bounds (transitively) obligate instead — see `sharing_sources` and `crate::ranked::sharing`.
+    // bounds (transitively) obligate instead — see `sharing_sources` and `crate::premise_flow`.
     // The scope is computed here, on the impls as written; the sharing runs after `defuse_nesting`.
-    let is_member = |trait_ident: &Ident, im: &ItemImpl| {
-        im.trait_.as_ref().is_some_and(|(_, path, _)| {
-            path.leading_colon.is_none()
-                && path.segments.len() == 1
-                && path.segments[0].ident == *trait_ident
-        })
+    let by_name: Vec<(Vec<usize>, Vec<Vec<usize>>)> = {
+        let impls: Vec<&ItemImpl> = contents.iter().collect();
+        all_traits
+            .iter()
+            .filter_map(|trait_ident| {
+                let is_member = |im: &ItemImpl| {
+                    im.trait_.as_ref().is_some_and(|(_, path, _)| {
+                        path.leading_colon.is_none()
+                            && path.segments.len() == 1
+                            && path.segments[0].ident == *trait_ident
+                    })
+                };
+                let members: Vec<usize> =
+                    (0..impls.len()).filter(|k| is_member(impls[*k])).collect();
+                (members.len() >= 2).then(|| {
+                    let group: Vec<&ItemImpl> = members.iter().map(|k| impls[*k]).collect();
+                    let sources = sharing_sources(&group, trait_ident);
+                    (members, sources)
+                })
+            })
+            .collect()
     };
-    let share_scopes: Vec<(&Ident, Vec<Vec<usize>>)> = all_traits
-        .iter()
-        .filter_map(|trait_ident| {
-            let members: Vec<&ItemImpl> = contents
-                .iter()
-                .filter(|im| is_member(trait_ident, im))
-                .collect();
-            (members.len() >= 2).then(|| (trait_ident, sharing_sources(&members, trait_ident)))
-        })
-        .collect();
     // With `module = path`, a bound on one of the module's own types named by a path
     // (`crate::m::C: Tr`) is the opt-out (`crate::ranked::opt_out`). It is a premise, but it is not
     // shared: in a sibling it can lead back to that sibling's own impl, and rustc overflows. The
     // rename can lift such a path (`super::m::C`), so these bounds are found here, as written, and
     // read again at the same place after the rename.
-    let routed_bound = |bounds: &syn::punctuated::Punctuated<TypeParamBound, Token![+]>| {
-        bounds.iter().any(|b| {
-            matches!(b, TypeParamBound::Trait(tb)
-                if crate::helper::path_names_local_ident(&tb.path, &all_traits))
-        })
-    };
     let opt_out_at: Vec<Vec<usize>> = contents
         .iter()
         .map(|im| {
@@ -891,18 +842,14 @@ fn process_module_inner(
                 .iter()
                 .flat_map(|wc| &wc.predicates)
                 .enumerate()
-                .filter(|(_, pred)| match pred {
-                    WherePredicate::Type(PredicateType {
-                        bounded_ty: Type::Path(TypePath { qself: None, path }),
-                        bounds,
-                        ..
-                    }) => {
-                        routed_bound(bounds)
-                            && scope
-                                .as_ref()
-                                .is_some_and(|scope| scope.own_type_by_path(path).is_some())
-                    }
-                    _ => false,
+                .filter(|(_, pred)| {
+                    is_bare_trait_pred(pred, &all_traits)
+                        && matches!(pred, WherePredicate::Type(PredicateType {
+                            bounded_ty: Type::Path(TypePath { qself: None, path }),
+                            ..
+                        }) if scope
+                            .as_ref()
+                            .is_some_and(|scope| scope.own_type_by_path(path).is_some()))
                 })
                 .map(|(k, _)| k)
                 .collect()
@@ -952,10 +899,10 @@ fn process_module_inner(
         })
         .collect();
     let is_edge = |im: &ItemImpl, pred: &WherePredicate| {
-        crate::ranked::sharing::is_ranked_edge(im, pred, &all_traits, &adopted_heads)
-            || matches!(pred, WherePredicate::Type(pt)
-                if routed_bound(&pt.bounds)
-                    && opt_out_types.contains(&quote!(#{&pt.bounded_ty}).to_string()))
+        is_ranked_edge(im, pred, &all_traits, &adopted_heads)
+            || (is_bare_trait_pred(pred, &all_traits)
+                && matches!(pred, WherePredicate::Type(pt)
+                    if opt_out_types.contains(&quote!(#{&pt.bounded_ty}).to_string())))
     };
     // The same premises, carried along every cyclic bound, whatever its trait, with the reached
     // impl's parameters mapped through the bound (`crate::premise_flow`). The by-name union below
@@ -964,29 +911,21 @@ fn process_module_inner(
     // registrations then failed `reachable_side_bounds_ok` and were skipped, and a recursion past the
     // floor panicked ("re-entry fn not registered"). Computed before the by-name union adds to the
     // impls.
-    let along_bounds = {
+    let edges: Vec<Vec<crate::premise_flow::CycleEdge>> = {
         let impls: Vec<&ItemImpl> = contents.iter().collect();
-        let edges: Vec<Vec<crate::premise_flow::CycleEdge>> = impls
+        impls
             .iter()
             .map(|im| ranked_cycle_edges(im, &impls, &all_traits, &adopted_heads, &is_edge))
-            .collect();
-        crate::premise_flow::mapped_premises(
-            &impls,
-            &edges,
-            &is_edge,
-            crate::premise_flow::Respell::TypeParams,
-        )
+            .collect()
     };
-    for (trait_ident, sources) in &share_scopes {
-        let mut group: Vec<&mut ItemImpl> = contents
-            .iter_mut()
-            .filter(|im| is_member(trait_ident, im))
-            .collect();
-        crate::ranked::sharing::share_side_predicates_scoped(&mut group, &is_edge, sources);
-    }
-    for (im, add) in contents.iter_mut().zip(along_bounds) {
-        crate::premise_flow::add_premises(im, add);
-    }
+    let mut impls: Vec<&mut ItemImpl> = contents.iter_mut().collect();
+    crate::premise_flow::share_premises(
+        &mut impls,
+        &edges,
+        &is_edge,
+        crate::premise_flow::Respell::TypeParams,
+        &by_name,
+    );
 
     let first_path = working_list.first().cloned();
     let mut args = crate::finalize::FinalizeArgs {

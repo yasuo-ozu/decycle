@@ -19,15 +19,11 @@
 //!        Stmt -Direct-> Expr   (the bound named `Expr` itself)
 //! ```
 
-use crate::helper::strip_leading_self;
+use crate::names::{is_routed_bound, routed_ident};
 use proc_macro2::Ident;
-use safegraph::graph::Graph;
 use safegraph::VecGraph;
 use std::collections::{HashMap, HashSet};
-use syn::visit::Visit;
-use syn::{
-    Item, ItemImpl, ItemMod, Path, TraitBound, Type, TypeParamBound, UseTree, WherePredicate,
-};
+use syn::{Attribute, Item, ItemImpl, ItemMod, Path, Type, WherePredicate};
 
 /// How a cyclic where-bound names the participant it reaches.
 ///
@@ -90,12 +86,11 @@ pub(crate) fn analyze_module(module: &ItemMod, decycle: &Path) -> VecGraph<Ident
         return VecGraph::default();
     };
     let decycle_crate = &first_segment.ident;
-    let routed = routed_traits(items, decycle_crate);
+    let routed = routed_traits(items, &|attrs| has_decycle_attr(attrs, decycle_crate));
     build(items, &routed)
 }
 
 fn build(items: &[Item], routed: &HashSet<Ident>) -> VecGraph<Ident, EdgeKind> {
-    let mut graph = VecGraph::default();
     let participants = participants(items, routed);
 
     // Deterministic node order, so the indices a caller sees are reproducible across runs. The
@@ -103,11 +98,14 @@ fn build(items: &[Item], routed: &HashSet<Ident>) -> VecGraph<Ident, EdgeKind> {
     // rejects the `to_string()` rendering of a raw identifier (`"r#loop"`).
     let mut node_idents: Vec<Ident> = participants.iter().cloned().collect();
     node_idents.sort_by_key(|i| i.to_string());
+    let position: HashMap<String, usize> = node_idents
+        .iter()
+        .enumerate()
+        .map(|(k, ident)| (ident.to_string(), k))
+        .collect();
 
-    // Collect edges before touching the graph: `scope_mut` hands out scope-local indices, so nodes
-    // and edges have to be inserted together inside one scope.
-    let mut edges: Vec<(String, String, EdgeKind)> = Vec::new();
-    let mut seen: HashSet<(String, String, EdgeKind)> = HashSet::new();
+    let mut edges: Vec<(usize, usize, EdgeKind)> = Vec::new();
+    let mut seen: HashSet<(usize, usize, EdgeKind)> = HashSet::new();
     for item in items {
         let Item::Impl(im) = item else { continue };
         if !impls_routed_trait(im, routed) {
@@ -120,45 +118,34 @@ fn build(items: &[Item], routed: &HashSet<Ident>) -> VecGraph<Ident, EdgeKind> {
             continue;
         }
         for (to, kind) in bound_edges(im, routed, &participants) {
-            let key = (from.to_string(), to.to_string(), kind);
-            if seen.insert(key.clone()) {
+            let key = (position[&from.to_string()], position[&to.to_string()], kind);
+            if seen.insert(key) {
                 edges.push(key);
             }
         }
     }
-
-    // `VecGraph` is `Vec`-backed, so its indices are not stable across removals and `insert_node`
-    // is only offered inside a scope. Nothing is removed here, so one scope covers the whole build.
-    graph.scope_mut(|mut ctx| {
-        let index: HashMap<String, _> = node_idents
-            .into_iter()
-            .map(|ident| {
-                let name = ident.to_string();
-                let ix = ctx
-                    .insert_node(ident)
-                    .expect("insertion into a fresh VecGraph cannot fail");
-                (name, ix)
-            })
-            .collect();
-        for (from, to, kind) in &edges {
-            ctx.insert_edge(*kind, [index[from], index[to]])
-                .expect("both endpoints were just inserted");
-        }
-    });
-    graph
+    crate::graph::compose(node_idents, edges)
 }
 
 /// Trait idents routed through an engine: `#[decycle] trait …` plus every name bound by a
-/// `#[decycle] use …`.
-fn routed_traits(items: &[Item], decycle_crate: &Ident) -> HashSet<Ident> {
+/// `#[decycle] use …`, by its local name; `marked` says whether an item's attributes carry the
+/// marker.
+///
+/// A glob names no trait, so it routes none — see the caveat on `analyze_module`. The ranked engine
+/// rejects `#[decycle] use path::*;` outright, so a module relying on one has no expansion for this
+/// graph to describe.
+pub(crate) fn routed_traits(
+    items: &[Item],
+    marked: &dyn Fn(&[Attribute]) -> bool,
+) -> HashSet<Ident> {
     let mut out = HashSet::new();
     for item in items {
         match item {
-            Item::Trait(t) if has_decycle_attr(&t.attrs, decycle_crate) => {
+            Item::Trait(t) if marked(&t.attrs) => {
                 out.insert(t.ident.clone());
             }
-            Item::Use(u) if has_decycle_attr(&u.attrs, decycle_crate) => {
-                collect_use_idents(&u.tree, &mut out);
+            Item::Use(u) if marked(&u.attrs) => {
+                out.extend(crate::names::use_names(&u.tree).cloned());
             }
             _ => {}
         }
@@ -171,27 +158,10 @@ fn routed_traits(items: &[Item], decycle_crate: &Ident) -> HashSet<Ident> {
 /// rejection goes through `abort!`, which panics outside a proc-macro entry point — and this
 /// function is a plain library call. So the marker is honoured here whatever it carries, and the
 /// engine the caller goes on to invoke is the one that reports it.
-fn has_decycle_attr(attrs: &[syn::Attribute], decycle_crate: &Ident) -> bool {
+fn has_decycle_attr(attrs: &[Attribute], decycle_crate: &Ident) -> bool {
     attrs
         .iter()
         .any(|a| crate::names_decycle_attribute(a, decycle_crate))
-}
-
-fn collect_use_idents(tree: &UseTree, out: &mut HashSet<Ident>) {
-    match tree {
-        UseTree::Path(p) => collect_use_idents(&p.tree, out),
-        UseTree::Name(n) => {
-            out.insert(n.ident.clone());
-        }
-        UseTree::Rename(r) => {
-            out.insert(r.rename.clone());
-        }
-        UseTree::Group(g) => g.items.iter().for_each(|t| collect_use_idents(t, out)),
-        // A glob names no trait, so it routes none — see the caveat on `analyze_module`. The ranked
-        // engine rejects `#[decycle] use path::*;` outright, so a module relying on one has no
-        // expansion for this graph to describe.
-        UseTree::Glob(_) => {}
-    }
 }
 
 /// Head idents of the types implementing a routed trait here — the engines' `cycle_self_heads`.
@@ -210,22 +180,16 @@ fn participants(items: &[Item], routed: &HashSet<Ident>) -> HashSet<Ident> {
 /// The head ident of the impl's self type, as a node — read as the engines do: a self type spelled
 /// by a path (`impl Tr for crate::m::Term`) names the item itself, the opt-out, and is no node.
 fn self_head(im: &ItemImpl) -> Option<Ident> {
-    crate::helper::local_type_head_ident(&im.self_ty)
+    crate::names::local_type_head_ident(&im.self_ty)
 }
 
 /// Does this impl's trait path name a routed trait in the form the engines adopt — a single segment
 /// after `self::`-normalisation? A crate-rooted or `super::` spelling is the documented opt-out.
 fn impls_routed_trait(im: &ItemImpl, routed: &HashSet<Ident>) -> bool {
-    let Some((_, path, _)) = im.trait_.as_ref() else {
-        return false;
-    };
-    path_names_routed(path, routed)
-}
-
-fn path_names_routed(path: &Path, routed: &HashSet<Ident>) -> bool {
-    let mut path = path.clone();
-    strip_leading_self(&mut path);
-    path.segments.len() == 1 && routed.contains(&path.segments[0].ident)
+    im.trait_
+        .as_ref()
+        .and_then(|(_, path, _)| routed_ident(path))
+        .is_some_and(|ident| routed.contains(ident))
 }
 
 /// The participants reached by this impl's cyclic where-bounds, with how each was reached.
@@ -242,15 +206,7 @@ fn bound_edges(
     // above promises such bounds are not represented, and the engine's own matchers
     // (`remove_cyclic_bounds` / `cyclic_where_bounds` in `ranked/finalize.rs`) already consult
     // exactly this set.
-    let param_idents: HashSet<Ident> = im
-        .generics
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            syn::GenericParam::Type(t) => Some(t.ident.clone()),
-            _ => None,
-        })
-        .collect();
+    let param_idents = crate::names::type_param_idents(&im.generics);
     let mut out = Vec::new();
     for pred in &where_clause.predicates {
         let WherePredicate::Type(pt) = pred else {
@@ -290,15 +246,9 @@ fn bound_edges(
     out
 }
 
-fn is_routed_bound(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
-    let TypeParamBound::Trait(TraitBound { path, .. }) = bound else {
-        return false;
-    };
-    path_names_routed(path, routed)
-}
-
-/// The participant `path` names — but only when the path can actually *denote* one: a bare ident,
-/// or its no-op `self::`-qualified form.
+/// The participant `ty`'s head names — but only when its path can actually *denote* one: a bare
+/// ident, or its no-op `self::`-qualified form (`crate::names::bare_ident`). `None` for a non-path
+/// type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
 ///
 /// A path rooted anywhere else (`crate::other::Stmt`, `super::Stmt`, `::dep::Stmt`) reaches a
 /// DIFFERENT item that merely shares its last segment with a participant, so a bound on it is an
@@ -309,74 +259,20 @@ fn is_routed_bound(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
 /// `{Expr, Stmt}` over the LOCAL `Stmt` that no engine would ever break.
 ///
 /// The returned ident is cloned from the source, never rebuilt, so a raw identifier survives.
-fn local_participant(path: &Path, participants: &HashSet<Ident>) -> Option<Ident> {
-    if !crate::helper::path_names_local_ident(path, participants) {
-        return None;
-    }
-    let mut probe = path.clone();
-    strip_leading_self(&mut probe);
-    probe.segments.last().map(|s| s.ident.clone())
-}
-
-/// [`local_participant`] applied to the *head* of `ty` — `None` for a non-path type (`&Stmt`,
-/// `(A, B)`) or a `<T as Tr>::X` qself, as `helper::type_head_ident` has it.
 fn local_participant_head(ty: &Type, participants: &HashSet<Ident>) -> Option<Ident> {
-    match ty {
-        Type::Path(syn::TypePath { qself: None, path }) => local_participant(path, participants),
-        _ => None,
-    }
+    crate::names::local_type_head_ident(ty).filter(|head| participants.contains(head))
 }
 
-/// Participant idents appearing anywhere inside `ty`, outermost first, without repeats.
+/// Participant idents appearing anywhere inside `ty`, outermost first, without repeats. A foreign
+/// wrapper still has its arguments visited: `crate::other::Wrap<Stmt>` reaches the local `Stmt`.
 fn nested_participants(ty: &Type, participants: &HashSet<Ident>) -> Vec<Ident> {
-    struct V<'a> {
-        participants: &'a HashSet<Ident>,
-        seen: HashSet<String>,
-        out: Vec<Ident>,
-    }
-    impl Visit<'_> for V<'_> {
-        fn visit_type_path(&mut self, tp: &syn::TypePath) {
-            if tp.qself.is_none() {
-                if let Some(ident) = local_participant(&tp.path, self.participants) {
-                    if self.seen.insert(ident.to_string()) {
-                        self.out.push(ident);
-                    }
-                }
-            }
-            // A foreign wrapper still has its arguments visited: `crate::other::Wrap<Stmt>`
-            // reaches the local `Stmt`.
-            syn::visit::visit_type_path(self, tp);
-        }
-    }
-    let mut v = V {
-        participants,
-        seen: HashSet::new(),
-        out: Vec::new(),
-    };
-    v.visit_type(ty);
-    v.out
-}
-
-/// Assemble a graph from nodes and `(from, to, kind)` edges given by node **position**. Edges
-/// referring to an absent position are dropped; nodes are inserted in the order given.
-fn compose(nodes: Vec<Ident>, edges: Vec<(usize, usize, EdgeKind)>) -> VecGraph<Ident, EdgeKind> {
-    let mut out = VecGraph::default();
-    out.scope_mut(|mut ctx| {
-        let index: Vec<_> = nodes
-            .into_iter()
-            .map(|n| {
-                ctx.insert_node(n)
-                    .expect("insertion into a fresh VecGraph cannot fail")
-            })
-            .collect();
-        for (from, to, kind) in edges {
-            if let (Some(a), Some(b)) = (index.get(from), index.get(to)) {
-                ctx.insert_edge(kind, [*a, *b])
-                    .expect("both endpoints exist");
-            }
-        }
-    });
-    out
+    let mut seen: HashSet<String> = HashSet::new();
+    crate::names::bare_named_in(ty, &|i| participants.contains(i))
+        .into_iter()
+        .filter_map(|tp| crate::names::bare_ident(&tp.path))
+        .filter(|ident| seen.insert(ident.to_string()))
+        .cloned()
+        .collect()
 }
 
 /// Restrict `graph` to the nodes that actually **lie on a cycle**, keeping the edges between them.
@@ -386,35 +282,13 @@ fn compose(nodes: Vec<Ident>, edges: Vec<(usize, usize, EdgeKind)>) -> VecGraph<
 /// point at it.
 ///
 pub(crate) fn cyclic_subgraph(graph: &VecGraph<Ident, EdgeKind>) -> VecGraph<Ident, EdgeKind> {
-    // Everything is computed inside ONE scope, keyed by node position rather than by name, so a
-    // caller-built graph with two same-named nodes keeps them distinct throughout.
-    let (nodes, edges, cyclic) = graph.scope(|ctx| {
-        let order: Vec<_> = ctx.node_indices().map(|ix| ix.to_ix()).collect();
-        let pos: HashMap<_, usize> = order.iter().enumerate().map(|(i, ix)| (*ix, i)).collect();
-        let nodes: Vec<Ident> = order.iter().map(|ix| ctx.node(*ix).clone()).collect();
-        let edges: Vec<(usize, usize, EdgeKind)> = ctx
-            .edge_indices()
-            .map(|e| {
-                let e = e.to_ix();
-                let mut ends = ctx.endpoints(e).map(|n| pos[&n.to_ix()]);
-                let (a, b) = (ends.next().unwrap(), ends.next().unwrap());
-                (a, b, *ctx.edge(e))
-            })
-            .collect();
-        let self_looped: HashSet<usize> = edges
-            .iter()
-            .filter(|(a, b, _)| a == b)
-            .map(|(a, _, _)| *a)
-            .collect();
-        let mut cyclic: HashSet<usize> = HashSet::new();
-        for component in safegraph::algo::connectivity::tarjan_scc(ctx) {
-            let members: Vec<usize> = component.iter().map(|ix| pos[ix]).collect();
-            if members.len() > 1 || members.iter().any(|p| self_looped.contains(p)) {
-                cyclic.extend(members);
-            }
-        }
-        (nodes, edges, cyclic)
-    });
+    // Keyed by node position rather than by name, so a caller-built graph with two same-named
+    // nodes keeps them distinct throughout.
+    let (nodes, edges) = crate::graph::decompose(graph);
+    let cyclic: HashSet<usize> = crate::graph::cyclic_components(graph)
+        .into_iter()
+        .flatten()
+        .collect();
 
     // Retained nodes keep their relative order; edge endpoints are remapped into that subsequence.
     let remap: HashMap<usize, usize> = (0..nodes.len())
@@ -426,13 +300,11 @@ pub(crate) fn cyclic_subgraph(graph: &VecGraph<Ident, EdgeKind>) -> VecGraph<Ide
         .into_iter()
         .enumerate()
         .filter(|(i, _)| cyclic.contains(i))
-        .map(|(_, n)| n)
-        .collect();
+        .map(|(_, n)| n);
     let edges = edges
         .into_iter()
-        .filter_map(|(a, b, kind)| Some((*remap.get(&a)?, *remap.get(&b)?, kind)))
-        .collect();
-    compose(nodes, edges)
+        .filter_map(|(a, b, kind)| Some((*remap.get(&a)?, *remap.get(&b)?, kind)));
+    crate::graph::compose(nodes, edges)
 }
 
 #[cfg(test)]

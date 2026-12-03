@@ -42,59 +42,11 @@ fn check_no_deep_super_paths(contents: &[Item]) {
     }
 }
 
-fn check_submodule(module: &ItemMod, decycle_crate: &Ident) {
-    use syn::visit::Visit;
-    struct Visitor<'a> {
-        decycle_crate: &'a Ident,
-    }
-    impl<'ast, 'a> Visit<'ast> for Visitor<'a> {
-        fn visit_attribute(&mut self, i: &'ast syn::Attribute) {
-            if crate::is_decycle_attribute(i, self.decycle_crate) {
-                abort!(&i, "#[decycle] is not supported in nested modules")
-            }
-            syn::visit::visit_attribute(self, i);
-        }
-    }
-    Visitor { decycle_crate }.visit_item_mod(module);
-}
-
-fn process_trait_path(item: &Item) -> Vec<Path> {
-    match item {
-        Item::Trait(ItemTrait { ident, .. }) => {
-            vec![crate::ident_to_path(ident)]
-        }
-        Item::TraitAlias(item_trait_alias) => {
-            // A trait alias has no body to carry through the macro ping-pong (there's no
-            // `ItemTrait` to embed), so `#[decycle]` on one silently produced a bogus
-            // working-list entry with nothing behind it. Reject it cleanly instead.
-            abort!(
-                &item_trait_alias.ident,
-                "#[decycle] is not supported on a trait alias"
-            )
-        }
-        Item::Use(ItemUse { tree, .. }) => use_leaves(tree)
-            .into_iter()
-            .map(|leaf| match leaf {
-                UseLeaf::Name(ident) | UseLeaf::Rename { local: ident, .. } => {
-                    crate::ident_to_path(ident)
-                }
-                UseLeaf::Glob(use_glob) => {
-                    abort!(use_glob, "glob is not supported in #[decycle] use")
-                }
-            })
-            .collect(),
-        _ => unreachable!(),
-    }
-}
-
 /// `(original_ident, local_alias)` for every `UseRename` (`use path::T as R;`) reachable
 /// from a `#[decycle] use` item — see `finalize::TraitRename`/L-C1. A plain `UseName`
 /// (`use path::T;`) needs no entry: the local name already matches the original.
-fn collect_trait_renames(item: &Item) -> Vec<(Ident, Ident)> {
-    let Item::Use(ItemUse { tree, .. }) = item else {
-        return Vec::new();
-    };
-    use_leaves(tree)
+fn collect_trait_renames(item: &ItemUse) -> Vec<(Ident, Ident)> {
+    use_leaves(&item.tree)
         .into_iter()
         .filter_map(|leaf| match leaf {
             UseLeaf::Rename { original, local } => Some((original.clone(), local.clone())),
@@ -114,12 +66,12 @@ pub(crate) fn is_local_impl_bound_target(ty: &Type, impl_type_params: &HashSet<I
     ident == "Self" || impl_type_params.contains(ident)
 }
 
-/// Does `im` implement a routed trait in the spelling the engine takes over — a single segment after
-/// `self::`-normalisation?
+/// Does `im` implement a routed trait in the spelling the engine takes over — bare, or `self::`
+/// (`crate::names::bare_ident`)?
 fn impls_routed_trait(im: &ItemImpl, all_traits: &HashSet<Ident>) -> bool {
     im.trait_
         .as_ref()
-        .and_then(|(_, trait_path, _)| crate::names::routed_ident(trait_path))
+        .and_then(|(_, trait_path, _)| crate::names::bare_ident(trait_path))
         .is_some_and(|ident| all_traits.contains(ident))
 }
 
@@ -224,8 +176,8 @@ fn validate_impl_where_bounds(
             // lifts the depth-fragile `super::` spelling so it survives re-emission); only
             // the bare/`self::`-qualified form participates in ranking at all, so there's
             // no reliable syntactic way to tell "meant to be ranked, mis-qualified" apart
-            // from this deliberate opt-out.
-            if path.segments.len() != 1 {
+            // from this deliberate opt-out. A leading `::` (`::Foo`) is such a path too.
+            if path.leading_colon.is_some() || path.segments.len() != 1 {
                 continue;
             }
             let last_segment = &path.segments[0];
@@ -450,7 +402,7 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             }
             let names_this_trait = pt.bounds.iter().any(|b| {
                 matches!(b, TypeParamBound::Trait(TraitBound { path, .. })
-                    if crate::names::routed_ident(path) == Some(trait_ident))
+                    if crate::names::bare_ident(path) == Some(trait_ident))
             });
             if !names_this_trait {
                 continue;
@@ -579,32 +531,16 @@ fn process_module_inner(
     // The decycle crate name as passed to the macro (leading segment of `decycle = …`, default
     // `decycle`) — used to match `#[<crate>::decycle]` on inner items without reading the manifest.
     let decycle_crate = &decycle.segments.first().unwrap().ident;
-    let (traits, working_list, renames): (Vec<_>, Vec<_>, Vec<_>) = contents.iter_mut().fold(
-        Default::default(),
-        |(mut traits, mut working_list, mut renames), item| {
-            match item {
-                Item::Trait(ItemTrait { attrs, .. })
-                | Item::TraitAlias(ItemTraitAlias { attrs, .. })
-                | Item::Use(ItemUse { attrs, .. }) => {
-                    // Take every #[decycle] marker off, and check each for an argument list. A
-                    // marker is a flag, so a second one (which a macro that marks the items it
-                    // emits can add to an item the user marked) says nothing more.
-                    let before = attrs.len();
-                    attrs.retain(|attr| !crate::is_decycle_attribute(attr, decycle_crate));
-                    if attrs.len() != before {
-                        if let Item::Trait(item_trait) = item {
-                            traits.push(item_trait.clone());
-                        } else {
-                            working_list.extend(process_trait_path(item));
-                            renames.extend(collect_trait_renames(item));
-                        }
-                    }
-                }
-                _ => (),
+    let (mut traits, mut working_list, mut renames) = (Vec::new(), Vec::new(), Vec::new());
+    for marked in crate::markers::take_marked(contents, decycle_crate) {
+        match marked {
+            crate::markers::Marked::Trait(item_trait) => traits.push(item_trait.clone()),
+            crate::markers::Marked::Use(item_use, names) => {
+                working_list.extend(names.iter().map(crate::ident_to_path));
+                renames.extend(collect_trait_renames(item_use));
             }
-            (traits, working_list, renames)
-        },
-    );
+        }
+    }
     let all_traits: HashSet<Ident> = working_list
         .iter()
         .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
@@ -638,7 +574,7 @@ fn process_module_inner(
     for item in contents.iter() {
         match item {
             Item::Mod(item_mod) => {
-                check_submodule(item_mod, decycle_crate);
+                crate::markers::check_submodule(item_mod, decycle_crate);
             }
             // A `macro_rules!` DEFINITION is transparent: it introduces no item the rewrite has to
             // see, and it is re-emitted in place among the raw contents — ahead of the nested helper

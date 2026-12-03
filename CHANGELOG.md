@@ -156,6 +156,22 @@ as **0.9.0**, not as a 0.8 patch.
   behind a macro. Beside that, the impls of one trait in a cycle still take the union of each
   other's premises by name, as in the ranked engine: a predicate is only given to an impl that
   declares every generic parameter it names, and a `Self`-mentioning one is not.
+- **Breaking (ranked): a leading `::` on a one-segment trait path is a path, the opt-out**, as it
+  already was in the structural engine and for types in both: `impl ::Tr for X`, `where Y: ::Tr`
+  and `<Y as ::Tr>::f` name the item `::Tr` itself, not the module's `Tr`, and are left as written.
+  The ranked engine read them as the bare `Tr` and rewrote them into the cycle, so a spelling that
+  names nothing in edition 2018 on (`::Tr` is a crate there) compiled and ran; rustc now reports it
+  (``E0405: cannot find crate `Tr` in the list of imported crates``). Write `Tr` (or `self::Tr`).
+- **Breaking (structural): a `#[decycle(structural)]` module rejects three forms the ranked engine
+  already rejects, with the same errors:**
+  - a glob `#[decycle] use path::*;`, which compiled and routed no trait (`glob is not supported in
+    #[decycle] use`; name the traits, `use path::{Tr, Other};`);
+  - a `#[decycle]` anywhere inside a nested module, which compiled: a nested `#[decycle] mod` was
+    expanded on its own, and a marked item of a plain nested module as if outside any `#[decycle]`
+    module (`#[decycle] is not supported in nested modules`; move the module out of the
+    `#[decycle]` module);
+  - `#[decycle]` on a trait alias (`#[decycle] is not supported on a trait alias`). The marker used
+    to be left on the alias, where it failed as an unknown attribute.
 
 ### Removed
 
@@ -182,6 +198,11 @@ as **0.9.0**, not as a 0.8 patch.
 
 ### Fixed
 
+- **Ranked engine: an item marked twice (`#[decycle] #[decycle] trait Tr`) is now marked once**, as
+  in the structural engine. A macro that marks the items it emits can produce this. The second
+  marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute
+  `decycle` in this scope``) on a trait, or with "place it inside module annotated with
+  #[decycle]" on a `use`. Arguments on the second marker now give the same error as on the first.
 - **A cycle that alternates between traits shares its premises**, in both engines (`Expr: Eval`
   needing `Term: Size`, which needs `Expr: Eval`; three traits or more alike). Premises were shared
   among the impls of one trait only, so `Expr`, the cycle's only `Eval` impl, never received
@@ -211,11 +232,6 @@ as **0.9.0**, not as a 0.8 patch.
   pair call compiled on every solver, so it may now fail on stable too; it ran only if the call was
   never reached at the floor. Pin `self.base()` with a bound (`Self: Base`) or a call by path
   (`crate::m::Base::base(self)`). See the README for the pair.
-- **Ranked engine: an item marked twice (`#[decycle] #[decycle] trait Tr`) is now marked once**, as
-  in the structural engine. A macro that marks the items it emits can produce this. The second
-  marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute
-  `decycle` in this scope``) on a trait, or with "place it inside module annotated with
-  #[decycle]" on a `use`. Arguments on the second marker now give the same error as on the first.
 - **The ranked engine's expansion is now deterministic.** In a module with several `#[decycle]`
   traits, the generated items came out in a different order on each compilation, and so did the
   error an up-front check reported first. The items now follow the traits' declaration order.

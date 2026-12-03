@@ -329,3 +329,63 @@ both! {
         assert_eq!(Lone(Some(Box::new(Lone(None)))).eval(&Bare), 2);
     }
 }
+
+/// A trait with an associated type, for premises on a projection (`T::Out: Clone`).
+pub trait Kind {
+    type Out;
+}
+
+/// Its `Out` is `Clone`.
+pub struct Leaf;
+impl Kind for Leaf {
+    type Out = u8;
+}
+
+// `Term`'s premise `T::Out: Clone` reaches `Expr` at `T = Leaf`. `Leaf::Out` is not valid Rust
+// (E0223, ambiguous associated type), so it is not shared. `Leaf: Kind` is. (`T: Kind` is in the
+// `where` clause: the structural engine does not compile an inline `T: Kind` beside a `T::Out`
+// premise, E0220.)
+both! {
+    projection_at_a_concrete_type {
+        #[decycle] pub trait Eval { fn eval(&self, n: u32) -> u32; }
+        #[decycle] pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
+        pub struct Expr;
+        pub struct Term;
+        impl Eval for Expr where Term: Size<Leaf> {
+            fn eval(&self, n: u32) -> u32 { if n == 0 { 0 } else { Term.size(&Leaf, n - 1) + 1 } }
+        }
+        impl<T> Size<T> for Term where T: Kind, Expr: Eval, T::Out: Clone {
+            fn size(&self, _t: &T, n: u32) -> u32 { if n == 0 { 0 } else { Expr.eval(n - 1) + 1 } }
+        }
+    }
+    run {
+        assert_eq!(Expr.eval(100), 100);
+        assert_eq!(Term.size(&Leaf, 100), 100);
+    }
+}
+
+// The same premise reaches `Expr` through its own parameter, as `U::Out: Clone`. The structural
+// engine needs it (without it, `E0277`). The ranked engine does not share it (see
+// `Respell::TypeParams`).
+both! {
+    projection_at_a_parameter {
+        #[decycle] pub trait Eval<U> { fn eval(&self, u: &U, n: u32) -> u32; }
+        #[decycle] pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
+        pub struct Expr;
+        pub struct Term;
+        impl<U> Eval<U> for Expr where U: Kind, Term: Size<U> {
+            fn eval(&self, u: &U, n: u32) -> u32 {
+                if n == 0 { 0 } else { Term.size(u, n - 1) + 1 }
+            }
+        }
+        impl<T> Size<T> for Term where T: Kind, Expr: Eval<T>, T::Out: Clone {
+            fn size(&self, t: &T, n: u32) -> u32 {
+                if n == 0 { 0 } else { Expr.eval(t, n - 1) + 1 }
+            }
+        }
+    }
+    run {
+        assert_eq!(Expr.eval(&Leaf, 100), 100);
+        assert_eq!(Term.size(&Leaf, 100), 100);
+    }
+}

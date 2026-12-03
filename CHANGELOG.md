@@ -85,9 +85,11 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
   module implements the wrapper, only what that impl demands is followed:
   `impl<T, X> Size<T> for Tag<X>` passes on nothing, so callers of `Expr` need not meet `Term`'s
   premises. A wrapper whose impl is outside the module (`Box<Term>`) is taken to need every
-  member inside it. A premise that cannot be written in the receiving impl (for example, one with
-  a lifetime the bound does not fix) is skipped silently. If it was needed, you get the `E0277`
-  you got before. Impls outside the cycle are left alone.
+  member inside it. A premise that cannot be written in the receiving impl is skipped silently:
+  for example, one with a lifetime the bound does not fix, or `T::Out: Clone` where the bound maps
+  `T` to anything but a type parameter of that impl (`Term: Size<Leaf>`; `Leaf::Out` would be
+  `E0223`). If it was needed, you get the `E0277` you got before. Impls outside the cycle are left
+  alone.
 - **Breaking (ranked): a leading `::` on a one-segment trait path is the opt-out**, as it already
   was in the structural engine and for types. `impl ::Tr for X`, `where Y: ::Tr` and
   `<Y as ::Tr>::f` used to mean the module's `Tr`. Now they name `::Tr` itself, a crate in edition

@@ -35,7 +35,8 @@ pub(crate) enum Reading {
     /// pattern's. References, pointers, slices, arrays and tuples are taken apart. Any other node
     /// matches only when spelled alike and naming no parameter of either side. A receiver's
     /// parameter spelled like a concrete item of the pattern is the parameter, not the item. The
-    /// substitution parenthesizes a type where needed, and maps `T::Out` through a plain name.
+    /// substitution parenthesizes a type where needed, and maps `T::Out` only through a type
+    /// parameter of the receiver.
     Premises,
     /// For the ranked registration check. Only type parameters are variables. Lifetimes are
     /// ignored (the re-entry registry erases them). A path is compared argument for argument (a
@@ -237,7 +238,7 @@ pub(crate) fn unify_obligation(
 /// type is replaced.
 pub(crate) fn substitute(ty: &Type, subst: &Subst) -> Type {
     let vars = Params::none();
-    let mut apply = Apply::new(subst, &vars, Reading::Registration);
+    let mut apply = Apply::new(subst, &vars, &vars, Reading::Registration);
     let mut t = ty.clone();
     apply.visit_type_mut(&mut t);
     t
@@ -512,20 +513,28 @@ impl<'a> Matcher<'a> {
 
 // ----- substituting -----------------------------------------------------------------------------
 
-/// Replace the reached impl's parameters (`vars`) by what `subst` maps them to. `failed` is set
-/// when one cannot be spelled (`Reading::Premises` only).
+/// Replace the reached impl's parameters (`vars`) by what `subst` maps them to, in the terms of
+/// the impl with parameters `receiver`. `failed` is set when one cannot be spelled
+/// (`Reading::Premises` only).
 pub(crate) struct Apply<'a> {
     subst: &'a Subst,
     vars: &'a Params,
+    receiver: &'a Params,
     reading: Reading,
     pub(crate) failed: bool,
 }
 
 impl<'a> Apply<'a> {
-    pub(crate) fn new(subst: &'a Subst, vars: &'a Params, reading: Reading) -> Self {
+    pub(crate) fn new(
+        subst: &'a Subst,
+        vars: &'a Params,
+        receiver: &'a Params,
+        reading: Reading,
+    ) -> Self {
         Apply {
             subst,
             vars,
+            receiver,
             reading,
             failed: false,
         }
@@ -542,6 +551,19 @@ impl<'a> Apply<'a> {
             self.failed = true;
         }
         v
+    }
+
+    /// The receiver's type parameter that `v` is, if it is one. In a type, a `T::Out` shorthand
+    /// can be said only through such a parameter: through a concrete type it is ambiguous
+    /// (`Leaf::Out`, E0223), and through a type with arguments it is not a path (`Vec<U>::Out`).
+    fn receiver_param(&self, v: &Value) -> Option<proc_macro2::Ident> {
+        let Value::Type(_) = v else {
+            return None;
+        };
+        let ident = plain_name(v)?;
+        let name = ident.to_string();
+        (self.receiver.names.contains(&name) && !self.receiver.consts.contains(&name))
+            .then_some(ident)
     }
 }
 
@@ -591,8 +613,8 @@ impl VisitMut for Apply<'_> {
                             *ty = parenthesize(t);
                             return;
                         }
-                        // `T::Out`: only when `T` maps to a plain name.
-                        Some(v) if !whole => match plain_name(&v) {
+                        // `T::Out`: only when `T` maps to a type parameter of the receiver.
+                        Some(v) if !whole => match self.receiver_param(&v) {
                             Some(name) => path.segments[0].ident = name,
                             None => {
                                 self.failed = true;

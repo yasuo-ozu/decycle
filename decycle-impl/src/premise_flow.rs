@@ -27,10 +27,10 @@
 //!
 //! A premise that cannot be said in `I`'s terms is skipped, never copied as written: a parameter
 //! of `J` the match leaves open, a name `I` shadows with a parameter, a projection `T::Out` whose
-//! `T` maps to a non-path type, a macro, or a `Self` that is not the whole type. If `I` needed it,
-//! rustc reports the unproven bound at the user's cyclic bound. Each bound is one premise
-//! (`T: Clone + 'u` is two), and inline parameter bounds count too. The ranked engine takes fewer
-//! (`Respell::TypeParams`).
+//! `T` maps to anything but a type parameter of `I`, a macro, or a `Self` that is not the whole
+//! type. If `I` needed it, rustc reports the unproven bound at the user's cyclic bound. Each bound
+//! is one premise (`T: Clone + 'u` is two), and inline parameter bounds count too. The ranked
+//! engine takes fewer (`Respell::TypeParams`).
 //!
 //! A premise travels along at most `2n + 2` bounds (`n` impls): every simple path, plus the extra
 //! laps a cycle needs when its mapping permutes parameters. The limit only matters for a growing
@@ -832,7 +832,7 @@ fn translate(
     if !renames.is_empty() {
         RenameLifetimes(&renames).visit_where_predicate_mut(&mut pred);
     }
-    let mut apply = Apply::new(subst, vars, Reading::Premises);
+    let mut apply = Apply::new(subst, vars, receiver, Reading::Premises);
     apply.visit_where_predicate_mut(&mut pred);
     if apply.failed {
         return None;
@@ -1176,6 +1176,31 @@ mod tests {
             Respell::TypeParams,
         );
         assert_eq!(got[0], vec!["T:'x", "T:Clone", "'s:'x"]);
+    }
+
+    #[test]
+    fn a_projection_is_shared_only_through_a_type_parameter() {
+        // `T::Out` reaches `Expr` as `U::Out` through `U`. Through `Leaf` (`Leaf::Out` is
+        // ambiguous) or `Vec<U>` it cannot be said, so it is skipped. `T: Kind` is shared each time.
+        let reached_at = |bound: syn::WherePredicate| {
+            let expr: ItemImpl = parse_quote!(impl<U> Eval<U> for Expr where #bound {});
+            let term: ItemImpl = parse_quote!(
+                impl<T: Kind> Size<T> for Term where T::Out: Clone {}
+            );
+            run(&[expr, term], Respell::Any).remove(0)
+        };
+        assert_eq!(
+            reached_at(parse_quote!(Term: Size<U>)),
+            vec!["U:Kind", "U::Out:Clone"]
+        );
+        assert_eq!(
+            reached_at(parse_quote!(Term: Size<Leaf>)),
+            vec!["Leaf:Kind"]
+        );
+        assert_eq!(
+            reached_at(parse_quote!(Term: Size<Vec<U>>)),
+            vec!["Vec<U>:Kind"]
+        );
     }
 
     #[test]

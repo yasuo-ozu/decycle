@@ -370,8 +370,11 @@ actionable panic that cannot corrupt or poison other cycles or threads:
   type argument is chosen inside the body and nothing in scope can spell it;
 - an impl whose cyclic bound targets a **bare type parameter**
   (`impl<T: Cb> Ca for Wrap<T>`), or a heterogeneous side-bound cycle whose registering impl
-  does not syntactically cover what a reachable sibling needs. Such a cycle is still unbounded
-  through its other impls.
+  does not syntactically cover what a reachable sibling needs. Each impl is given the side
+  bounds of the impls its cyclic bounds reach (whatever their trait, with the generic
+  parameters mapped through the bound), so this is left to side bounds that cannot be carried:
+  one naming `Self`, or a trait bound naming a lifetime, a `for<..>` or a const parameter. Such
+  a cycle is still unbounded through its other impls.
 
 **Calls whose rank nothing pins.** In an impl's body, a call of a `#[decycle]` trait's method
 resolves to the ranked twin at the rank the impl's bounds give it. A call on a type the impl has no

@@ -179,6 +179,11 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
   part the module spells two ways; and a part an impl of the module may implement
   (`::std::vec::Vec<u8>` beside `impl<T: Loop> Loop for Vec<T>`; write `Vec<u8>`). A wrapper whose
   impl is outside the module is still reached by path only.
+- **Ranked engine: a doc comment or string that names a wrapper's parameter no longer blocks the
+  call through the wrapper.** A wrapper whose associated item uses a parameter
+  (`type Out = X::Out;`) is not planned through, so a call through it is `E0283`. Text such as
+  `/// The pair of an X and a Y` used to count as a use. Now only identifiers count, also inside
+  macros.
 - **The ranked engine's expansion is now deterministic.** In a module with several `#[decycle]`
   traits, the generated items came out in a different order on each compilation, and so did the
   error an up-front check reported first. The items now follow the traits' declaration order.

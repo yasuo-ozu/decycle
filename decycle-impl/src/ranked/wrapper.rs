@@ -157,24 +157,33 @@ fn cyclic_requirements(
 /// The type params of `im` whose inline cyclic bound the floor copy keeps on the real trait: those
 /// an associated type or const mentions. `type Out = T::Out;` is copied onto the floor and resolves
 /// through `T: Tr`.
+///
+/// A mention is an ident token of the item, macros included. A doc comment or string literal
+/// naming `T` is not one.
 fn floor_kept_params(im: &ItemImpl) -> HashSet<Ident> {
-    let params = crate::names::type_param_idents(&im.generics);
-    let mut out = HashSet::new();
-    for item in &im.items {
-        if matches!(item, ImplItem::Fn(_)) {
-            continue;
-        }
-        let tokens = quote!(#item).to_string();
-        for p in &params {
-            if tokens
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|t| p == t)
-            {
-                out.insert(p.clone());
+    fn idents(tokens: TokenStream, out: &mut HashSet<String>) {
+        for tt in tokens {
+            match tt {
+                proc_macro2::TokenTree::Ident(i) => {
+                    out.insert(i.to_string());
+                }
+                proc_macro2::TokenTree::Group(g) => idents(g.stream(), out),
+                _ => {}
             }
         }
     }
-    out
+    let mut words = HashSet::new();
+    for item in im
+        .items
+        .iter()
+        .filter(|item| !matches!(item, ImplItem::Fn(_)))
+    {
+        idents(quote!(#item), &mut words);
+    }
+    crate::names::type_param_idents(&im.generics)
+        .into_iter()
+        .filter(|p| words.contains(&p.to_string()))
+        .collect()
 }
 
 /// The generics of `im`'s floor copy (`impl<..> TrRanked<()> for SelfTy`): the where clause without

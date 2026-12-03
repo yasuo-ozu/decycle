@@ -5,6 +5,7 @@ use super::*;
 use crate::generics_fmt::{params_decl, params_use, wrap_angle, DeclBounds};
 // See through `(T)` and invisible groups, so the shape checks below match on the real type.
 use crate::names::strip_parens;
+use syn::punctuated::Punctuated;
 
 /// An expression that reinterprets the receiver `self` into `target`-space (a same-layout type).
 /// `&self`/`&mut self` use a pointer cast; any other receiver — owned `self`, or a custom type such as
@@ -32,143 +33,67 @@ fn receiver_cast(r: &syn::Receiver, target: &Type, nonce: u64) -> TokenStream {
 /// Replace every `Self` type occurrence in `ty` with `replacement`. Descends into fn-pointer
 /// (`fn(&Self)`), trait-object (`dyn Fn(&Self)`) and `impl Trait` (`impl Fn(&Self)`) types too — a
 /// `Self` buried in a higher-order argument must be cast into `replacement`-space like any other.
+///
+/// It reaches the types of a type (qualified-path selves, `<..>` and `Fn(..)` type arguments, fn
+/// pointer arguments, the bounds of a trait object or `impl Trait`), and nothing else: not an
+/// associated-type binding or constraint (`Tr<Out = Self>`), not an expression (an array length,
+/// a const argument), and not a macro.
 pub(crate) fn subst_self(ty: &Type, replacement: &Type) -> Type {
-    match ty {
-        Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("Self") => replacement.clone(),
-        Type::Path(tp) => {
-            let mut tp = tp.clone();
-            // A `Self` in qself position (`<Self as Tr>::Out`) is substituted too. (Callers resolve
-            // `Self`-rooted projections via `normalize_projections` FIRST, so by the time a type
-            // reaches this substitution no unresolvable projection remains — this arm is
-            // belt-and-braces for the resolvable leftovers.)
-            if let Some(q) = &mut tp.qself {
-                *q.ty = subst_self(&q.ty, replacement);
-            }
-            for seg in tp.path.segments.iter_mut() {
-                subst_self_in_args(&mut seg.arguments, replacement);
-            }
-            Type::Path(tp)
-        }
-        Type::Reference(r) => {
-            let mut r = r.clone();
-            r.elem = Box::new(subst_self(&r.elem, replacement));
-            Type::Reference(r)
-        }
-        Type::Ptr(p) => {
-            let mut p = p.clone();
-            p.elem = Box::new(subst_self(&p.elem, replacement));
-            Type::Ptr(p)
-        }
-        Type::Tuple(t) => {
-            let mut t = t.clone();
-            t.elems = t.elems.iter().map(|e| subst_self(e, replacement)).collect();
-            Type::Tuple(t)
-        }
-        Type::Array(a) => {
-            let mut a = a.clone();
-            a.elem = Box::new(subst_self(&a.elem, replacement));
-            Type::Array(a)
-        }
-        Type::Slice(s) => {
-            let mut s = s.clone();
-            s.elem = Box::new(subst_self(&s.elem, replacement));
-            Type::Slice(s)
-        }
-        Type::Paren(p) => {
-            let mut p = p.clone();
-            p.elem = Box::new(subst_self(&p.elem, replacement));
-            Type::Paren(p)
-        }
-        Type::Group(g) => {
-            let mut g = g.clone();
-            g.elem = Box::new(subst_self(&g.elem, replacement));
-            Type::Group(g)
-        }
-        Type::BareFn(bf) => {
-            let mut bf = bf.clone();
-            for input in bf.inputs.iter_mut() {
-                input.ty = subst_self(&input.ty, replacement);
-            }
-            if let syn::ReturnType::Type(_, t) = &mut bf.output {
-                **t = subst_self(t, replacement);
-            }
-            Type::BareFn(bf)
-        }
-        Type::TraitObject(to) => {
-            let mut to = to.clone();
-            subst_self_in_bounds(&mut to.bounds, replacement);
-            Type::TraitObject(to)
-        }
-        Type::ImplTrait(it) => {
-            let mut it = it.clone();
-            subst_self_in_bounds(&mut it.bounds, replacement);
-            Type::ImplTrait(it)
-        }
-        other => other.clone(),
-    }
-}
-
-/// Substitute `Self` inside a path segment's arguments — both `<..>` and `Fn(..)`-sugar forms.
-fn subst_self_in_args(args: &mut PathArguments, replacement: &Type) {
-    match args {
-        PathArguments::AngleBracketed(ab) => {
-            for a in ab.args.iter_mut() {
-                if let GenericArgument::Type(t) = a {
-                    *t = subst_self(t, replacement);
+    struct SubstSelf<'a>(&'a Type);
+    impl syn::visit_mut::VisitMut for SubstSelf<'_> {
+        fn visit_type_mut(&mut self, ty: &mut Type) {
+            match ty {
+                Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("Self") => {
+                    *ty = self.0.clone()
                 }
+                _ => syn::visit_mut::visit_type_mut(self, ty),
             }
         }
-        PathArguments::Parenthesized(p) => {
-            for t in p.inputs.iter_mut() {
-                *t = subst_self(t, replacement);
-            }
-            if let syn::ReturnType::Type(_, t) = &mut p.output {
-                **t = subst_self(t, replacement);
-            }
-        }
-        PathArguments::None => {}
+        fn visit_assoc_type_mut(&mut self, _: &mut syn::AssocType) {}
+        fn visit_assoc_const_mut(&mut self, _: &mut syn::AssocConst) {}
+        fn visit_constraint_mut(&mut self, _: &mut syn::Constraint) {}
+        fn visit_expr_mut(&mut self, _: &mut syn::Expr) {}
     }
+    let mut ty = ty.clone();
+    syn::visit_mut::VisitMut::visit_type_mut(&mut SubstSelf(replacement), &mut ty);
+    ty
 }
 
-/// Substitute `Self` inside the trait bounds of a `dyn`/`impl Trait` type.
-fn subst_self_in_bounds(
-    bounds: &mut syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
-    replacement: &Type,
-) {
-    for b in bounds.iter_mut() {
-        if let syn::TypeParamBound::Trait(tb) = b {
-            for seg in tb.path.segments.iter_mut() {
-                subst_self_in_args(&mut seg.arguments, replacement);
-            }
-        }
-    }
-}
-
-/// A `::<T, N>` turbofish for a method's own type/const generics (lifetimes inferred), or empty.
-fn method_turbofish(sig: &syn::Signature) -> TokenStream {
-    let args = crate::generics_fmt::type_const_idents(&sig.generics);
-    if args.is_empty() {
-        quote!()
-    } else {
-        quote!( ::< #(#args),* > )
-    }
+/// The call forwarding `sig`'s method into `target`-space through `callee` (`<T as Tr>::m`): the
+/// receiver and `Self`-typed arguments cast into it, the method's own type/const generics
+/// turbofished (lifetimes inferred) so a non-inferable one resolves, and a returned value cast back.
+fn forward_call(
+    callee: TokenStream,
+    sig: &syn::Signature,
+    target: &Type,
+    ctx: &ProjCtx,
+    nonce: u64,
+) -> syn::Result<TokenStream> {
+    let mut args: Vec<TokenStream> = sig
+        .receiver()
+        .map(|r| receiver_cast(r, target, nonce))
+        .into_iter()
+        .collect();
+    args.extend(forward_args(sig, target, ctx, nonce)?);
+    let margs = crate::generics_fmt::type_const_idents(&sig.generics);
+    let call = quote!(#callee #(if !margs.is_empty()) { ::< #(#margs),* > } ( #(#args),* ));
+    let cast = cast_ident(nonce);
+    Ok(match &sig.output {
+        ReturnType::Default => quote!(#call;),
+        ReturnType::Type(..) => quote!(unsafe { #cast(#call) }),
+    })
 }
 
 pub(crate) fn codegen_scc(model: &Model, scc: &Scc) -> syn::Result<TokenStream> {
-    let mut out = TokenStream::new();
-
     // Paired impls per (member, this-trait impl block): body on the terminator, natural delegates.
     // (The `__MTerm` structs themselves are emitted once, crate-side, by `emit_terminators` — a member
     // cyclic under several traits must not redefine its terminator per-trait.)
-    for im in &model.impls {
-        let m = im.self_ident.to_string();
-        if !scc.contains(&m, &im.trait_key) {
-            continue;
-        }
-        out.extend(make_impls(model, scc, im)?);
-    }
-
-    Ok(out)
+    model
+        .impls
+        .iter()
+        .filter(|im| scc.contains(&im.self_ident.to_string(), &im.trait_key))
+        .map(|im| make_impls(model, scc, im))
+        .collect()
 }
 
 /// `#[repr(transparent)] <vis> struct __MTerm<params>(<vis> M<params>) <where M's own clause>;` — the
@@ -186,14 +111,14 @@ pub(crate) fn codegen_scc(model: &Model, scc: &Scc) -> syn::Result<TokenStream> 
 pub(crate) fn make_term_item(member: &Adt, nonce: u64) -> TokenStream {
     let term = term_ident(&member.ident.to_string(), nonce);
     let m_id = &member.ident;
-    let vis = member.vis();
+    let vis = &member.vis;
     let decl = params_decl(&member.generics, DeclBounds::Keep);
     let uses = params_use(&member.generics);
     let decl_angle = wrap_angle(&decl);
     let use_angle = wrap_angle(&uses);
     // Replicate the type's `#[cfg]`s so a cfg-gated cyclic type's terminator strips with it (else the
     // terminator would wrap a type rustc removed → E0412).
-    let cfgs = crate::extract_cfg_attrs(member.attrs());
+    let cfgs = crate::extract_cfg_attrs(&member.attrs);
     let where_clause = member.generics.where_clause.as_ref();
     quote! {
         #(#cfgs)*
@@ -208,24 +133,13 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     let adt = model.adts.get(&m).unwrap();
     let m_ident = &adt.ident;
     let self_args = &im.self_args;
-    let trait_path = im
-        .item
-        .trait_
-        .as_ref()
-        .map(|(_, p, _)| p.clone())
-        .unwrap();
+    let trait_path = im.item.trait_.as_ref().map(|(_, p, _)| p.clone()).unwrap();
 
     // natural self type `M<self_args>` and its terminator `__MTerm<self_args>` (same layout).
-    let (natural, term_ty): (Type, Type) = if self_args.is_empty() {
-        let term = term_ident(&m, model.nonce);
-        (parse_quote!(#m_ident), parse_quote!(#term))
-    } else {
-        let term = term_ident(&m, model.nonce);
-        (
-            parse_quote!(#m_ident< #(#self_args),* >),
-            parse_quote!(#term< #(#self_args),* >),
-        )
-    };
+    let term = term_ident(&m, model.nonce);
+    let args = (!self_args.is_empty()).then(|| quote!(< #(#self_args),* >));
+    let natural: Type = parse_quote!(#m_ident #args);
+    let term_ty: Type = parse_quote!(#term #args);
 
     // `reduced` (all cyclic preds dropped) drives the terminator + natural impls; `local` (only wrapped
     // cyclic preds dropped) drives each method's local `__DecycleBody` impl so bare cyclic bounds still
@@ -239,10 +153,10 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     // `__DecycleBody` trait is safe, so its impl is unaffected.
     let unsafety = &im.item.unsafety;
 
-    let mut assertions = TokenStream::new();
-    for sw in &stripped_wrapped {
-        assertions.extend(emit_forwarding_assertion(sw, scc, &reduced));
-    }
+    let assertions: TokenStream = stripped_wrapped
+        .iter()
+        .map(|sw| emit_forwarding_assertion(sw, scc, &reduced))
+        .collect();
 
     // Pass 1: associated items (types/consts). They go on BOTH the natural and terminator impls, and
     // (as decls) into each method's local `__DecycleBody` so a `Self::Assoc` in a body resolves.
@@ -267,12 +181,16 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     // the generated impls are of the same trait for a DIFFERENT self type, so such a position has to
     // read `Self` again or the terminator impl mismatches the trait it implements (E0053, whose
     // "help" names the generated `__ATerm`).
+    // Both emitters classify `Self::Out` through this one context — if they disagreed, one side
+    // would cast an argument the other forwards verbatim.
+    let proj = ProjCtx::new(&assoc_items, &trait_path);
     let cx = ImplCx {
         natural: &natural,
         term_ty: &term_ty,
         local: &local,
         reduced: &reduced,
         assoc_items: &assoc_items,
+        proj: &proj,
         trait_path: &trait_path,
         nonce: model.nonce,
     };
@@ -299,7 +217,7 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     // if either is cfg-gated out, the generated machinery (which references the natural type) must
     // strip with it rather than reference a removed item.
     let mut cfgs = crate::extract_cfg_attrs(&im.item.attrs);
-    cfgs.extend(crate::extract_cfg_attrs(adt.attrs()));
+    cfgs.extend(crate::extract_cfg_attrs(&adt.attrs));
 
     Ok(quote! {
         #assertions
@@ -328,6 +246,8 @@ struct ImplCx<'a> {
     reduced: &'a syn::Generics,
     /// The impl's associated items (types and consts).
     assoc_items: &'a [&'a ImplItem],
+    /// The context resolving the impl's `Self` projections.
+    proj: &'a ProjCtx,
     /// The trait being implemented, as written.
     trait_path: &'a syn::Path,
     nonce: u64,
@@ -358,170 +278,119 @@ fn canonicalize_method_sig(
         (out.sig.inputs.first_mut(), decl.inputs.first())
     {
         if r.colon_token.is_some() {
-            *r.ty = canon_self(&r.ty, &dr.ty, self_ty);
+            canon_self(&mut r.ty, &dr.ty, self_ty);
         }
     }
     // Typed parameters, matched by position against the declaration's own typed parameters.
-    let decl_typed: Vec<&syn::PatType> = decl
+    let typed = |a: &syn::FnArg| matches!(a, syn::FnArg::Typed(_));
+    for (input, d) in out
+        .sig
         .inputs
-        .iter()
-        .filter_map(|a| match a {
-            syn::FnArg::Typed(pt) => Some(pt),
-            _ => None,
-        })
-        .collect();
-    let mut ix = 0usize;
-    for input in out.sig.inputs.iter_mut() {
-        if let syn::FnArg::Typed(pt) = input {
-            if let Some(d) = decl_typed.get(ix) {
-                *pt.ty = canon_self(&pt.ty, &d.ty, self_ty);
-            }
-            ix += 1;
+        .iter_mut()
+        .filter(|a| typed(a))
+        .zip(decl.inputs.iter().filter(|a| typed(a)))
+    {
+        if let (syn::FnArg::Typed(pt), syn::FnArg::Typed(d)) = (input, d) {
+            canon_self(&mut pt.ty, &d.ty, self_ty);
         }
     }
-    if let (ReturnType::Type(_, t), ReturnType::Type(_, d)) = (&mut out.sig.output, &decl.output) {
-        **t = canon_self(t, d, self_ty);
-    }
+    canon_self_output(&mut out.sig.output, &decl.output, self_ty);
     out
 }
 
 /// Walk an impl type and its declared counterpart in parallel, replacing the impl's spelling with
 /// `Self` exactly where the declaration says `Self` **and** the impl spells this impl's self type.
-/// Any other shape is returned untouched.
-fn canon_self(impl_ty: &Type, decl_ty: &Type, self_ty: &Type) -> Type {
+/// Any other shape is left untouched.
+fn canon_self(ty: &mut Type, decl_ty: &Type, self_ty: &Type) {
     // Keep the impl side's parens/groups (a macro-expanded type arrives group-wrapped) and descend.
-    match impl_ty {
-        Type::Paren(p) => {
-            let mut p = p.clone();
-            p.elem = Box::new(canon_self(&p.elem, decl_ty, self_ty));
-            return Type::Paren(p);
-        }
-        Type::Group(g) => {
-            let mut g = g.clone();
-            g.elem = Box::new(canon_self(&g.elem, decl_ty, self_ty));
-            return Type::Group(g);
-        }
+    match ty {
+        Type::Paren(p) => return canon_self(&mut p.elem, decl_ty, self_ty),
+        Type::Group(g) => return canon_self(&mut g.elem, decl_ty, self_ty),
         _ => {}
     }
     let decl = strip_parens(decl_ty);
     if is_plain_self(decl) {
-        return if same_spelling(impl_ty, self_ty) {
-            parse_quote!(Self)
-        } else {
-            impl_ty.clone()
-        };
+        if same_spelling(ty, self_ty) {
+            *ty = parse_quote!(Self);
+        }
+        return;
     }
-    match (impl_ty, decl) {
-        (Type::Reference(i), Type::Reference(d)) => {
-            let mut i = i.clone();
-            i.elem = Box::new(canon_self(&i.elem, &d.elem, self_ty));
-            Type::Reference(i)
-        }
-        (Type::Ptr(i), Type::Ptr(d)) => {
-            let mut i = i.clone();
-            i.elem = Box::new(canon_self(&i.elem, &d.elem, self_ty));
-            Type::Ptr(i)
-        }
-        (Type::Slice(i), Type::Slice(d)) => {
-            let mut i = i.clone();
-            i.elem = Box::new(canon_self(&i.elem, &d.elem, self_ty));
-            Type::Slice(i)
-        }
-        (Type::Array(i), Type::Array(d)) => {
-            let mut i = i.clone();
-            i.elem = Box::new(canon_self(&i.elem, &d.elem, self_ty));
-            Type::Array(i)
-        }
+    match (ty, decl) {
+        (Type::Reference(i), Type::Reference(d)) => canon_self(&mut i.elem, &d.elem, self_ty),
+        (Type::Ptr(i), Type::Ptr(d)) => canon_self(&mut i.elem, &d.elem, self_ty),
+        (Type::Slice(i), Type::Slice(d)) => canon_self(&mut i.elem, &d.elem, self_ty),
+        (Type::Array(i), Type::Array(d)) => canon_self(&mut i.elem, &d.elem, self_ty),
         (Type::Tuple(i), Type::Tuple(d)) if i.elems.len() == d.elems.len() => {
-            let mut i = i.clone();
-            for (e, de) in i.elems.iter_mut().zip(d.elems.iter()) {
-                *e = canon_self(e, de, self_ty);
+            for (e, de) in i.elems.iter_mut().zip(&d.elems) {
+                canon_self(e, de, self_ty);
             }
-            Type::Tuple(i)
         }
         (Type::Path(i), Type::Path(d))
             if i.qself.is_none()
                 && d.qself.is_none()
                 && i.path.segments.len() == d.path.segments.len() =>
         {
-            let mut i = i.clone();
-            for (seg, dseg) in i.path.segments.iter_mut().zip(d.path.segments.iter()) {
-                seg.arguments = canon_self_args(&seg.arguments, &dseg.arguments, self_ty);
+            for (seg, dseg) in i.path.segments.iter_mut().zip(&d.path.segments) {
+                canon_self_args(&mut seg.arguments, &dseg.arguments, self_ty);
             }
-            Type::Path(i)
         }
         (Type::BareFn(i), Type::BareFn(d)) if i.inputs.len() == d.inputs.len() => {
-            let mut i = i.clone();
-            for (a, da) in i.inputs.iter_mut().zip(d.inputs.iter()) {
-                a.ty = canon_self(&a.ty, &da.ty, self_ty);
+            for (a, da) in i.inputs.iter_mut().zip(&d.inputs) {
+                canon_self(&mut a.ty, &da.ty, self_ty);
             }
-            if let (syn::ReturnType::Type(_, t), syn::ReturnType::Type(_, dt)) =
-                (&mut i.output, &d.output)
-            {
-                **t = canon_self(t, dt, self_ty);
-            }
-            Type::BareFn(i)
+            canon_self_output(&mut i.output, &d.output, self_ty);
         }
         (Type::TraitObject(i), Type::TraitObject(d)) => {
-            let mut i = i.clone();
-            canon_self_bounds(&mut i.bounds, &d.bounds, self_ty);
-            Type::TraitObject(i)
+            canon_self_bounds(&mut i.bounds, &d.bounds, self_ty)
         }
         (Type::ImplTrait(i), Type::ImplTrait(d)) => {
-            let mut i = i.clone();
-            canon_self_bounds(&mut i.bounds, &d.bounds, self_ty);
-            Type::ImplTrait(i)
+            canon_self_bounds(&mut i.bounds, &d.bounds, self_ty)
         }
-        _ => impl_ty.clone(),
+        _ => {}
+    }
+}
+
+/// [`canon_self`] through a return type, when both sides have one.
+fn canon_self_output(output: &mut ReturnType, decl: &ReturnType, self_ty: &Type) {
+    if let (ReturnType::Type(_, t), ReturnType::Type(_, d)) = (output, decl) {
+        canon_self(t, d, self_ty);
     }
 }
 
 /// [`canon_self`] through a path segment's arguments — both `<..>` and `Fn(..)`-sugar forms.
-fn canon_self_args(
-    impl_args: &PathArguments,
-    decl_args: &PathArguments,
-    self_ty: &Type,
-) -> PathArguments {
-    match (impl_args, decl_args) {
+fn canon_self_args(args: &mut PathArguments, decl_args: &PathArguments, self_ty: &Type) {
+    match (args, decl_args) {
         (PathArguments::AngleBracketed(i), PathArguments::AngleBracketed(d))
             if i.args.len() == d.args.len() =>
         {
-            let mut i = i.clone();
-            for (a, da) in i.args.iter_mut().zip(d.args.iter()) {
+            for (a, da) in i.args.iter_mut().zip(&d.args) {
                 match (a, da) {
                     (GenericArgument::Type(t), GenericArgument::Type(dt)) => {
-                        *t = canon_self(t, dt, self_ty);
+                        canon_self(t, dt, self_ty)
                     }
                     (GenericArgument::AssocType(at), GenericArgument::AssocType(dat)) => {
-                        at.ty = canon_self(&at.ty, &dat.ty, self_ty);
+                        canon_self(&mut at.ty, &dat.ty, self_ty)
                     }
                     _ => {}
                 }
             }
-            PathArguments::AngleBracketed(i)
         }
         (PathArguments::Parenthesized(i), PathArguments::Parenthesized(d))
             if i.inputs.len() == d.inputs.len() =>
         {
-            let mut i = i.clone();
-            for (t, dt) in i.inputs.iter_mut().zip(d.inputs.iter()) {
-                *t = canon_self(t, dt, self_ty);
+            for (t, dt) in i.inputs.iter_mut().zip(&d.inputs) {
+                canon_self(t, dt, self_ty);
             }
-            if let (syn::ReturnType::Type(_, t), syn::ReturnType::Type(_, dt)) =
-                (&mut i.output, &d.output)
-            {
-                **t = canon_self(t, dt, self_ty);
-            }
-            PathArguments::Parenthesized(i)
+            canon_self_output(&mut i.output, &d.output, self_ty);
         }
-        _ => impl_args.clone(),
+        _ => {}
     }
 }
 
 /// [`canon_self`] through the trait bounds of a `dyn`/`impl Trait` type (bounds matched by position).
 fn canon_self_bounds(
-    bounds: &mut syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
-    decl: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    bounds: &mut Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    decl: &Punctuated<syn::TypeParamBound, syn::Token![+]>,
     self_ty: &Type,
 ) {
     if bounds.len() != decl.len() {
@@ -533,7 +402,7 @@ fn canon_self_bounds(
                 continue;
             }
             for (seg, dseg) in tb.path.segments.iter_mut().zip(dtb.path.segments.iter()) {
-                seg.arguments = canon_self_args(&seg.arguments, &dseg.arguments, self_ty);
+                canon_self_args(&mut seg.arguments, &dseg.arguments, self_ty);
             }
         }
     }
@@ -611,11 +480,9 @@ fn reject_self_mentioning_method_bounds(sig: &syn::Signature, ctx: &ProjCtx) -> 
                        both. Take a concrete form the layout cast can reinterpret instead: \
                        `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, \
                        which supports the generic form).";
-    for p in &sig.generics.params {
-        if let GenericParam::Type(tp) = p {
-            if bounds_mention_self_resolved(&tp.bounds, ctx) {
-                return Err(syn::Error::new_spanned(p, MSG));
-            }
+    for tp in sig.generics.type_params() {
+        if bounds_mention_self_resolved(&tp.bounds, ctx) {
+            return Err(syn::Error::new_spanned(tp, MSG));
         }
     }
     for pred in sig.generics.where_clause.iter().flat_map(|w| &w.predicates) {
@@ -634,7 +501,7 @@ fn reject_self_mentioning_method_bounds(sig: &syn::Signature, ctx: &ProjCtx) -> 
 /// bound would not compile on both sides either way, and this keeps the *bound* diagnostic — which
 /// names the real problem — rather than the projection one).
 fn bounds_mention_self_resolved(
-    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    bounds: &Punctuated<syn::TypeParamBound, syn::Token![+]>,
     ctx: &ProjCtx,
 ) -> bool {
     if !bounds_mention_self(bounds) {
@@ -684,13 +551,12 @@ fn rec_method(
         local: reduced,
         reduced: outer,
         assoc_items,
-        trait_path,
+        proj: ctx,
         nonce,
         ..
     } = *cx;
     let attrs = &f.attrs;
     let vis = &f.vis;
-    let ctx = ProjCtx::new(assoc_items, trait_path);
     // `async fn` returns an OPAQUE future (`impl Future`). The dispatch would `transmute_copy` the
     // terminator's future into the natural type's future — two distinct anonymous types — which is
     // unsound (the layout cast reinterprets an un-polled future). The size guard catches it only when
@@ -724,7 +590,7 @@ fn rec_method(
             // Resolve `Self::Out`-style projections first, so the check sees what the type MEANS
             // (`impl Fn(&Self::Out)` with `type Out = Self` is the unnameable shape; with
             // `type Out = i64` it is harmless). Unresolvable projections error here, up-front.
-            let nty = normalize_projections(&pt.ty, &ctx, 0)?;
+            let nty = normalized(&pt.ty, ctx, 0)?;
             if has_self_mentioning_impl_trait(&nty) {
                 return Err(syn::Error::new_spanned(
                     &pt.ty,
@@ -741,9 +607,9 @@ fn rec_method(
     // both. Reject it here, on the user's own bound, instead of emitting three E0277s that name
     // `__DecycleBody`/`__ATerm`. The trait's own declaration is checked too, so an impl that spells
     // the bound concretely (`F: Fn(&A)` for a declared `F: Fn(&Self)`) is caught just the same.
-    reject_self_mentioning_method_bounds(&f.sig, &ctx)?;
+    reject_self_mentioning_method_bounds(&f.sig, ctx)?;
     if let Some(d) = decl_sig {
-        reject_self_mentioning_method_bounds(d, &ctx)?;
+        reject_self_mentioning_method_bounds(d, ctx)?;
     }
     // Rewrite destructured / `mut` / `ref` params to fresh idents so the dispatch can forward them;
     // the original patterns are rebound at the top of the body. A `mut self` receiver's `mut` is
@@ -768,12 +634,10 @@ fn rec_method(
     run_sig.ident = run.clone();
     for input in run_sig.inputs.iter_mut() {
         if let syn::FnArg::Typed(pt) = input {
-            *pt.ty = normalize_projections(&pt.ty, &ctx, 0)?;
+            normalize_projections(&mut pt.ty, ctx, 0)?;
         }
     }
-    if let ReturnType::Type(_, t) = &mut run_sig.output {
-        **t = normalize_projections(t, &ctx, 0)?;
-    }
+    normalize_in_output(&mut run_sig.output, ctx, 0)?;
     // The body-holding impl fn carries the user's `mut self` back (stripped from the decl above) so
     // the body's mutation of `self` still compiles; a by-value receiver's binding mode is free to
     // differ between a trait decl and its impl.
@@ -800,29 +664,18 @@ fn rec_method(
     // real trait's, which is the one the user meant. The TYPE namespace has no such problem —
     // `Self::Out` resolves with both traits in scope — so the type decls stay (and they are what
     // `normalize_projections` reads).
-    let assoc_types: Vec<&&ImplItem> = assoc_items
+    let assoc_types: Vec<&syn::ImplItemType> = assoc_items
         .iter()
-        .filter(|it| matches!(it, ImplItem::Type(_)))
+        .filter_map(|it| match it {
+            ImplItem::Type(t) => Some(t),
+            _ => None,
+        })
         .collect();
-    let assoc_decls: Vec<TokenStream> = assoc_types.iter().map(|it| assoc_decl(it)).collect();
-    let assoc_defs: Vec<TokenStream> = assoc_types.iter().map(|it| it.to_token_stream()).collect();
 
     // dispatch: cast receiver + any Self-typed args into natural-space, forward the rest, call __run,
     // cast result up.
-    let mut call_args: Vec<TokenStream> = Vec::new();
-    if let Some(r) = outer_sig.receiver() {
-        call_args.push(receiver_cast(r, natural, nonce));
-    }
-    call_args.extend(forward_args(outer_sig, natural, &ctx, nonce)?);
-    let turbofish = method_turbofish(outer_sig);
-    let call = quote! {
-        < #natural as #body_tr #use_g >::#run #turbofish ( #(#call_args),* )
-    };
-    let cast = cast_ident(nonce);
-    let dispatch = match &outer_sig.output {
-        ReturnType::Default => quote! { #call; },
-        ReturnType::Type(..) => quote! { unsafe { #cast(#call) } },
-    };
+    let callee = quote!(< #natural as #body_tr #use_g >::#run);
+    let dispatch = forward_call(callee, outer_sig, natural, ctx, nonce)?;
 
     let inline = inline_attr(attrs);
     // Replicate `#[track_caller]` / lint / hint attrs onto the body-bearing `__run` too — otherwise
@@ -842,11 +695,11 @@ fn rec_method(
     Ok(quote! {
         #inline #(#prop)* #vis #outer_sig {
             trait #body_tr #trait_g : Sized #trait_where {
-                #(#assoc_decls)*
+                #(for t in &assoc_types) { #{assoc_decl(t)} }
                 #run_sig ;
             }
             impl #impl_g #body_tr #use_g for #natural #where_g {
-                #(#assoc_defs)*
+                #(#assoc_types)*
                 // `run_sig_impl`, not `run_sig`: this copy carries the user's `mut self` back.
                 // The trait decl above must not have it (a receiver pattern is illegal in a
                 // bodiless fn), but the body below may well assign through `self`.
@@ -879,39 +732,19 @@ fn body_trait_where(outer: &syn::Generics) -> TokenStream {
         .where_clause
         .iter()
         .flat_map(|w| &w.predicates)
-        .filter(|p| match p {
-            WherePredicate::Type(pt) => !pt.bounds.iter().any(|b| match b {
-                syn::TypeParamBound::Trait(tb) => tb
-                    .path
-                    .segments
-                    .iter()
-                    .any(|s| s.ident == "Self" || args_mention_self(&s.arguments)),
-                _ => false,
-            }),
-            _ => true,
-        })
+        .filter(|p| !matches!(p, WherePredicate::Type(pt) if bounds_mention_self(&pt.bounds)))
         .collect();
-    if preds.is_empty() {
-        quote!()
-    } else {
-        quote!(where #(#preds),*)
-    }
+    quote!(#(if !preds.is_empty()) { where #(#preds),* })
 }
 
-/// The trait-declaration form of an associated impl item: `type Out = i64;` → `type Out;`.
+/// The trait-declaration form of an associated type: `type Out = i64;` → `type Out;`.
 ///
 /// Associated CONSTS have no declaration form here on purpose — declaring one on the local
 /// `__DecycleBody` trait makes every `Self::K` in a body ambiguous against the real trait's own
-/// const (E0034). The caller filters to associated types before calling this.
-fn assoc_decl(item: &ImplItem) -> TokenStream {
-    match item {
-        ImplItem::Type(t) => {
-            let id = &t.ident;
-            let (ig, _, wg) = t.generics.split_for_impl();
-            quote! { type #id #ig #wg ; }
-        }
-        _ => quote!(),
-    }
+/// const (E0034).
+fn assoc_decl(t: &syn::ImplItemType) -> TokenStream {
+    let (ig, _, wg) = t.generics.split_for_impl();
+    quote! { type #{&t.ident} #ig #wg ; }
 }
 
 /// `#[inline]` for a generated dispatch shim, unless the user's own method already carries an
@@ -920,11 +753,7 @@ fn assoc_decl(item: &ImplItem) -> TokenStream {
 /// the natural→terminator→`__run` chain to a direct call even without LTO (the user body lives in the
 /// un-attributed `__run`, so this never force-duplicates user code).
 fn inline_attr(attrs: &[Attribute]) -> TokenStream {
-    if attrs.iter().any(|a| a.path().is_ident("inline")) {
-        quote!()
-    } else {
-        quote!(#[inline])
-    }
+    quote!(#(if !attrs.iter().any(|a| a.path().is_ident("inline"))) { #[inline] })
 }
 
 /// Delegating method on the natural type: cast the receiver (if any) into `Rec`-space, call the Rec
@@ -933,36 +762,20 @@ fn nat_method(f: &syn::ImplItemFn, cx: &ImplCx) -> syn::Result<TokenStream> {
     let ImplCx {
         term_ty: closed_rec,
         trait_path,
-        assoc_items,
+        proj: ctx,
         nonce,
         ..
     } = *cx;
     let attrs = &f.attrs;
     let vis = &f.vis;
-    // Same projection context as the terminator side, so both classify `Self::Out` identically —
-    // if they disagreed, one side would cast an argument the other forwards verbatim.
-    let ctx = ProjCtx::new(assoc_items, trait_path);
     // The receiver's `mut` is dropped: this natural method only forwards, it never mutates
     // `self`, and the binding mode of a by-value receiver is local to each fn.
     let (norm_sig, _, _) = normalize_sig(&f.sig, nonce);
     let sig = &norm_sig;
-    let name = &sig.ident;
-    let mut call_args: Vec<TokenStream> = Vec::new();
-    if let Some(r) = sig.receiver() {
-        call_args.push(receiver_cast(r, closed_rec, nonce));
-    }
-    call_args.extend(forward_args(sig, closed_rec, &ctx, nonce)?);
-    // forward the method's own type/const generics (lifetimes inferred) so non-inferable params resolve
-    let turbofish = method_turbofish(sig);
-    let call = quote! { < #closed_rec as #trait_path >::#name #turbofish ( #(#call_args),* ) };
-    let cast = cast_ident(nonce);
+    let callee = quote!(< #closed_rec as #trait_path >::#{&sig.ident});
+    let body = forward_call(callee, sig, closed_rec, ctx, nonce)?;
     let inline = inline_attr(attrs);
-    match &sig.output {
-        ReturnType::Default => Ok(quote! { #inline #(#attrs)* #vis #sig { #call; } }),
-        ReturnType::Type(..) => Ok(quote! {
-            #inline #(#attrs)* #vis #sig { unsafe { #cast(#call) } }
-        }),
-    }
+    Ok(quote! { #inline #(#attrs)* #vis #sig { #body } })
 }
 
 /// Re-wrap a `&dyn Fn(..)`-shaped argument that mentions `Self` into `target`-space.
@@ -1096,16 +909,15 @@ fn forward_args(
     let cast = cast_ident(nonce);
     for a in &sig.inputs {
         if let syn::FnArg::Typed(pt) = a {
-            let id = match &*pt.pat {
-                syn::Pat::Ident(pi) => &pi.ident,
-                _ => {
-                    return Err(syn::Error::new(
+            let id =
+                match &*pt.pat {
+                    syn::Pat::Ident(pi) => &pi.ident,
+                    _ => return Err(syn::Error::new(
                         pt.span(),
                         "#[decycle(structural)]: only simple identifier parameters are supported",
-                    ))
-                }
-            };
-            let ty = normalize_projections(&pt.ty, ctx, 0)?;
+                    )),
+                };
+            let ty = normalized(&pt.ty, ctx, 0)?;
             if mentions_self(&ty) {
                 // A trait object may NOT be punned: `dyn Fn(&A)` and `dyn Fn(&ATerm)` are
                 // different traits, so transmuting the wide pointer keeps a vtable naming the
@@ -1191,9 +1003,11 @@ fn mentions_self(ty: &Type) -> bool {
     match ty {
         Type::Path(tp) => {
             tp.qself.as_ref().is_some_and(|q| mentions_self(&q.ty))
-                || tp.path.segments.iter().any(|seg| {
-                    seg.ident == "Self" || args_mention_self(&seg.arguments)
-                })
+                || tp
+                    .path
+                    .segments
+                    .iter()
+                    .any(|seg| seg.ident == "Self" || args_mention_self(&seg.arguments))
         }
         Type::Reference(r) => mentions_self(&r.elem),
         Type::Ptr(p) => mentions_self(&p.elem),
@@ -1218,9 +1032,11 @@ fn args_mention_self(args: &PathArguments) -> bool {
             GenericArgument::Type(t) => mentions_self(t),
             GenericArgument::AssocType(at) => mentions_self(&at.ty),
             GenericArgument::Constraint(c) => c.bounds.iter().any(|b| match b {
-                syn::TypeParamBound::Trait(tb) => {
-                    tb.path.segments.iter().any(|s| args_mention_self(&s.arguments))
-                }
+                syn::TypeParamBound::Trait(tb) => tb
+                    .path
+                    .segments
+                    .iter()
+                    .any(|s| args_mention_self(&s.arguments)),
                 _ => false,
             }),
             _ => false,
@@ -1233,9 +1049,7 @@ fn args_mention_self(args: &PathArguments) -> bool {
     }
 }
 
-fn bounds_mention_self(
-    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
-) -> bool {
+fn bounds_mention_self(bounds: &Punctuated<syn::TypeParamBound, syn::Token![+]>) -> bool {
     bounds.iter().any(|b| match b {
         syn::TypeParamBound::Trait(tb) => tb
             .path
@@ -1339,7 +1153,7 @@ fn is_plain_self(ty: &Type) -> bool {
 /// broken: `Self::X` where `X` is not defined in this impl (a supertrait's or another trait's assoc
 /// type), `<Self as OtherTrait>::X`, a projection whose base mentions `Self` without being `Self`
 /// (`<Box<Self> as Tr>::X`), and generic associated types.
-fn normalize_projections(ty: &Type, ctx: &ProjCtx, depth: u8) -> syn::Result<Type> {
+fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result<()> {
     if depth > MAX_PROJ_DEPTH {
         return Err(syn::Error::new(
             ty.span(),
@@ -1357,17 +1171,20 @@ fn normalize_projections(ty: &Type, ctx: &ProjCtx, depth: u8) -> syn::Result<Typ
             {
                 let segs: Vec<syn::PathSegment> =
                     tp.path.segments.iter().skip(1).cloned().collect();
-                return resolve_self_projection(&segs, ty.span(), ctx, depth);
+                let span = tp.span();
+                *ty = resolve_self_projection(&segs, span, ctx, depth)?;
+                return Ok(());
             }
-            if let Some(q) = &tp.qself {
-                let base = normalize_projections(&q.ty, ctx, depth + 1)?;
-                if is_plain_self(&base) {
+            let span = tp.qself.is_some().then(|| tp.span());
+            if let (Some(q), Some(span)) = (&mut tp.qself, span) {
+                normalize_projections(&mut q.ty, ctx, depth + 1)?;
+                if is_plain_self(&q.ty) {
                     // `<Self as Tr>::Out[..]` (position ≥ 1) or `<Self>::Out[..]` (position 0).
                     if q.position >= 1 {
                         let tr_seg = &tp.path.segments[q.position - 1];
                         if tr_seg.ident != ctx.trait_ident {
                             return Err(syn::Error::new(
-                                ty.span(),
+                                span,
                                 format!(
                                     "#[decycle(structural)]: a `Self` projection through a \
                                      different trait (`<Self as {}>::..`) is not supported — the \
@@ -1381,92 +1198,66 @@ fn normalize_projections(ty: &Type, ctx: &ProjCtx, depth: u8) -> syn::Result<Typ
                     }
                     let segs: Vec<syn::PathSegment> =
                         tp.path.segments.iter().skip(q.position).cloned().collect();
-                    if segs.is_empty() {
-                        return Ok(base);
-                    }
-                    return resolve_self_projection(&segs, ty.span(), ctx, depth);
+                    *ty = if segs.is_empty() {
+                        (*q.ty).clone()
+                    } else {
+                        resolve_self_projection(&segs, span, ctx, depth)?
+                    };
+                    return Ok(());
                 }
-                if mentions_self(&base) {
+                if mentions_self(&q.ty) {
                     return Err(syn::Error::new(
-                        ty.span(),
+                        span,
                         "#[decycle(structural)]: cannot resolve a qualified projection whose base \
                          mentions `Self` without being `Self` (e.g. `<Box<Self> as Tr>::Out`). \
                          Spell the concrete type instead.",
                     ));
                 }
                 // Self-free base: keep the projection, normalizing base + segment arguments.
-                let mut tp2 = tp.clone();
-                *tp2.qself.as_mut().unwrap().ty = base;
-                for seg in tp2.path.segments.iter_mut() {
-                    normalize_in_args(&mut seg.arguments, ctx, depth)?;
-                }
-                return Ok(Type::Path(tp2));
             }
-            let mut tp2 = tp.clone();
-            for seg in tp2.path.segments.iter_mut() {
+            for seg in tp.path.segments.iter_mut() {
                 normalize_in_args(&mut seg.arguments, ctx, depth)?;
             }
-            Ok(Type::Path(tp2))
+            Ok(())
         }
-        Type::Reference(r) => {
-            let mut r = r.clone();
-            r.elem = Box::new(normalize_projections(&r.elem, ctx, depth)?);
-            Ok(Type::Reference(r))
-        }
-        Type::Ptr(p) => {
-            let mut p = p.clone();
-            p.elem = Box::new(normalize_projections(&p.elem, ctx, depth)?);
-            Ok(Type::Ptr(p))
-        }
-        Type::Array(a) => {
-            let mut a = a.clone();
-            a.elem = Box::new(normalize_projections(&a.elem, ctx, depth)?);
-            Ok(Type::Array(a))
-        }
-        Type::Slice(s) => {
-            let mut s = s.clone();
-            s.elem = Box::new(normalize_projections(&s.elem, ctx, depth)?);
-            Ok(Type::Slice(s))
-        }
-        Type::Paren(p) => {
-            let mut p = p.clone();
-            p.elem = Box::new(normalize_projections(&p.elem, ctx, depth)?);
-            Ok(Type::Paren(p))
-        }
-        Type::Group(g) => {
-            let mut g = g.clone();
-            g.elem = Box::new(normalize_projections(&g.elem, ctx, depth)?);
-            Ok(Type::Group(g))
-        }
+        Type::Reference(r) => normalize_projections(&mut r.elem, ctx, depth),
+        Type::Ptr(p) => normalize_projections(&mut p.elem, ctx, depth),
+        Type::Array(a) => normalize_projections(&mut a.elem, ctx, depth),
+        Type::Slice(s) => normalize_projections(&mut s.elem, ctx, depth),
+        Type::Paren(p) => normalize_projections(&mut p.elem, ctx, depth),
+        Type::Group(g) => normalize_projections(&mut g.elem, ctx, depth),
+        // Rebuilt rather than walked in place, which drops a trailing comma (`(A, B,)`) as it always
+        // has.
         Type::Tuple(t) => {
-            let mut t2 = t.clone();
-            t2.elems.clear();
-            for e in &t.elems {
-                t2.elems.push(normalize_projections(e, ctx, depth)?);
-            }
-            Ok(Type::Tuple(t2))
+            t.elems = std::mem::take(&mut t.elems)
+                .into_iter()
+                .map(|mut e| normalize_projections(&mut e, ctx, depth).map(|()| e))
+                .collect::<syn::Result<_>>()?;
+            Ok(())
         }
         Type::BareFn(bf) => {
-            let mut bf = bf.clone();
             for input in bf.inputs.iter_mut() {
-                input.ty = normalize_projections(&input.ty, ctx, depth)?;
+                normalize_projections(&mut input.ty, ctx, depth)?;
             }
-            if let syn::ReturnType::Type(_, t) = &mut bf.output {
-                **t = normalize_projections(t, ctx, depth)?;
-            }
-            Ok(Type::BareFn(bf))
+            normalize_in_output(&mut bf.output, ctx, depth)
         }
-        Type::TraitObject(to) => {
-            let mut to = to.clone();
-            normalize_in_bounds(&mut to.bounds, ctx, depth)?;
-            Ok(Type::TraitObject(to))
-        }
-        Type::ImplTrait(it) => {
-            let mut it = it.clone();
-            normalize_in_bounds(&mut it.bounds, ctx, depth)?;
-            Ok(Type::ImplTrait(it))
-        }
-        other => Ok(other.clone()),
+        Type::TraitObject(to) => normalize_in_bounds(&mut to.bounds, ctx, depth),
+        Type::ImplTrait(it) => normalize_in_bounds(&mut it.bounds, ctx, depth),
+        _ => Ok(()),
+    }
+}
+
+/// [`normalize_projections`] of a copy of `ty`.
+fn normalized(ty: &Type, ctx: &ProjCtx, depth: u8) -> syn::Result<Type> {
+    let mut ty = ty.clone();
+    normalize_projections(&mut ty, ctx, depth)?;
+    Ok(ty)
+}
+
+fn normalize_in_output(output: &mut ReturnType, ctx: &ProjCtx, depth: u8) -> syn::Result<()> {
+    match output {
+        ReturnType::Type(_, t) => normalize_projections(t, ctx, depth),
+        ReturnType::Default => Ok(()),
     }
 }
 
@@ -1475,9 +1266,9 @@ fn normalize_in_args(args: &mut PathArguments, ctx: &ProjCtx, depth: u8) -> syn:
         PathArguments::AngleBracketed(ab) => {
             for a in ab.args.iter_mut() {
                 match a {
-                    GenericArgument::Type(t) => *t = normalize_projections(t, ctx, depth)?,
+                    GenericArgument::Type(t) => normalize_projections(t, ctx, depth)?,
                     GenericArgument::AssocType(at) => {
-                        at.ty = normalize_projections(&at.ty, ctx, depth)?;
+                        normalize_projections(&mut at.ty, ctx, depth)?
                     }
                     _ => {}
                 }
@@ -1485,11 +1276,9 @@ fn normalize_in_args(args: &mut PathArguments, ctx: &ProjCtx, depth: u8) -> syn:
         }
         PathArguments::Parenthesized(p) => {
             for t in p.inputs.iter_mut() {
-                *t = normalize_projections(t, ctx, depth)?;
+                normalize_projections(t, ctx, depth)?;
             }
-            if let syn::ReturnType::Type(_, t) = &mut p.output {
-                **t = normalize_projections(t, ctx, depth)?;
-            }
+            normalize_in_output(&mut p.output, ctx, depth)?;
         }
         PathArguments::None => {}
     }
@@ -1497,7 +1286,7 @@ fn normalize_in_args(args: &mut PathArguments, ctx: &ProjCtx, depth: u8) -> syn:
 }
 
 fn normalize_in_bounds(
-    bounds: &mut syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    bounds: &mut Punctuated<syn::TypeParamBound, syn::Token![+]>,
     ctx: &ProjCtx,
     depth: u8,
 ) -> syn::Result<()> {
@@ -1542,7 +1331,7 @@ fn resolve_self_projection(
             ),
         ));
     }
-    let base = normalize_projections(def, ctx, depth + 1)?;
+    let base = normalized(def, ctx, depth + 1)?;
     if segs.len() == 1 {
         return Ok(base);
     }
@@ -1597,15 +1386,12 @@ fn reduce_generics(
     model: &Model,
 ) -> (syn::Generics, syn::Generics, Vec<StrippedWrapped>) {
     let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
-    let member_set: HashSet<String> = scc.types().into_iter().collect();
+    let member_set = scc.types();
     let mut reduced = generics.clone();
     let mut local = generics.clone();
     let mut wrapped = Vec::new();
 
-    let mut reduced_preds: syn::punctuated::Punctuated<WherePredicate, syn::Token![,]> =
-        syn::punctuated::Punctuated::new();
-    let mut local_preds: syn::punctuated::Punctuated<WherePredicate, syn::Token![,]> =
-        syn::punctuated::Punctuated::new();
+    let (mut reduced_preds, mut local_preds) = (Punctuated::new(), Punctuated::new());
 
     for pred in generics.where_clause.iter().flat_map(|w| &w.predicates) {
         let WherePredicate::Type(pt) = pred else {
@@ -1618,12 +1404,8 @@ fn reduce_generics(
         // `where Box<Self>: Tr`) is detected, classified, and re-emitted exactly like `where A: Tr`:
         // the SCC graph and the forwarding assertion key on the concrete ADT, which `Self` alone
         // never matches. A bound with no `Self` is unchanged.
-        let pt_owned = {
-            let mut p = pt.clone();
-            p.bounded_ty = subst_self(&p.bounded_ty, self_ty);
-            p
-        };
-        let pt = &pt_owned;
+        let mut pt = pt.clone();
+        pt.bounded_ty = subst_self(&pt.bounded_ty, self_ty);
         let refs = local_refs(&pt.bounded_ty, &adt_names);
         // Split THIS predicate's bounds: a *cyclic* bound is a trait `TrB` where a referenced type
         // `B` makes `(B, TrB)` a member of THIS SCC (possibly a different trait — that is what breaks
@@ -1631,21 +1413,22 @@ fn reduce_generics(
         // same predicate (`Clone` in `Expr: Eval + Clone`) must SURVIVE onto the reduced impls, else
         // valid input fails to compile.
         let mut cyclic_paths: Vec<syn::Path> = Vec::new();
-        let mut noncyclic: syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]> =
-            syn::punctuated::Punctuated::new();
+        let mut noncyclic: Punctuated<syn::TypeParamBound, syn::Token![+]> = Punctuated::new();
         for b in &pt.bounds {
             let is_cyclic_bound = matches!(b,
                 syn::TypeParamBound::Trait(tb) if trait_key(&tb.path)
                     .is_some_and(|key| refs.iter().any(|r| scc.contains(r, &key))));
             match b {
-                syn::TypeParamBound::Trait(tb) if is_cyclic_bound => cyclic_paths.push(tb.path.clone()),
+                syn::TypeParamBound::Trait(tb) if is_cyclic_bound => {
+                    cyclic_paths.push(tb.path.clone())
+                }
                 _ => noncyclic.push(b.clone()),
             }
         }
         if cyclic_paths.is_empty() {
             // no cyclic bound: keep the whole (Self-resolved) predicate in both.
             reduced_preds.push(WherePredicate::Type(pt.clone()));
-            local_preds.push(WherePredicate::Type(pt.clone()));
+            local_preds.push(WherePredicate::Type(pt));
             continue;
         }
         // The surviving (non-cyclic) bounds rebuilt as their own predicate, if any remain.
@@ -1675,7 +1458,7 @@ fn reduce_generics(
             if let Some(s) = survivor {
                 reduced_preds.push(s);
             }
-            let kept = with_member_bindings(pt, &refs, scc, model, &member_set, generics);
+            let kept = with_member_bindings(&pt, &refs, scc, model, &member_set, generics);
             local_preds.push(WherePredicate::Type(kept));
         }
     }
@@ -1725,10 +1508,7 @@ fn with_member_bindings(
     out
 }
 
-fn finish_where(
-    g: &mut syn::Generics,
-    preds: syn::punctuated::Punctuated<WherePredicate, syn::Token![,]>,
-) {
+fn finish_where(g: &mut syn::Generics, preds: Punctuated<WherePredicate, syn::Token![,]>) {
     if preds.is_empty() {
         g.where_clause = None;
     } else if let Some(wc) = &mut g.where_clause {
@@ -1758,66 +1538,46 @@ fn is_member_path(ty: &Type, members: &HashSet<String>) -> bool {
 /// `Box<Stmt<T>>` becomes `Box<__DecycleX>` — the generic container for the forwarding assertion.
 /// A member is recognised as [`is_wrapped_member`] recognises one.
 fn generalize_members(ty: &Type, members: &HashSet<String>) -> Type {
-    let x = memberx_ident();
-    let repl: Type = parse_quote!(#x);
-    fn go(ty: &Type, members: &HashSet<String>, repl: &Type) -> Type {
-        let go = |ty: &Type| go(ty, members, repl);
+    fn go(ty: &mut Type, members: &HashSet<String>) {
+        if is_member_path(ty, members) {
+            let x = memberx_ident();
+            *ty = parse_quote!(#x);
+            return;
+        }
         match ty {
             Type::Path(tp) if tp.qself.is_none() => {
-                if is_member_path(ty, members) {
-                    return repl.clone();
-                }
-                let mut tp = tp.clone();
                 for seg in tp.path.segments.iter_mut() {
                     if let PathArguments::AngleBracketed(ab) = &mut seg.arguments {
                         for a in ab.args.iter_mut() {
                             if let GenericArgument::Type(t) = a {
-                                *t = go(t);
+                                go(t, members);
                             }
                         }
                     }
                 }
-                Type::Path(tp)
             }
-            Type::Reference(r) => {
-                let mut r = r.clone();
-                r.elem = Box::new(go(&r.elem));
-                Type::Reference(r)
-            }
-            Type::Ptr(p) => {
-                let mut p = p.clone();
-                p.elem = Box::new(go(&p.elem));
-                Type::Ptr(p)
-            }
+            // Collected anew, which drops a trailing comma (`(A, B,)`) as it always has.
             Type::Tuple(t) => {
-                let mut t = t.clone();
-                t.elems = t.elems.iter().map(&go).collect();
-                Type::Tuple(t)
+                t.elems = std::mem::take(&mut t.elems)
+                    .into_iter()
+                    .map(|mut e| {
+                        go(&mut e, members);
+                        e
+                    })
+                    .collect();
             }
-            Type::Array(a) => {
-                let mut a = a.clone();
-                a.elem = Box::new(go(&a.elem));
-                Type::Array(a)
-            }
-            Type::Slice(s) => {
-                let mut s = s.clone();
-                s.elem = Box::new(go(&s.elem));
-                Type::Slice(s)
-            }
-            Type::Paren(p) => {
-                let mut p = p.clone();
-                p.elem = Box::new(go(&p.elem));
-                Type::Paren(p)
-            }
-            Type::Group(g) => {
-                let mut g = g.clone();
-                g.elem = Box::new(go(&g.elem));
-                Type::Group(g)
-            }
-            other => other.clone(),
+            Type::Reference(r) => go(&mut r.elem, members),
+            Type::Ptr(p) => go(&mut p.elem, members),
+            Type::Array(a) => go(&mut a.elem, members),
+            Type::Slice(s) => go(&mut s.elem, members),
+            Type::Paren(p) => go(&mut p.elem, members),
+            Type::Group(g) => go(&mut g.elem, members),
+            _ => {}
         }
     }
-    go(ty, members, &repl)
+    let mut ty = ty.clone();
+    go(&mut ty, members);
+    ty
 }
 
 /// The forwarding assertion for a stripped wrapped predicate `Container<Member>: Trait`: a private
@@ -1837,18 +1597,13 @@ fn emit_forwarding_assertion(
     scc: &Scc,
     reduced: &syn::Generics,
 ) -> TokenStream {
-    let member_set: HashSet<String> = scc.types().into_iter().collect();
+    let member_set = scc.types();
     let generalized = generalize_members(&sw.container, &member_set);
     let trait_path = &sw.trait_path;
 
-    let param_idents: HashSet<String> = reduced
-        .params
+    let param_idents: HashSet<String> = crate::generics_fmt::type_const_idents(reduced)
         .iter()
-        .filter_map(|p| match p {
-            GenericParam::Type(t) => Some(t.ident.to_string()),
-            GenericParam::Const(c) => Some(c.ident.to_string()),
-            _ => None,
-        })
+        .map(Ident::to_string)
         .collect();
     if path_mentions(trait_path, &param_idents) || type_mentions(&generalized, &param_idents) {
         return quote!();

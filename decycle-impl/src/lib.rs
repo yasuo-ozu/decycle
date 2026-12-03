@@ -33,8 +33,8 @@ mod graph;
 // How a module names its own items (bare or `self::`), as both engines read it.
 mod names;
 // The checks both engines make of a module's `#[decycle]` markers.
-mod markers;
 mod growth;
+mod markers;
 // Carrying a cycle's premises along its bounds, across traits, shared by both engines.
 mod premise_flow;
 // Matching an impl header against a bound or an obligation, and substituting the match.
@@ -68,31 +68,28 @@ impl VisitMut for GenericRenamer {
     }
 
     fn visit_type_mut(&mut self, ty: &mut Type) {
-        if let Type::Path(type_path) = ty {
-            if type_path.qself.is_none() && type_path.path.segments.len() == 1 {
-                let segment = &mut type_path.path.segments[0];
-                if matches!(segment.arguments, PathArguments::None) {
-                    if let Some(new) = self.ident_renames.get(&segment.ident.to_string()) {
-                        segment.ident = new.clone();
-                    }
-                }
-            }
+        if let Type::Path(tp) = ty {
+            self.rename_path(&tp.qself, &mut tp.path);
         }
         syn::visit_mut::visit_type_mut(self, ty);
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if let Expr::Path(expr_path) = expr {
-            if expr_path.qself.is_none() && expr_path.path.segments.len() == 1 {
-                let segment = &mut expr_path.path.segments[0];
-                if matches!(segment.arguments, PathArguments::None) {
-                    if let Some(new) = self.ident_renames.get(&segment.ident.to_string()) {
-                        segment.ident = new.clone();
-                    }
-                }
-            }
+        if let Expr::Path(ep) = expr {
+            self.rename_path(&ep.qself, &mut ep.path);
         }
         syn::visit_mut::visit_expr_mut(self, expr);
+    }
+}
+
+impl GenericRenamer {
+    /// Rename `path` when it is a single argument-less segment naming a renamed parameter.
+    fn rename_path(&self, qself: &Option<QSelf>, path: &mut Path) {
+        if qself.is_none() && path.segments.len() == 1 && path.segments[0].arguments.is_none() {
+            if let Some(new) = self.ident_renames.get(&path.segments[0].ident.to_string()) {
+                path.segments[0].ident = new.clone();
+            }
+        }
     }
 }
 
@@ -112,17 +109,11 @@ pub(crate) fn randomize_impl_generics(
                 lt.lifetime = new.clone();
                 lifetime_renames.insert(old.ident.to_string(), new);
             }
-            GenericParam::Type(tp) => {
-                let old = tp.ident.clone();
-                let new = Ident::new(&format!("{}{}", old, random_suffix), old.span());
-                tp.ident = new.clone();
-                ident_renames.insert(old.to_string(), new);
-            }
-            GenericParam::Const(cp) => {
-                let old = cp.ident.clone();
-                let new = Ident::new(&format!("{}{}", old, random_suffix), old.span());
-                cp.ident = new.clone();
-                ident_renames.insert(old.to_string(), new);
+            GenericParam::Type(TypeParam { ident, .. })
+            | GenericParam::Const(ConstParam { ident, .. }) => {
+                let new = Ident::new(&format!("{}{}", ident, random_suffix), ident.span());
+                ident_renames.insert(ident.to_string(), new.clone());
+                *ident = new;
             }
         }
     }
@@ -136,8 +127,10 @@ pub(crate) fn randomize_impl_generics(
 }
 
 /// Does `attr`'s PATH name decycle — the bare `#[decycle]` or the two-segment `#[<crate>::decycle]`
-/// form, where `<crate>` is the decycle crate name *as passed to the macro* (`decycle_crate` — the
-/// leading segment of the `decycle = …` path argument, default `decycle`)?
+/// form, where `<crate>` is `decycle` or the decycle crate name *as passed to the macro*
+/// (`decycle_crate` — the leading segment of the `decycle = …` path argument, default `decycle`)?
+/// With no crate name (`None`), any `<crate>` is accepted: `decycle-macro` uses that before the
+/// arguments naming it are parsed, to strip the markers from the fallback it sets first.
 ///
 /// We deliberately do NOT read the consumer's `Cargo.toml` to discover a dependency rename: a renamed
 /// decycle must be named explicitly via `#[decycle(decycle = ::my_rename)]`, and the two-segment inner
@@ -145,15 +138,18 @@ pub(crate) fn randomize_impl_generics(
 /// lowers the crate's MSRV.)
 ///
 /// Arguments are not inspected. Everything that *acts* on the marker goes through
-/// [`is_decycle_attribute`], which rejects them; this bare predicate exists for the read-only
-/// [`analysis`] module (and `growth`), whose whole contract is to inspect a module without
+/// `is_decycle_attribute`, which rejects them; this bare predicate exists for the read-only
+/// `analysis` module (and `growth`), whose whole contract is to inspect a module without
 /// diagnosing it — its unit tests run it outside a `#[proc_macro_error]` entry point, where
-/// `abort!` could only panic.
-fn names_decycle_attribute(attr: &Attribute, decycle_crate: &Ident) -> bool {
+/// `abort!` could only panic. `decycle-macro` uses it for the attribute on the item itself.
+#[doc(hidden)]
+pub fn names_decycle_attribute(attr: &Attribute, decycle_crate: Option<&Ident>) -> bool {
     let path = attr.path();
     path.is_ident("decycle")
         || (path.segments.len() == 2
-            && (path.segments[0].ident == "decycle" || &path.segments[0].ident == decycle_crate)
+            && decycle_crate.map_or(true, |name| {
+                path.segments[0].ident == "decycle" || path.segments[0].ident == *name
+            })
             && path.segments[1].ident == "decycle")
 }
 
@@ -171,7 +167,7 @@ fn names_decycle_attribute(attr: &Attribute, decycle_crate: &Ident) -> bool {
 /// scans (`ranked::process_module`, `structural::collect_decycle_traits`) and the nested-module
 /// check. `#[decycle()]` — an empty list — is accepted, being no argument at all.
 fn is_decycle_attribute(attr: &Attribute, decycle_crate: &Ident) -> bool {
-    if !names_decycle_attribute(attr, decycle_crate) {
+    if !names_decycle_attribute(attr, Some(decycle_crate)) {
         return false;
     }
     use syn::spanned::Spanned;
@@ -255,7 +251,11 @@ pub(crate) fn is_symbol_attr(a: &Attribute) -> bool {
 
 /// The symbol-defining attributes among `attrs` (see [`is_symbol_attr`]).
 pub(crate) fn symbol_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
-    attrs.iter().filter(|a| is_symbol_attr(a)).cloned().collect()
+    attrs
+        .iter()
+        .filter(|a| is_symbol_attr(a))
+        .cloned()
+        .collect()
 }
 
 fn get_random() -> u64 {

@@ -6,7 +6,8 @@ use template_quote::quote;
 
 /// Rejection for a `#[decycle]` trait named with `Fn(...)`-sugar (`where B: Cb(usize) -> usize`):
 /// the ranked-trait rewrite must splice a `Rank` argument, which parenthesized args can't carry.
-const PARENTHESIZED_ARGS_MSG: &str = "unsupported parenthesized generic arguments on a #[decycle] trait";
+const PARENTHESIZED_ARGS_MSG: &str =
+    "unsupported parenthesized generic arguments on a #[decycle] trait";
 
 /// The head (outermost path) ident of a type: `Box` for `Box<Stmt>`, `Stmt` for `Stmt<S>`.
 /// `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
@@ -29,11 +30,7 @@ pub fn type_head_ident(ty: &Type) -> Option<Ident> {
 /// names only need to be unique and deterministic, and dropping the two-character prefix keeps
 /// both: `r#loop` and `loop` cannot co-exist as one module's items in the first place.
 pub fn unraw(ident: &Ident) -> String {
-    let name = ident.to_string();
-    match name.strip_prefix("r#") {
-        Some(stripped) => stripped.to_owned(),
-        None => name,
-    }
+    syn::ext::IdentExt::unraw(ident).to_string()
 }
 
 /// Is `path` **depth-fragile** — i.e. does its meaning change when the item carrying it is re-emitted
@@ -206,13 +203,7 @@ pub trait GenericsScheme {
 impl GenericsScheme for Generics {
     fn push_predicate(&self, predicate: WherePredicate) -> Self {
         let mut g = self.clone();
-        g.where_clause
-            .get_or_insert(WhereClause {
-                where_token: Default::default(),
-                predicates: Default::default(),
-            })
-            .predicates
-            .push(predicate);
+        g.make_where_clause().predicates.push(predicate);
         g
     }
 
@@ -256,35 +247,6 @@ impl GenericsScheme for Generics {
                 args,
                 gt_token: self.gt_token.unwrap_or_default(),
             })
-        }
-    }
-}
-
-impl GenericsScheme for Path {
-    fn push_predicate(&self, _predicate: WherePredicate) -> Self {
-        unimplemented!()
-    }
-
-    fn insert(&self, index: usize, param: TypeParam) -> Self {
-        let mut path = self.clone();
-        let ident = &param.ident;
-        let ty = Type::Path(TypePath {
-            qself: None,
-            path: syn::parse_quote!(#ident),
-        });
-        path_insert_type_arg(&mut path, index, ty);
-        path
-    }
-
-    fn impl_generics(&self) -> TokenStream {
-        quote!()
-    }
-
-    fn ty_generics(&self) -> PathArguments {
-        if let Some(last_segment) = self.segments.last() {
-            last_segment.arguments.clone()
-        } else {
-            PathArguments::None
         }
     }
 }

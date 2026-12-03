@@ -6,30 +6,12 @@ use super::*;
 pub(crate) struct Adt {
     pub ident: Ident,
     pub generics: syn::Generics,
-    /// The full item, used to clone its shape when building the `Rec` mirror.
-    pub item: Item,
-}
-
-impl Adt {
     /// The natural type's visibility — the generated `__MTerm` copies it so a private cycle type is
     /// wrapped by a private terminator (no `pub`-over-private `private_interfaces` mismatch).
-    pub fn vis(&self) -> &syn::Visibility {
-        match &self.item {
-            Item::Struct(s) => &s.vis,
-            Item::Enum(e) => &e.vis,
-            _ => &syn::Visibility::Inherited,
-        }
-    }
-
+    pub vis: syn::Visibility,
     /// The type's own attributes (so its `#[cfg]`s can be replicated onto the generated terminator
     /// and impls — see [`crate::extract_cfg_attrs`]).
-    pub fn attrs(&self) -> &[syn::Attribute] {
-        match &self.item {
-            Item::Struct(s) => &s.attrs,
-            Item::Enum(e) => &e.attrs,
-            _ => &[],
-        }
-    }
+    pub attrs: Vec<syn::Attribute>,
 }
 
 /// One `impl Trait for Type { .. }` block in the module.
@@ -60,10 +42,9 @@ pub(crate) struct Model {
 impl Model {
     /// The declaration of `name` in trait `trait_key`, when that trait is declared in this module.
     pub fn trait_method_sig(&self, trait_key: &str, name: &Ident) -> Option<&syn::Signature> {
-        self.traits.get(trait_key)?.items.iter().find_map(|it| match it {
-            syn::TraitItem::Fn(f) if f.sig.ident == *name => Some(&f.sig),
-            _ => None,
-        })
+        crate::names::trait_fns(self.traits.get(trait_key)?)
+            .map(|f| &f.sig)
+            .find(|sig| sig.ident == *name)
     }
 
     /// Is this trait declared in the module (as opposed to `#[decycle] use`-imported)?
@@ -78,26 +59,26 @@ impl Model {
         for it in items {
             match it {
                 Item::Struct(ItemStruct {
-                    ident, generics, ..
+                    attrs,
+                    vis,
+                    ident,
+                    generics,
+                    ..
+                })
+                | Item::Enum(ItemEnum {
+                    attrs,
+                    vis,
+                    ident,
+                    generics,
+                    ..
                 }) => {
                     adts.insert(
                         ident.to_string(),
                         Adt {
                             ident: ident.clone(),
                             generics: generics.clone(),
-                            item: it.clone(),
-                        },
-                    );
-                }
-                Item::Enum(ItemEnum {
-                    ident, generics, ..
-                }) => {
-                    adts.insert(
-                        ident.to_string(),
-                        Adt {
-                            ident: ident.clone(),
-                            generics: generics.clone(),
-                            item: it.clone(),
+                            vis: vis.clone(),
+                            attrs: attrs.clone(),
                         },
                     );
                 }

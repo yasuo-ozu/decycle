@@ -549,27 +549,27 @@ fn freshen_binder_lifetimes(mut pred: WherePredicate, taken: &HashSet<String>) -
         return pred;
     };
     let mut rename: HashMap<String, syn::Lifetime> = HashMap::new();
-    if let Some(bl) = &mut pt.lifetimes {
-        for p in bl.lifetimes.iter_mut() {
-            if let syn::GenericParam::Lifetime(l) = p {
-                let old = l.lifetime.ident.to_string();
-                if taken.contains(&old) {
-                    let fresh =
-                        syn::Lifetime::new(&format!("'{}__decycle_hr", old), l.lifetime.ident.span());
-                    rename.insert(l.lifetime.to_string(), fresh.clone());
-                    l.lifetime = fresh;
-                }
+    for p in pt
+        .lifetimes
+        .iter_mut()
+        .flat_map(|bl| bl.lifetimes.iter_mut())
+    {
+        if let syn::GenericParam::Lifetime(l) = p {
+            let old = l.lifetime.ident.to_string();
+            if taken.contains(&old) {
+                let fresh =
+                    syn::Lifetime::new(&format!("'{}__decycle_hr", old), l.lifetime.ident.span());
+                rename.insert(l.lifetime.to_string(), fresh.clone());
+                l.lifetime = fresh;
             }
         }
     }
     // The binder itself is renamed above; only the predicate's type and bounds are rewritten.
     if !rename.is_empty() {
         let mut r = RenameLifetimes(&rename);
-        if let WherePredicate::Type(pt) = &mut pred {
-            r.visit_type_mut(&mut pt.bounded_ty);
-            for b in pt.bounds.iter_mut() {
-                r.visit_type_param_bound_mut(b);
-            }
+        r.visit_type_mut(&mut pt.bounded_ty);
+        for b in pt.bounds.iter_mut() {
+            r.visit_type_param_bound_mut(b);
         }
     }
     pred
@@ -861,7 +861,8 @@ fn fresh_lifetime(base: &str, avoid: &HashSet<String>) -> Lifetime {
     Lifetime::new(&name, proc_macro2::Span::call_site())
 }
 
-struct RenameLifetimes<'a>(&'a HashMap<String, Lifetime>);
+/// Renames every lifetime the map has a key for (keyed by its spelling, `'a`).
+pub(crate) struct RenameLifetimes<'a>(pub(crate) &'a HashMap<String, Lifetime>);
 
 impl VisitMut for RenameLifetimes<'_> {
     fn visit_lifetime_mut(&mut self, lt: &mut Lifetime) {
@@ -903,15 +904,7 @@ mod tests {
             .iter()
             .map(|im| {
                 let mut out = Vec::new();
-                for pred in im
-                    .generics
-                    .where_clause
-                    .iter()
-                    .flat_map(|wc| &wc.predicates)
-                {
-                    let WherePredicate::Type(pt) = pred else {
-                        continue;
-                    };
+                for pt in crate::names::type_predicates(&im.generics) {
                     for b in &pt.bounds {
                         let TypeParamBound::Trait(tb) = b else {
                             continue;

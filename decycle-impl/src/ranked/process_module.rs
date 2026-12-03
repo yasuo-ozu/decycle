@@ -1,11 +1,11 @@
+use crate::helper::type_head_ident;
+use crate::names::{use_leaves, UseLeaf};
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro_error::*;
 use std::collections::HashSet;
 use syn::spanned::Spanned;
 use syn::*;
-use crate::helper::type_head_ident;
-use crate::names::{use_leaves, UseLeaf};
 use template_quote::quote;
 
 /// A `super::super::…`-rooted path (2+ leading `super` segments) written by the user
@@ -43,7 +43,7 @@ fn check_no_deep_super_paths(contents: &[Item]) {
 }
 
 /// `(original_ident, local_alias)` for every `UseRename` (`use path::T as R;`) reachable
-/// from a `#[decycle] use` item — see `finalize::TraitRename`/L-C1. A plain `UseName`
+/// from a `#[decycle] use` item — see `FinalizeArgs::renames`/L-C1. A plain `UseName`
 /// (`use path::T;`) needs no entry: the local name already matches the original.
 fn collect_trait_renames(item: &ItemUse) -> Vec<(Ident, Ident)> {
     use_leaves(&item.tree)
@@ -86,9 +86,8 @@ fn bare_self_type(im: &mut ItemImpl) {
     let shadowed = bare.segments.len() == 1
         && im
             .generics
-            .params
-            .iter()
-            .any(|p| matches!(p, GenericParam::Type(t) if t.ident == bare.segments[0].ident));
+            .type_params()
+            .any(|t| t.ident == bare.segments[0].ident);
     if !shadowed {
         *path = bare;
     }
@@ -271,7 +270,11 @@ fn is_ranked_edge(
     participants: &HashSet<Ident>,
 ) -> bool {
     is_bare_trait_pred(pred, routed_traits)
-        && targets_participant(pred, participants, &crate::premise_flow::impl_param_idents(im))
+        && targets_participant(
+            pred,
+            participants,
+            &crate::premise_flow::impl_param_idents(im),
+        )
 }
 
 /// Does the predicate carry a bound the engine treats as a cycle edge — a bare (or
@@ -322,7 +325,12 @@ fn ranked_cycle_edges(
 ) -> Vec<crate::premise_flow::CycleEdge> {
     let type_params = crate::names::type_param_idents(&im.generics);
     let mut out = Vec::new();
-    for pred in im.generics.where_clause.iter().flat_map(|wc| &wc.predicates) {
+    for pred in im
+        .generics
+        .where_clause
+        .iter()
+        .flat_map(|wc| &wc.predicates)
+    {
         let WherePredicate::Type(pt) = pred else {
             continue;
         };
@@ -348,7 +356,12 @@ fn ranked_cycle_edges(
             if !crate::names::bare_ident(&tb.path).is_some_and(|t| all_traits.contains(t)) {
                 continue;
             }
-            out.push(crate::premise_flow::CycleEdge::new(target.clone(), pt, tb, impls));
+            out.push(crate::premise_flow::CycleEdge::new(
+                target.clone(),
+                pt,
+                tb,
+                impls,
+            ));
         }
     }
     out
@@ -390,13 +403,7 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (i, im) in members.iter().enumerate() {
         let impl_type_params = crate::names::type_param_idents(&im.generics);
-        let Some(where_clause) = &im.generics.where_clause else {
-            continue;
-        };
-        for pred in &where_clause.predicates {
-            let WherePredicate::Type(pt) = pred else {
-                continue;
-            };
+        for pt in crate::names::type_predicates(&im.generics) {
             if is_local_impl_bound_target(&pt.bounded_ty, &impl_type_params) {
                 continue;
             }
@@ -440,7 +447,9 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
     };
     let graph = crate::graph::compose(
         names.iter().cloned(),
-        edges.iter().map(|(from, to)| (position(from), position(to), ())),
+        edges
+            .iter()
+            .map(|(from, to)| (position(from), position(to), ())),
     );
     let reach = crate::graph::reachable(&graph);
     (0..members.len())
@@ -628,7 +637,8 @@ fn process_module_inner(
             if let Item::Impl(im) = item {
                 for it in &im.items {
                     if let ImplItem::Fn(f) = it {
-                        if let Some(a) = f.attrs.iter().find(|a| a.path().is_ident("track_caller")) {
+                        if let Some(a) = f.attrs.iter().find(|a| a.path().is_ident("track_caller"))
+                        {
                             abort!(
                                 a,
                                 "decycle: `#[track_caller]` on method `{}` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor", f.sig.ident;
@@ -657,9 +667,11 @@ fn process_module_inner(
     let adopts = |im: &ItemImpl| {
         impls_routed_trait(im, &all_traits) && !self_ty_spelled_by_path(&im.self_ty)
     };
-    // Head idents of the types that IMPLEMENT a cyclic trait here — the only heads a bare cyclic
-    // where-bound may target (besides `Self` / an impl type-param). A bound whose head is a foreign
-    // container (`Box<Stmt>: Tr`) has no ranked impl to descend through, so it's flagged below.
+    // Head idents of the types that IMPLEMENT a cyclic trait here, of the impls taken over
+    // (`adopts`) — the only heads a bare cyclic where-bound may target (besides `Self` / an impl
+    // type-param). A bound whose head is a foreign container (`Box<Stmt>: Tr`) has no ranked impl
+    // to descend through, so it's flagged below. Peeling and validating leave self types as they
+    // are, so these are also the heads of the impls split off below for `finalize`.
     let cycle_self_heads: HashSet<Ident> = contents
         .iter()
         .filter_map(|item| {
@@ -804,10 +816,11 @@ fn process_module_inner(
             _ => None,
         })
         .collect();
-    let local_cycle_heads: HashSet<Ident> =
-        cycle_self_heads.intersection(&local_types).cloned().collect();
-    let alias_items =
-        crate::ranked::nesting::defuse_nesting(
+    let local_cycle_heads: HashSet<Ident> = cycle_self_heads
+        .intersection(&local_types)
+        .cloned()
+        .collect();
+    let alias_items = crate::ranked::nesting::defuse_nesting(
         &mut contents,
         &local_cycle_heads,
         &all_traits,
@@ -826,8 +839,12 @@ fn process_module_inner(
         .iter()
         .zip(&opt_out_at)
         .flat_map(|(im, at)| {
-            let preds: Vec<&WherePredicate> =
-                im.generics.where_clause.iter().flat_map(|wc| &wc.predicates).collect();
+            let preds: Vec<&WherePredicate> = im
+                .generics
+                .where_clause
+                .iter()
+                .flat_map(|wc| &wc.predicates)
+                .collect();
             at.iter().filter_map(move |k| match preds[*k] {
                 WherePredicate::Type(pt) => Some(quote!(#{&pt.bounded_ty}).to_string()),
                 _ => None,

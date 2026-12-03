@@ -10,8 +10,8 @@
 use std::collections::HashSet;
 use syn::visit::Visit;
 use syn::{
-    GenericParam, Generics, Ident, Path, PathArguments, TraitBound, Type, TypeParamBound, TypePath,
-    UseGlob, UseTree,
+    Generics, Ident, ItemTrait, Path, PathArguments, PredicateType, TraitBound, TraitItem,
+    TraitItemFn, Type, TypeParamBound, TypePath, UseGlob, UseTree, WherePredicate,
 };
 
 /// Strips a leading, argument-less `self` segment (`self::Trait` -> `Trait`,
@@ -121,17 +121,45 @@ pub(crate) fn bare_named_in<'ast>(
     v.found
 }
 
+/// Whether `ty`, or any type inside it, satisfies `pred`.
+pub(crate) fn type_has(ty: &Type, pred: &dyn Fn(&Type) -> bool) -> bool {
+    struct Find<'p>(&'p dyn Fn(&Type) -> bool, bool);
+    impl<'ast> Visit<'ast> for Find<'_> {
+        fn visit_type(&mut self, ty: &'ast Type) {
+            self.1 |= (self.0)(ty);
+            syn::visit::visit_type(self, ty);
+        }
+    }
+    let mut find = Find(pred, false);
+    find.visit_type(ty);
+    find.1
+}
+
+/// The predicates of `generics`' `where`-clause, in order.
+pub(crate) fn where_predicates(generics: &Generics) -> impl Iterator<Item = &WherePredicate> {
+    generics.where_clause.iter().flat_map(|wc| &wc.predicates)
+}
+
+/// The type predicates of `generics`' `where`-clause (`T: Bound`, `for<'a> X<'a>: Bound`), in order.
+pub(crate) fn type_predicates(generics: &Generics) -> impl Iterator<Item = &PredicateType> {
+    where_predicates(generics).filter_map(|pred| match pred {
+        WherePredicate::Type(pt) => Some(pt),
+        _ => None,
+    })
+}
+
+/// The methods of `trait_`, in order.
+pub(crate) fn trait_fns(trait_: &ItemTrait) -> impl Iterator<Item = &TraitItemFn> {
+    trait_.items.iter().filter_map(|item| match item {
+        TraitItem::Fn(tf) => Some(tf),
+        _ => None,
+    })
+}
+
 /// The idents of `generics`' type parameters — a bound on one targets the parameter, never a
 /// participant it may shadow.
 pub(crate) fn type_param_idents(generics: &Generics) -> HashSet<Ident> {
-    generics
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            GenericParam::Type(t) => Some(t.ident.clone()),
-            _ => None,
-        })
-        .collect()
+    generics.type_params().map(|t| t.ident.clone()).collect()
 }
 
 /// See through `(T)` and the invisible groups a macro-expanded type can be wrapped in.

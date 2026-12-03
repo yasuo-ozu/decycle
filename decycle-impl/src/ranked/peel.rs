@@ -236,7 +236,10 @@ impl Parts {
 /// Recursion is unaffected: an outer path's generic arguments are still visited, so a genuine
 /// member nested inside a foreign wrapper (`crate::other::Wrap<Stmt>`) is still found.
 fn cycle_types_within(ty: &Type, cycle_self_heads: &HashSet<Ident>) -> Vec<Type> {
-    bare_spelled(crate::names::bare_named_in(ty, &|i| cycle_self_heads.contains(i))).collect()
+    bare_spelled(crate::names::bare_named_in(ty, &|i| {
+        cycle_self_heads.contains(i)
+    }))
+    .collect()
 }
 
 /// The members found, in the canonical BARE spelling, exactly as the trait side is normalised

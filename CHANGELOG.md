@@ -80,10 +80,14 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
   every impl its cyclic bounds reach, whatever the trait. Leaf premises are the `where`-predicates
   that are not cycle edges, inline parameter bounds and non-cyclic co-bounds. Generic parameters
   and `Self` are mapped through the bound: `impl<U> Size<U> for Term where U: Clone` gives
-  `impl<T> Eval<T> for Expr where Term: Size<T>` the bound `T: Clone`. A premise that cannot be
-  written in the receiving impl (for example, one with a lifetime the bound does not fix) is
-  skipped silently. If it was needed, you get the `E0277` you got before. Impls outside the cycle
-  are left alone.
+  `impl<T> Eval<T> for Expr where Term: Size<T>` the bound `T: Clone`. A bound on a wrapper
+  around a member (`Tag<Term>: Size<T>`) reaches the member through the wrapper's impl. If the
+  module implements the wrapper, only what that impl demands is followed:
+  `impl<T, X> Size<T> for Tag<X>` passes on nothing, so callers of `Expr` need not meet `Term`'s
+  premises. A wrapper whose impl is outside the module (`Box<Term>`) is taken to need every
+  member inside it. A premise that cannot be written in the receiving impl (for example, one with
+  a lifetime the bound does not fix) is skipped silently. If it was needed, you get the `E0277`
+  you got before. Impls outside the cycle are left alone.
 - **Breaking (ranked): a leading `::` on a one-segment trait path is the opt-out**, as it already
   was in the structural engine and for types. `impl ::Tr for X`, `where Y: ::Tr` and
   `<Y as ::Tr>::f` used to mean the module's `Tr`. Now they name `::Tr` itself, a crate in edition

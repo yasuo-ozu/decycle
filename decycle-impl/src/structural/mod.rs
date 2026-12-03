@@ -244,10 +244,12 @@ fn expand(
 /// - Along the bounds, across traits: an impl gets the premises of every impl its cyclic bounds
 ///   reach, with parameters mapped through the bound. `Term: Size<T>` reaching
 ///   `impl<U> Size<U> for Term where U: Clone` gives `T: Clone`. A premise with no mapping is
-///   skipped.
-/// - By name, per trait: impls of one trait take the union of each other's premises. A predicate
-///   goes only into an impl that declares all its parameters. A `Self`-mentioning one is never
-///   shared. This covers bounds the first pass cannot match.
+///   skipped. A bound on a wrapper reaches a member only if the wrapper's impl needs it (see
+///   `cycle_edges`).
+/// - By name, per trait: an impl takes the premises of the impls of its trait that its bounds
+///   reach, which in a cycle are all of them unless a wrapper cuts the way. A predicate goes only
+///   into an impl that declares all its parameters. A `Self`-mentioning one is never shared. This
+///   covers bounds the first pass cannot match.
 ///
 /// Cycles share no impl, so each is handled on its own.
 fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool {
@@ -259,6 +261,27 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
     };
     let mut changed = false;
     for scc in sccs {
+        // The impls as written. A wrapper's impl may be outside the cycle.
+        let (edges, reach) = {
+            let module_impls: Vec<&ItemImpl> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Impl(im) => Some(im),
+                    _ => None,
+                })
+                .collect();
+            let written: Vec<&ItemImpl> = module_impls
+                .iter()
+                .copied()
+                .filter(|im| in_scc(im, scc))
+                .collect();
+            let edges: Vec<Vec<crate::premise_flow::CycleEdge>> = written
+                .iter()
+                .map(|im| cycle_edges(im, &written, &module_impls, scc, &adt_names))
+                .collect();
+            let reach = reached_impls(&written, &edges);
+            (edges, reach)
+        };
         let mut impls: Vec<&mut ItemImpl> = items
             .iter_mut()
             .filter_map(|item| match item {
@@ -266,13 +289,6 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
                 _ => None,
             })
             .collect();
-        let edges: Vec<Vec<crate::premise_flow::CycleEdge>> = {
-            let written: Vec<&ItemImpl> = impls.iter().map(|im| &**im).collect();
-            written
-                .iter()
-                .map(|im| cycle_edges(im, &written, scc, &adt_names))
-                .collect()
-        };
         let mut traits: Vec<&String> = scc.pairs.iter().map(|(_, tr)| tr).collect();
         traits.sort();
         traits.dedup();
@@ -282,10 +298,16 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
                 let members: Vec<usize> = (0..impls.len())
                     .filter(|k| impl_trait_key(impls[*k]).as_deref() == Some(trait_name.as_str()))
                     .collect();
-                let everyone = (0..members.len())
-                    .map(|i| (0..members.len()).filter(|j| *j != i).collect())
+                // The siblings each one reaches.
+                let sources = members
+                    .iter()
+                    .map(|i| {
+                        (0..members.len())
+                            .filter(|j| members[*j] != *i && reach[*i].contains(&members[*j]))
+                            .collect()
+                    })
                     .collect();
-                (members.len() >= 2).then_some((members, everyone))
+                (members.len() >= 2).then_some((members, sources))
             })
             .collect();
         let is_edge =
@@ -301,19 +323,61 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
     changed
 }
 
-/// The bounds of `im` that are edges of `scc`, one per member a bound names
-/// (`Box<Term<S>>: Size<T>` is the edge to `Term<S>`). Each comes with the cycle impls that may
-/// discharge it.
+/// The bounds of `im` that are edges of `scc`, one per member a bound reaches. Each comes with the
+/// cycle impls (`impls`) that may discharge it.
+///
+/// A bound on a type that wraps members reaches them through the wrapper's impl. If the module
+/// implements the wrapper (`module_impls`), only what that impl demands is followed
+/// (`premise_flow::wrapper_demands`): `Tag<Term>: Size<T>` reaches `Term` through
+/// `impl<T, X: Size<T>> Size<T> for Tag<X>`, and nothing through `impl<T, X> Size<T> for Tag<X>`.
+/// Otherwise the wrapper is taken to need every member inside it (`Box<Term<S>>: Size<T>` is the
+/// edge to `Term<S>`).
 fn cycle_edges(
     im: &ItemImpl,
     impls: &[&ItemImpl],
+    module_impls: &[&ItemImpl],
     scc: &Scc,
     adt_names: &HashSet<String>,
 ) -> Vec<crate::premise_flow::CycleEdge> {
+    let cx = EdgeCx {
+        im,
+        impls,
+        module_impls,
+        scc,
+        adt_names,
+    };
     let mut out = Vec::new();
     for pt in crate::names::type_predicates(&im.generics) {
-        let bounded = subst_self(&pt.bounded_ty, &im.self_ty);
-        let members = local_ref_paths(&bounded, adt_names);
+        let mut pt = pt.clone();
+        pt.bounded_ty = subst_self(&pt.bounded_ty, &im.self_ty);
+        cx.edges_of(&pt, 0, &mut out);
+    }
+    out
+}
+
+/// How many wrappers deep `cycle_edges` follows what a wrapper's impl demands. Past that, a
+/// wrapper is taken to need every member inside it.
+const WRAPPER_DEPTH: usize = 8;
+
+/// What `cycle_edges` reads a bound against.
+struct EdgeCx<'a> {
+    im: &'a ItemImpl,
+    impls: &'a [&'a ItemImpl],
+    module_impls: &'a [&'a ItemImpl],
+    scc: &'a Scc,
+    adt_names: &'a HashSet<String>,
+}
+
+impl EdgeCx<'_> {
+    /// The edges of predicate `pt` of `self.im`, `Self` resolved.
+    fn edges_of(
+        &self,
+        pt: &syn::PredicateType,
+        depth: usize,
+        out: &mut Vec<crate::premise_flow::CycleEdge>,
+    ) {
+        let members = local_ref_paths(&pt.bounded_ty, self.adt_names);
+        let head = crate::names::local_type_head_ident(crate::names::strip_parens(&pt.bounded_ty));
         for bound in &pt.bounds {
             let syn::TypeParamBound::Trait(tb) = bound else {
                 continue;
@@ -321,22 +385,62 @@ fn cycle_edges(
             let Some(key) = trait_key(&tb.path) else {
                 continue;
             };
-            for member in &members {
-                let Some(name) = bare_ident(&member.path).map(|i| i.to_string()) else {
+            let is_member = |name: &Ident| self.scc.contains(&name.to_string(), &key);
+            let cyclic: Vec<&syn::TypePath> = members
+                .iter()
+                .filter(|m| bare_ident(&m.path).is_some_and(is_member))
+                .collect();
+            if cyclic.is_empty() {
+                continue;
+            }
+            if !head.as_ref().is_some_and(is_member) && depth < WRAPPER_DEPTH {
+                let demands =
+                    crate::premise_flow::wrapper_demands(self.im, pt, tb, self.module_impls);
+                if let Some(demands) = demands {
+                    for q in &demands {
+                        self.edges_of(q, depth + 1, out);
+                    }
                     continue;
-                };
-                if scc.contains(&name, &key) {
-                    out.push(crate::premise_flow::CycleEdge::new(
-                        Type::Path(member.clone()),
-                        pt,
-                        tb,
-                        impls,
-                    ));
                 }
+            }
+            for member in cyclic {
+                out.push(crate::premise_flow::CycleEdge::new(
+                    Type::Path(member.clone()),
+                    pt,
+                    tb,
+                    self.impls,
+                ));
             }
         }
     }
-    out
+}
+
+/// The impls each impl of a cycle reaches along `edges`, through one bound or more. An impl sets
+/// out along the edges of every impl of its `(type, trait)` pair, as the cycle's graph does. So in
+/// a cycle every impl reaches every other, unless a wrapper the module implements cuts the way.
+fn reached_impls(
+    impls: &[&ItemImpl],
+    edges: &[Vec<crate::premise_flow::CycleEdge>],
+) -> Vec<HashSet<usize>> {
+    let pair = |k: usize| (impl_self_ident(impls[k]), impl_trait_key(impls[k]));
+    let step = |k: usize| -> Vec<usize> {
+        (0..impls.len())
+            .filter(|s| pair(*s) == pair(k))
+            .flat_map(|s| edges[s].iter().flat_map(|e| e.candidates.iter().copied()))
+            .collect()
+    };
+    (0..impls.len())
+        .map(|i| {
+            let mut seen = HashSet::new();
+            let mut todo = step(i);
+            while let Some(j) = todo.pop() {
+                if seen.insert(j) {
+                    todo.extend(step(j));
+                }
+            }
+            seen
+        })
+        .collect()
 }
 
 /// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these.

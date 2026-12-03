@@ -19,8 +19,11 @@
 //!
 //! This adds nothing an impl does not already require: proving `X: Tr<..>` selects `J` (by
 //! coherence no other impl applies), and `J` demands those premises. A wrapped bound
-//! (`Box<Term>: Size<T>`) relies on the wrapper implementing the trait when its argument does. A
-//! lifetime the bound binds (`for<'a> Term<'a>: Size<T>`) is bound on the premise too.
+//! (`Box<Term>: Size<T>`) reaches a member through the wrapper's impl. When that impl is in the
+//! module, the structural engine follows only what it demands (`wrapper_demands`), so an impl that
+//! needs nothing of its argument passes on nothing. A wrapper whose impl is outside the module is
+//! taken to need every member inside it. A lifetime the bound binds (`for<'a> Term<'a>: Size<T>`)
+//! is bound on the premise too.
 //!
 //! A premise that cannot be said in `I`'s terms is skipped, never copied as written: a parameter
 //! of `J` the match leaves open, a name `I` shadows with a parameter, a projection `T::Out` whose
@@ -709,6 +712,67 @@ fn last_args_of_type(ty: &Type) -> Option<&PathArguments> {
         Type::Path(TypePath { qself: None, path }) => Some(&path.segments.last()?.arguments),
         _ => None,
     }
+}
+
+/// What the module's own impl of a wrapper demands, for the bound `tb` of `receiver`'s predicate
+/// `pt` on the wrapper (`Self` resolved). These are the trait bounds of that impl, in `receiver`'s
+/// terms. With `impl<T, X: Size<T>> Size<T> for Tag<X>` among `impls`, `Tag<Term>: Size<T>`
+/// demands `Term: Size<T>`. With `impl<T, X> Size<T> for Tag<X>` it demands nothing, so `Term`'s
+/// premises do not flow through it. A bound that cannot be said in `receiver`'s terms is left out.
+/// `None` when no impl among `impls` matches the wrapper: its impl is not in sight.
+pub(crate) fn wrapper_demands(
+    receiver: &ItemImpl,
+    pt: &PredicateType,
+    tb: &TraitBound,
+    impls: &[&ItemImpl],
+) -> Option<Vec<PredicateType>> {
+    let trait_ident = bare_ident(&tb.path)?;
+    let receiver_params = Params::of(receiver);
+    let binder: Vec<Lifetime> = binder_lifetimes(pt.lifetimes.as_ref())
+        .chain(binder_lifetimes(tb.lifetimes.as_ref()))
+        .collect();
+    let mut found = false;
+    let mut demands = Vec::new();
+    for w in impls {
+        let Some((_, w_trait, _)) = &w.trait_ else {
+            continue;
+        };
+        if bare_ident(w_trait) != Some(trait_ident) {
+            continue;
+        }
+        let vars = Params::of(w);
+        let mut m = Matcher::new(&vars, &receiver_params, Reading::Premises);
+        let matched = match (w_trait.segments.last(), tb.path.segments.last()) {
+            (Some(ws), Some(s)) => {
+                m.ty(&w.self_ty, &pt.bounded_ty) && m.args(&ws.arguments, &s.arguments)
+            }
+            _ => false,
+        };
+        if !matched {
+            continue;
+        }
+        found = true;
+        let mut singles = inline_bound_predicates(w);
+        for pred in w.generics.where_clause.iter().flat_map(|wc| &wc.predicates) {
+            singles.extend(split(pred));
+        }
+        for p in singles {
+            let WherePredicate::Type(one) = &p else {
+                continue;
+            };
+            if !matches!(one.bounds.first(), Some(TypeParamBound::Trait(b))
+                if matches!(b.modifier, TraitBoundModifier::None))
+            {
+                continue;
+            }
+            if let Some(WherePredicate::Type(q)) =
+                translate(&p, &vars, &m.subst, &binder, &receiver_params)
+            {
+                demands.push(q);
+            }
+        }
+    }
+    found.then_some(demands)
 }
 
 // ----- translating a premise ------------------------------------------------------------------

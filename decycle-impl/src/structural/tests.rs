@@ -101,6 +101,56 @@ fn cross_trait_cycle_members_share_their_mapped_premises() {
     }
 }
 
+/// A bound on a wrapper the module implements reaches a member only through what the wrapper's
+/// impl demands. `Keep`'s impl bounds its argument, so `Eager` gets `Term`'s `T: Clone`. `Tag`'s
+/// impl needs nothing of it, so `Lazy` gets nothing, by name either. A wrapper whose impl is not in
+/// the module (`Box`) is taken to need its member.
+#[test]
+fn a_wrapper_the_module_implements_passes_on_what_its_impl_demands() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Size<T> { fn size(&self, t: &T) -> u32; }
+            pub struct Tag<X>(X); pub struct Keep<X>(X);
+            pub struct Term; pub struct Lazy; pub struct Eager; pub struct Boxed;
+            impl<T, X> Size<T> for Tag<X> { fn size(&self, t: &T) -> u32 { 0 } }
+            impl<T, X: Size<T>> Size<T> for Keep<X> { fn size(&self, t: &T) -> u32 { 0 } }
+            impl<T> Size<T> for Lazy where Tag<Term>: Size<T> {
+                fn size(&self, t: &T) -> u32 { 0 }
+            }
+            impl<T> Size<T> for Eager where Keep<Term>: Size<T> {
+                fn size(&self, t: &T) -> u32 { 0 }
+            }
+            impl<T> Size<T> for Boxed where Box<Term>: Size<T> {
+                fn size(&self, t: &T) -> u32 { 0 }
+            }
+            impl<T> Size<T> for Term where Lazy: Size<T>, Eager: Size<T>, Boxed: Size<T>, T: Clone {
+                fn size(&self, t: &T) -> u32 { 0 }
+            }
+        }
+    });
+    let squished: String = out.split_whitespace().collect();
+    let impls_for = |ty: &str| -> Vec<&str> {
+        squished
+            .split("impl<")
+            .filter(|chunk| chunk.contains(&format!("for{ty}")))
+            .collect()
+    };
+    for ty in ["Eager", "Boxed"] {
+        let headers = impls_for(ty);
+        assert!(!headers.is_empty(), "{ty} has generated impls");
+        assert!(
+            headers.iter().all(|h| h.contains("T:Clone")),
+            "{ty} reaches `Term`: {headers:?}"
+        );
+    }
+    let lazy = impls_for("Lazy");
+    assert!(!lazy.is_empty(), "Lazy has generated impls");
+    assert!(
+        lazy.iter().all(|h| !h.contains("Clone")),
+        "Lazy reaches nothing through `Tag`: {lazy:?}"
+    );
+}
+
 /// `Self` in an array length, a const argument, or a fn-pointer parameter attribute still makes
 /// the parameter cast, like any other `Self`-mentioning parameter.
 #[test]

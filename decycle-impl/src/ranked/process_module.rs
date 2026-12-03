@@ -566,7 +566,10 @@ pub fn process_module(
 /// a `#[decycle]` trait that names the trait or its self type by a path is the opt-out, re-emitted
 /// and qualified too) have each bare or `self::` name of a type or trait declared in the module
 /// spelled `<module_path>::X`, so an `#[announce]` on one of them sees absolute paths only. A check
-/// that `module_path` names this module is emitted into it (an error at the path otherwise).
+/// that `module_path` names this module is emitted into it (an error at the path otherwise). A
+/// bound that names one of the module's own types by a path (`<module_path>::C: Tr`) and is certain
+/// to overflow, because `C`'s impl leads back to it, is reported at the bound (through
+/// `proc_macro_error`), with the cycle in the module's types.
 pub fn process_module_at(
     module: ItemMod,
     module_path: &Path,
@@ -642,10 +645,31 @@ fn process_module_inner(
             (traits, working_list, renames)
         },
     );
+    let all_traits: HashSet<Ident> = working_list
+        .iter()
+        .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
+        .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
+        .collect();
     proc_macro_error::set_dummy(quote! {
         #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
             #(for content in contents.iter()) { #{qualify(content)} }
             #path_check
+        }
+    });
+    // The fallback for an opt-out bound on a cycle (`crate::ranked::opt_out`), kept from the module
+    // as written: without the global bounds of the routed traits, so that the impls do not overflow
+    // on their own and the reported errors stand alone. Only `module = path` can report one, and
+    // only on a module whose own attributes cannot remove it (a `#[cfg]` that is off compiles).
+    let check_opt_outs =
+        scope.is_some() && module.attrs.iter().all(crate::ranked::opt_out::is_inert);
+    let quiet_dummy = check_opt_outs.then(|| {
+        quote! {
+            #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
+                #(for content in contents.iter()) {
+                    #{crate::ranked::opt_out::quiet(qualify(content), &all_traits)}
+                }
+                #path_check
+            }
         }
     });
     if let Err(e) = growth {
@@ -720,11 +744,6 @@ fn process_module_inner(
             }
         }
     }
-    let all_traits: HashSet<Ident> = working_list
-        .iter()
-        .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
-        .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
-        .collect();
     // `impl Tr for self::Term` is `impl Tr for Term`: read (and re-emit) a self type in the bare
     // spelling, which is the one everything below matches a cycle member by.
     for item in contents.iter_mut() {
@@ -773,6 +792,20 @@ fn process_module_inner(
     for item in contents.iter() {
         if let Item::Impl(item_impl) = item {
             validate_impl_where_bounds(item_impl, &all_traits, &cycle_self_heads);
+        }
+    }
+    // A bound naming an own type by its path (the opt-out, left as written, as peeling left it) on
+    // a cycle overflows in rustc, on the generated `…Ranked` traits. Say so in the module's terms,
+    // at each such bound, after the fallback is made quiet. See `crate::ranked::opt_out`.
+    if let (Some(scope), Some(quiet_dummy)) = (&scope, quiet_dummy) {
+        let cycles =
+            crate::ranked::opt_out::opt_out_cycles(contents, scope, &all_traits, recurse_level);
+        if !cycles.is_empty() {
+            proc_macro_error::set_dummy(quiet_dummy);
+            for cycle in cycles {
+                emit_error!(cycle.at, "{}", cycle.message; help = "{}", cycle.help);
+            }
+            abort_if_dirty();
         }
     }
     let (raw_contents, contents): (Vec<_>, Vec<_>) = contents
@@ -839,6 +872,42 @@ fn process_module_inner(
             (members.len() >= 2).then(|| (trait_ident, sharing_sources(&members, trait_ident)))
         })
         .collect();
+    // With `module = path`, a bound on one of the module's own types named by a path
+    // (`crate::m::C: Tr`) is the opt-out (`crate::ranked::opt_out`). It is a premise, but it is not
+    // shared: in a sibling it can lead back to that sibling's own impl, and rustc overflows. The
+    // rename can lift such a path (`super::m::C`), so these bounds are found here, as written, and
+    // read again at the same place after the rename.
+    let routed_bound = |bounds: &syn::punctuated::Punctuated<TypeParamBound, Token![+]>| {
+        bounds.iter().any(|b| {
+            matches!(b, TypeParamBound::Trait(tb)
+                if crate::helper::path_names_local_ident(&tb.path, &all_traits))
+        })
+    };
+    let opt_out_at: Vec<Vec<usize>> = contents
+        .iter()
+        .map(|im| {
+            im.generics
+                .where_clause
+                .iter()
+                .flat_map(|wc| &wc.predicates)
+                .enumerate()
+                .filter(|(_, pred)| match pred {
+                    WherePredicate::Type(PredicateType {
+                        bounded_ty: Type::Path(TypePath { qself: None, path }),
+                        bounds,
+                        ..
+                    }) => {
+                        routed_bound(bounds)
+                            && scope
+                                .as_ref()
+                                .is_some_and(|scope| scope.own_type_by_path(path).is_some())
+                    }
+                    _ => false,
+                })
+                .map(|(k, _)| k)
+                .collect()
+        })
+        .collect();
 
     // Restricted to types this module DEFINES: a foreign self type (`impl Tr for &str`) is reachable
     // by one path only, so it is neither ambiguous nor bindable as `use self::…`.
@@ -870,8 +939,23 @@ fn process_module_inner(
         .iter()
         .filter_map(|im| type_head_ident(&im.self_ty))
         .collect();
+    let opt_out_types: HashSet<String> = contents
+        .iter()
+        .zip(&opt_out_at)
+        .flat_map(|(im, at)| {
+            let preds: Vec<&WherePredicate> =
+                im.generics.where_clause.iter().flat_map(|wc| &wc.predicates).collect();
+            at.iter().filter_map(move |k| match preds[*k] {
+                WherePredicate::Type(pt) => Some(quote!(#{&pt.bounded_ty}).to_string()),
+                _ => None,
+            })
+        })
+        .collect();
     let is_edge = |im: &ItemImpl, pred: &WherePredicate| {
         crate::ranked::sharing::is_ranked_edge(im, pred, &all_traits, &adopted_heads)
+            || matches!(pred, WherePredicate::Type(pt)
+                if routed_bound(&pt.bounds)
+                    && opt_out_types.contains(&quote!(#{&pt.bounded_ty}).to_string()))
     };
     // The same premises, carried along every cyclic bound, whatever its trait, with the reached
     // impl's parameters mapped through the bound (`crate::premise_flow`). The by-name union below

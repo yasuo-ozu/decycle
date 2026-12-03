@@ -1,31 +1,18 @@
-//! A participating method whose OWN generic parameter is `?Sized`.
+//! A cycle method whose own generic param is `?Sized`.
 //!
-//! Regression: the `__Fp_` fn-pointer alias declares each method type param with
-//! `DeclBounds::Unsized` — i.e. it already emits `T: ?::core::marker::Sized` — and then copied the
-//! user's bounds verbatim into the alias's `where` clause. When the user had written `?Sized`
-//! themselves that produced a *second* relaxed bound on the same parameter, which rustc rejects:
-//!
-//! ```text
-//! error[E0203]: duplicate relaxed `Sized` bounds
-//!   --> #[decycle]
-//!    |         fn parse_stream<Strm: Stream<Atom = Atom> + ?Sized>(s: &mut Strm) -> ...
-//!    |                                                     ^^^^^^
-//! ```
-//!
-//! The shape is not exotic: it is what a parser trait looks like when the stream is passed as
-//! `&mut S` so that recursion reborrows rather than nesting (`?Sized` lets `S` also be
-//! `dyn Stream`). Both spellings must work, so this file exercises the method generic with and
-//! without the relaxation, and drives each unbounded past the rank floor.
+//! The `__Fp_` alias already declares each method type param `?Sized`. Copying the user's
+//! `?Sized` into its `where` clause too gives a duplicate relaxed bound (E0203). This is a common
+//! parser shape: the stream is passed as `&mut S`, and `?Sized` lets `S` be `dyn Stream`. The
+//! tests cover the param with and without `?Sized`, past the rank floor.
 
 use decycle::decycle;
 
-/// How deep these tests drive the cycle past the rank floor.
+/// How deep the tests drive the cycle past the rank floor.
 ///
-/// The value under test is the *shape* — a re-entry fn pointer whose arguments are wide pointers
-/// (`[u8]`, `dyn Stream<Atom = u8>`) crossing the floor transmute — not the depth. Miri is ~100x
-/// slower, so it gets a depth that still crosses the floor many times over while staying inside a
-/// CI budget; this target is on the miri job's list precisely because no other target exercises a
-/// fat-pointer argument through that transmute.
+/// The point is the shape, not the depth: a re-entry fn pointer with wide-pointer arguments
+/// (`[u8]`, `dyn Stream<Atom = u8>`) crossing the floor. Miri is about 100x slower, so it uses a
+/// smaller depth that still crosses the floor many times. No other target sends a wide pointer
+/// across the floor, so this one is in the miri job.
 #[cfg(not(miri))]
 const DEPTH: usize = 2000;
 #[cfg(miri)]
@@ -49,7 +36,7 @@ impl Stream for Src {
     }
 }
 
-/// The method generic carries `?Sized` — the case that used to fail.
+/// The method generic has `?Sized`.
 #[decycle]
 mod relaxed {
     use super::Stream;
@@ -91,7 +78,7 @@ mod relaxed {
     }
 }
 
-/// The same cycle with a plain `Sized` method generic, so the fix cannot regress that path.
+/// The same cycle with a plain `Sized` method generic.
 #[decycle]
 mod sized {
     use super::Stream;
@@ -159,7 +146,7 @@ fn maybe_sized_method_generic_is_unbounded() {
     assert_eq!(depth_relaxed(&a), DEPTH);
 }
 
-/// `?Sized` is load-bearing: the same cycle driven through a trait object.
+/// `?Sized` matters here: the same cycle driven through a trait object.
 #[test]
 fn maybe_sized_method_generic_accepts_a_trait_object() {
     use relaxed::Parse;
@@ -179,13 +166,11 @@ fn sized_method_generic_still_works() {
 
 // ── neighbouring shapes ───────────────────────────────────────────────────────────────────────
 //
-// Which of these actually exercise the bug was determined by reverting the fix and rerunning:
-// `only_bound` and `two_generics` FAIL without it; `where_clause` does not (that spelling goes
-// through `m_where`, which was never duplicated). The last is kept as a guard, labelled honestly.
+// `only_bound` and `two_generics` fail without the fix. `where_clause` does not, because method
+// where-predicates take another path. It is kept as a guard.
 
-/// `?Sized` as the param's ONLY bound. Exercises the branch where filtering the relaxation leaves
-/// nothing, so the alias must emit no `where` predicate for that param at all rather than an empty
-/// one. **Catches the bug.** `?Sized` is load-bearing here: `S` is instantiated at `[u8]`.
+/// `?Sized` as the param's only bound. After filtering, nothing is left, so the alias must emit no
+/// `where` predicate for the param, not an empty one. `S` is `[u8]` here.
 #[decycle]
 mod only_bound {
     #[decycle]
@@ -224,7 +209,7 @@ mod only_bound {
     }
 }
 
-/// Two method generics, only one relaxed — the filter must not disturb the other. **Catches the bug.**
+/// Two method generics, only one relaxed. The filter must not touch the other.
 #[decycle]
 mod two_generics {
     use super::Stream;
@@ -275,9 +260,8 @@ mod two_generics {
     }
 }
 
-/// `?Sized` spelled in a `where` clause instead of inline. This did **not** reproduce the bug —
-/// method where-predicates are carried separately and were never duplicated. Kept so that a future
-/// change to either path has to keep both spellings working.
+/// `?Sized` in a `where` clause instead of inline. Method where-predicates are carried separately,
+/// so this never had the bug. It is kept so both spellings keep working.
 #[decycle]
 mod where_clause {
     use super::Stream;

@@ -1,7 +1,7 @@
-//! `#[announce(mock = path)] trait Stand` declares a stand-in for the real trait at `path`: only
-//! the trampoline is emitted (at the stand-in's path); `#[decycle] use` sites receive the copy as
-//! the real trait, so the module's impls implement the REAL trait and their cycles are resolved
-//! as for any `#[decycle]` trait. announce-std's copies of the std traits work the same way.
+//! `#[announce(mock = path)] trait Stand` declares a stand-in for the real trait at `path`. Only
+//! the trampoline is emitted (at the stand-in's path). `#[decycle] use` sites get the copy as the
+//! real trait, so the module's impls implement the real trait and their cycles are resolved as
+//! for any `#[decycle]` trait. announce-std's copies of the std traits work the same way.
 
 // A stand-in named like its real trait (another crate's).
 #[decycle::decycle]
@@ -175,8 +175,8 @@ fn announce_std_mock() {
     assert_eq!(a.to_string(), "A(B(A))");
 }
 
-// A stand-in with its own name, `#[decycle] use`d under a THIRD name: the module spells the real trait
-// by that alias (`use .. as Cnt`), and the impls are matched under it.
+// A stand-in with its own name, `#[decycle] use`d under a third name. The module spells the real
+// trait by that alias (`use .. as Cnt`), and the impls are matched under it.
 mod local_named {
     pub mod stand {
         #[decycle::announce::announce(announce = ::decycle::announce, mock = crate::local::Count)]

@@ -1,38 +1,34 @@
-//! Rendering `syn::Generics` (or a single `GenericParam`) to token form. Both engines emit
-//! generated impls / aliases / markers / traits whose parameter lists must mirror a source item's
-//! generics, and each engine independently grew the same small family of "stringify a param list"
-//! helpers. This module is the single home for them.
+//! Rendering `syn::Generics` (or one `GenericParam`) to tokens, for generated items whose
+//! parameter lists mirror a source item's generics.
 //!
-//! The only axis of real variation is how a *type* parameter's bounds are rendered in a
-//! DECLARATION position — captured by [`DeclBounds`]. Lifetime and const params render the same in
-//! every mode (`'a` / `const N: T`, defaults always stripped), except that [`DeclBounds::Keep`]
-//! additionally preserves lifetime *bounds* (`'a: 'b`) while the bound-dropping modes reduce a
-//! lifetime param to the bare lifetime.
+//! The only real variation is how a type parameter's bounds are rendered in a declaration
+//! (`DeclBounds`). Lifetime and const parameters render the same in every mode, defaults
+//! stripped, except that `DeclBounds::Keep` keeps lifetime bounds (`'a: 'b`).
 
 use proc_macro2::TokenStream;
 use syn::{GenericParam, Generics, Ident};
 use template_quote::quote;
 
-/// How a *type* parameter's bounds are rendered when the param appears in a declaration.
+/// How a type parameter's bounds are rendered in a declaration.
 #[derive(Clone, Copy)]
 pub(crate) enum DeclBounds {
-    /// Drop all bounds: `T`. Also drops lifetime bounds. (structural terminator / impl generics)
+    /// Drop all bounds, lifetime bounds too: `T`. For structural terminator and impl generics.
     Bare,
-    /// No user bounds, but relax the implicit `Sized`: `T: ?Sized`. Also drops lifetime bounds.
-    /// (ranked marker / alias generics — the param is only held in `PhantomData<*const T>` or used
-    /// behind a reference, both `?Sized`-tolerant, so a `V: ?Sized` cycle must not fail E0277 at
-    /// the declaration merely from being named.)
+    /// No user bounds, but relax `Sized`: `T: ?Sized`. Drops lifetime bounds. For ranked marker
+    /// and alias generics. The parameter is only held in `PhantomData<*const T>` or behind a
+    /// reference, so a `V: ?Sized` cycle must not fail E0277 just by being named.
     Unsized,
-    /// Keep bounds, strip defaults: `T: Bound`, `'a: 'b`. (ranked re-entry fn / ranked-trait decl)
+    /// Keep bounds, strip defaults: `T: Bound`, `'a: 'b`. For the ranked re-entry fn and the
+    /// ranked trait declaration.
     Keep,
 }
 
-/// One generic param as a declaration, per `bounds` mode. Const params always render
-/// `const N: T` (default stripped) regardless of mode.
+/// One generic param as a declaration, per `bounds`. A const param is always `const N: T`, with
+/// the default stripped.
 pub(crate) fn param_decl(p: &GenericParam, bounds: DeclBounds) -> TokenStream {
     match p {
         GenericParam::Lifetime(l) => match bounds {
-            DeclBounds::Keep => quote!(#l), // keep lifetime bounds (`'a: 'b`)
+            DeclBounds::Keep => quote!(#l),
             DeclBounds::Bare | DeclBounds::Unsized => {
                 let lt = &l.lifetime;
                 quote!(#lt)
@@ -63,14 +59,14 @@ pub(crate) fn param_decl(p: &GenericParam, bounds: DeclBounds) -> TokenStream {
     }
 }
 
-/// Every param of `g` as a comma-separated declaration list (no angle brackets): e.g. for
-/// [`DeclBounds::Bare`] → `'a, Span, const N: usize`.
+/// Every param of `g` as a comma-separated declaration list, without angle brackets. With
+/// `DeclBounds::Bare`: `'a, Span, const N: usize`.
 pub(crate) fn params_decl(g: &Generics, bounds: DeclBounds) -> TokenStream {
     let parts = g.params.iter().map(|p| param_decl(p, bounds));
     quote!( #(#parts),* )
 }
 
-/// Every param of `g` as a comma-separated USE list (no angle brackets): `'a, Span, N`.
+/// Every param of `g` as a comma-separated use list, without angle brackets: `'a, Span, N`.
 pub(crate) fn params_use(g: &Generics) -> TokenStream {
     let parts = g.params.iter().map(|p| match p {
         GenericParam::Lifetime(l) => {
@@ -112,8 +108,8 @@ pub(crate) fn masked<'a, T>(items: &'a [T], mask: &'a [bool]) -> impl Iterator<I
     items.iter().zip(mask).filter(|(_, k)| **k).map(|(t, _)| t)
 }
 
-/// The idents of `generics`' type and const parameters, in order — the arguments a turbofish names
-/// (lifetimes are left to inference).
+/// The idents of `generics`' type and const parameters, in order: what a turbofish names
+/// (lifetimes are inferred).
 pub(crate) fn type_const_idents(generics: &Generics) -> Vec<Ident> {
     generics
         .params

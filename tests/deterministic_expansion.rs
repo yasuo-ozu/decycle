@@ -1,9 +1,8 @@
 //! The same module always expands to the same tokens.
 //!
-//! An expansion that depends on a `HashMap`'s iteration order changes from one build to the next
-//! (`std`'s hasher is seeded per process, and per map within one), which defeats reproducible builds
-//! and incremental compilation. The ranked engine used to emit its per-trait items in the order of
-//! one; every module here has several traits and several types, so that order would show.
+//! An expansion that depends on a `HashMap`'s iteration order changes between builds (`std`'s
+//! hasher is seeded per process, and per map), which breaks reproducible builds and incremental
+//! compilation. Each module here has several traits and types, so such an order would show.
 
 use syn::parse_quote;
 

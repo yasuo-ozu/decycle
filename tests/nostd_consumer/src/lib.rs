@@ -1,22 +1,18 @@
-//! `no_std` fixture: a consumer that actually **expands `#[decycle]`** with default features off.
+//! `no_std` fixture: a consumer that expands `#[decycle]` with default features off, so the
+//! generated code is checked on a core-only target.
 //!
-//! The `no_std` CI job used to build only the facade crate, which contains no expansions at all —
-//! so it proved that `decycle` itself compiles for a core-only target, and nothing whatsoever about
-//! the code the macro emits. Every generated-code path was therefore verified on `std` only.
+//! It covers the two setups supported without `std`:
 //!
-//! This crate covers the two combinations documented as supported without `std`:
-//!
-//!   * the structural engine, which emits no runtime machinery at all; and
+//!   * the structural engine, which emits no runtime machinery; and
 //!   * the ranked engine with `support_infinite_cycle = false`, which needs no re-entry registry
-//!     (the registry is a `thread_local!`, hence `std`-only).
+//!     (the registry is a `thread_local!`, so it needs `std`).
 //!
-//! It also announces a trait (`#[announce]` with `decycle::check`, through the `announce` feature)
-//! and brings it into a module of each kind with `#[decycle] use`: the announcing side builds for a
-//! core-only target too.
+//! It also announces a trait (`#[announce]` with `decycle::check`, via the `announce` feature)
+//! and brings it into a module of each kind with `#[decycle] use`.
 //!
-//! Unbounded ranked without `std` is *expected* to fail, with a diagnostic naming
-//! `UnboundedReentryRequiresTheDecycleStdFeature`. That case is pinned by a trybuild snapshot
-//! rather than here, since this crate has to build.
+//! Unbounded ranked without `std` must fail with a diagnostic naming
+//! `UnboundedReentryRequiresTheDecycleStdFeature`. A trybuild snapshot covers that, since this
+//! crate must build.
 
 #![no_std]
 
@@ -52,7 +48,7 @@ pub mod structural_cycle {
     }
 }
 
-/// Ranked engine, bounded — the spelling that does not need the registry.
+/// Ranked engine, bounded, so it needs no registry.
 #[decycle(support_infinite_cycle = false)]
 pub mod ranked_bounded {
     #[decycle]
@@ -82,8 +78,8 @@ pub mod ranked_bounded {
     }
 }
 
-/// A trait announced with `decycle::check`, in a `no_std` crate. `announce` is built here without its
-/// `proc-macro-api` feature, so this exercises `#[announce]` and the check on a core-only target.
+/// A trait announced with `decycle::check` in a `no_std` crate. `announce` is built here without
+/// its `proc-macro-api` feature.
 #[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
 pub trait Announced {
     fn depth(&self) -> u32;

@@ -1,13 +1,8 @@
-//! The small directed graphs the passes read a module's cycles off, over `safegraph`.
+//! Small directed graphs over `safegraph`, from which the passes read a module's cycles.
 //!
-//! Every graph here is built by [`compose`] from a node list and edges between node **positions**,
-//! and read back by position: [`crate::analysis`]'s obligation graph (for `crate::growth`), the
-//! structural engine's `(type, trait)` cycles (`Model::cyclic_sccs`), the ranked engine's
-//! premise-sharing scope (`sharing_sources`) and its opt-out search (`ranked::opt_out`).
-//!
-//! `VecGraph` is `Vec`-backed, so its indices are not stable across removals and a node is only
-//! inserted inside a scope; nothing is ever removed here, and a node's position is its index in
-//! insertion order, in every scope.
+//! Every graph here is built by `compose` from a node list and edges between node positions, and
+//! read back by position. `VecGraph` indices are not stable across removals, but nothing is ever
+//! removed here, so a node's position is its insertion index.
 
 use safegraph::graph::Graph;
 use safegraph::VecGraph;
@@ -39,7 +34,7 @@ pub(crate) fn compose<N: Debug + 'static, E: Debug + 'static>(
     out
 }
 
-/// [`compose`]'s inverse: the nodes in order, and the edges by node position.
+/// The inverse of `compose`: the nodes in order, and the edges by node position.
 pub(crate) fn decompose<N: Clone + 'static, E: Clone + 'static>(
     graph: &VecGraph<N, E>,
 ) -> (Vec<N>, Vec<(usize, usize, E)>) {
@@ -73,10 +68,9 @@ pub(crate) fn reachable<N: 'static, E: 'static>(graph: &VecGraph<N, E>) -> Vec<H
     })
 }
 
-/// The strongly connected components that lie on a cycle, by position: those of more than one
-/// node, and a node with an edge to itself. A lone node without one is not recursive, however many
-/// other nodes point at it. Each component is in ascending order, and the components are ordered by
-/// their first node.
+/// The strongly connected components on a cycle, by position: those with more than one node, and
+/// single nodes with a self-edge. Each component is sorted, and components are ordered by their
+/// first node.
 pub(crate) fn cyclic_components<N: Clone + 'static, E: Clone + 'static>(
     graph: &VecGraph<N, E>,
 ) -> Vec<Vec<usize>> {

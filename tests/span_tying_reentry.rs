@@ -1,44 +1,26 @@
-//! C3 acceptance test: atom↔span `A: Spanned<Span = Self::Sp>`
-//! (`docs/decycle-integration/impl-decycle-ranking-and-span.md`, C3 section).
+//! An atom-span tie, `A: Spanned<Span = Self::Sp>`, in a method bound.
 //!
-//! A wrapper macro's real `#[recurse]`-style attribute surfaces the span type through a `Self`-projected associated type
-//! (`Self::__SpanParam`) in a METHOD bound, so the span type is never a free type param on the
-//! re-entry surface (which only declares `DclSelf` + the trait/method tycons — a bare `S` would
-//! be E0433-unnameable there). Before this fix, `emit_reentry_items`'s `m_where` copied the
-//! method where-clause into the free `#Re` re-entry fn VERBATIM: `normalize_reentry_sig` only
-//! bare-`Self`-substitutes the signature's params/output (`replace_self`, single-segment `Self`
-//! only), never the where-clause, so a `Self::Sp` PROJECTION (a 2-segment path) survived
-//! literally into a fn that has no `Self` in scope — E0411 "cannot find type `Self`". This test
-//! reproduces exactly that shape (a `#[decycle]` trait with an associated type `Sp`, and a
-//! method generic `At` bounded by `Spanned<Span = Self::Sp>`) inside a genuine two-trait cycle,
-//! and asserts it compiles and runs UNBOUNDED past `recurse_level`.
+//! A wrapper macro's `#[recurse]`-style attribute exposes the span type through a `Self`
+//! projection in a method where-clause. The free re-entry fn has no `Self`, so `Self` must be
+//! substituted in the where-clause copied onto it, projections included (else E0411). Here a
+//! trait has an associated type `Sp` and a method generic `At: Spanned<Span = Self::Sp>`, in a
+//! two-trait cycle. It must compile and run past `recurse_level`.
 //!
-//! Per the doc's C3.2 caveat: keeping the span bound in the method WHERE-CLAUSE (rather than
-//! inline on the generic parameter) is a wrapper macro's actual, recommended invariant — a type alias
-//! `where`-clause is weakly enforced on stable Rust, and the fn-pointer alias body here names no
-//! projection at all (`alias_needs_bound` is false), so C3.1 (the `m_where` `SelfSubst`) alone
-//! closes this case; C3.2 (the alias where-clause's method-generic-projection extension) is
-//! implemented as specified but is belt-and-suspenders for this particular surface.
-//!
-//! `Spanned` is an ordinary trait, NOT `#[decycle]`-listed — it must stay a leaf bound outside
-//! `replacing_table`/`TraitReplacer` so its `Span =` associated-type equality is never rewritten
-//! by the ranking machinery (which is what avoids an `E0271` rank disagreement).
+//! `Spanned` is a plain trait, not `#[decycle]`. It stays an unranked leaf bound, so its `Span =`
+//! equality is never rewritten (which would give an E0271 rank mismatch).
 
 #![allow(dead_code)]
 
 use decycle::decycle;
 
-/// A tiny, self-contained stand-in for a `Spanned` leaf trait. Deliberately NOT
-/// `#[decycle]`-listed: it must remain an ordinary, unranked leaf bound.
+/// A small stand-in for a `Spanned` leaf trait.
 pub trait Spanned {
     type Span;
     fn span(&self) -> Self::Span;
 }
 
-/// Two concrete (atom, span) instantiations, interleaved past the floor — proves the re-entry
-/// key (which folds `Self` + trait/method type args, NOT the where-clause-only `Sp`) still
-/// separates them correctly (per the doc's "fail-closed" note: `S` never needs to be in the
-/// key, and none is added).
+/// Two (atom, span) pairs used past the floor. The re-entry key holds `Self` and the trait and
+/// method type args, not the where-clause-only `Sp`, and still keeps them apart.
 pub struct Sp1(pub u32);
 pub struct Sp2(pub u64);
 pub struct Atom1;
@@ -58,10 +40,8 @@ impl Spanned for Atom2 {
 
 #[decycle(recurse_level = 2)]
 mod span_tying_m {
-    // The span-tying method (`m`) is never itself on the recursive path — matching
-    // `assoc_carrying_m` in `tests/unbounded_reentry.rs` — but `emit_reentry_items` still
-    // unconditionally builds its `__Mk`/`__Fp`/`__Re` machinery for EVERY method of every
-    // `#[decycle]` trait, so this alone already exercises the defect at COMPILE time.
+    // `m` is never on the recursive path, but re-entry items are built for every method, so
+    // this already checks the defect at compile time.
     #[decycle]
     pub trait Pr {
         type Sp;
@@ -85,7 +65,7 @@ mod span_tying_m {
         where
             At: crate::Spanned<Span = Self::Sp>,
         {
-            // Actually uses the atom's span, proving the bound is real (not vestigial).
+            // Uses the atom's span, so the bound is really needed.
             let _sp: crate::Sp1 = a.span();
             n
         }
@@ -111,8 +91,7 @@ mod span_tying_m {
     }
 }
 
-// A second cycle with a DIFFERENT `Sp` assignment (`Sp2`), so both `(atom, span)`
-// instantiations exist in the same binary — regresses the "no `S` in the key" fail-closed claim.
+// A second cycle with a different `Sp` (`Sp2`), so both (atom, span) pairs exist in one binary.
 #[decycle(recurse_level = 2)]
 mod span_tying_m2 {
     #[decycle]
@@ -166,10 +145,9 @@ mod span_tying_m2 {
 #[test]
 fn span_tying_reentry_compiles_and_runs_unbounded() {
     use span_tying_m::Pr;
-    // Plain-typed recursion, driven well past the `recurse_level = 2` floor.
+    // Well past the `recurse_level = 2` floor.
     assert_eq!(span_tying_m::Node.step(2000), 2000);
-    // The span-tying method, called from outside — `Self::Sp` resolved to a concrete `Sp1` at
-    // an already-known `Self`, no generic rank involved.
+    // `m` called from outside, at a concrete `Self`, so `Self::Sp` is `Sp1`.
     assert_eq!(span_tying_m::Node.m(Atom1, 5), 5);
 }
 

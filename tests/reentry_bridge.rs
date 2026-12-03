@@ -1,21 +1,18 @@
-//! D1 (E3 replan §1.2): the committed `__reentry` bridge surface — a hand-constructed
-//! `(marker, fingerprint)` key registered through `register` is found by the exact `lookup`
-//! call a generated floor performs; registration is idempotent and per-instantiation; the
-//! FNV fold constants are locked.
+//! The `__reentry` bridge surface. A hand-built `(marker, fingerprint)` key registered with
+//! `register` is found by the same `lookup` a generated floor does. Registration is idempotent and
+//! per instantiation. The FNV fold constants are locked.
 
-// This test hand-simulates the reentry registry, whose values ARE function addresses stored as
-// `*const ()` (exactly what the macro emits: `Re::<..> as *const ()`). Storing them as `usize`
-// instead would strip provenance and make the floor's transmuted call UB, so the pointer cast
-// is the mechanism under test, not an accident.
+// Registry values are fn addresses stored as `*const ()`, as the macro emits them
+// (`Re::<..> as *const ()`). A `usize` would strip provenance and make the floor's call UB, so
+// the pointer cast is part of what is tested.
 //
-// `register` records what it displaced into the innermost open `scope()`; closing that scope
-// restores the displaced entries. The generated prologue opens one scope per frame.
+// `register` records what it displaced in the innermost open `scope()`. Closing the scope
+// restores those entries. The generated prologue opens one scope per frame.
 
 use decycle::__reentry::{fp_fold, fp_fold_word, lookup, register, scope, FP_SEED};
 
-/// A marker ZST — the same shape `emit_reentry_items` mints
-/// (`PhantomData<(*const Target, …)>`). The key is `type_name::<Mk<..>>()` STRING content +
-/// the layout fingerprint, so a hand declaration works exactly like a generated one.
+/// A marker ZST of the same shape `emit_reentry_items` makes. The key is the `type_name` string
+/// plus the layout fingerprint, so a hand-written marker works like a generated one.
 struct HandMk<S: ?Sized>(core::marker::PhantomData<*const S>);
 
 struct MemberA(#[allow(dead_code)] u64);
@@ -28,8 +25,8 @@ fn reentry_b(n: u32) -> u32 {
     n + 2
 }
 
-/// The E3 no-targ/no-marg fp recipe: seed folded once with the target's layout — exactly
-/// `fingerprint_expr(_, target, false, <no trait generics>, &[], Some(<empty>))`.
+/// The fingerprint with no trait or method generics: the seed folded once with the target's
+/// layout, as `fingerprint_expr(_, target, false, <no trait generics>, &[], Some(<empty>))`.
 fn fp_of<T>() -> u64 {
     fp_fold(
         FP_SEED,
@@ -38,13 +35,10 @@ fn fp_of<T>() -> u64 {
     )
 }
 
-/// Call a looked-up entry the way a generated floor does: transmute to the fn type and invoke.
+/// Calls a looked-up entry the way a generated floor does: transmute to the fn type and call.
 ///
-/// Behaviour, never pointer identity. Rust does not promise a function has a stable address —
-/// identical functions may be merged and one function may have several addresses — so comparing
-/// `fn as *const ()` values is checking something the language does not guarantee (miri models
-/// this and hands out different addresses for repeated casts). What the registry must actually
-/// guarantee is that the entry calls the RIGHT function, which is what these tests assert.
+/// The tests check behavior, not pointer identity. Rust does not promise a fn a stable address
+/// (miri gives different addresses for repeated casts), so the tests check that the right fn runs.
 fn call(p: *const (), n: u32) -> u32 {
     unsafe { core::mem::transmute::<*const (), fn(u32) -> u32>(p)(n) }
 }
@@ -70,12 +64,12 @@ fn hand_key_round_trips_through_floor_lookup() {
 
 #[test]
 fn registration_is_idempotent_and_per_instantiation() {
-    // `register_all_members` may run on every facade entry — same key, same fn, harmless:
+    // `register_all_members` may run on every facade entry. Same key and fn, so it is harmless.
     register::<HandMk<MemberA>>(fp_of::<MemberA>(), reentry_a as *const ());
     register::<HandMk<MemberA>>(fp_of::<MemberA>(), reentry_a as *const ());
     assert_eq!(call(lookup::<HandMk<MemberA>>(fp_of::<MemberA>()), 41), 42);
-    // Distinct instantiations never collide even at IDENTICAL layout (fp equal): the marker's
-    // type_name differs — the spike's P3/P7 cross-T guarantee.
+    // Instantiations with the same layout (equal fp) do not collide: the marker's `type_name`
+    // differs.
     struct SameLayoutAsA(#[allow(dead_code)] u64);
     register::<HandMk<SameLayoutAsA>>(fp_of::<SameLayoutAsA>(), reentry_b as *const ());
     assert_eq!(fp_of::<MemberA>(), fp_of::<SameLayoutAsA>());
@@ -89,10 +83,8 @@ fn registration_is_idempotent_and_per_instantiation() {
     );
 }
 
-/// Registration is FRAME-SCOPED: an inner registration of the SAME key shadows the outer one
-/// only while its guard lives, and the outer value is restored when the inner guard drops. This
-/// is what stops a nested descent (a callback in the middle of a method body) from making the
-/// floor call the wrong fn, and what stops a panicked descent from leaving a stale entry.
+/// An inner registration of the same key shadows the outer one only while its guard lives. So a
+/// nested or panicked descent does not leave the wrong fn for the floor.
 #[test]
 fn registration_is_frame_scoped_and_restores_on_drop() {
     struct Solo(#[allow(dead_code)] u64);
@@ -110,10 +102,9 @@ fn registration_is_frame_scoped_and_restores_on_drop() {
     assert_eq!(call(lookup::<HandMk<Solo>>(fp), 41), 42);
 }
 
-/// Only SHADOWING is scoped. A registration that created its slot deliberately outlives the
-/// frame, because two documented behaviors depend on it: the bare-param case is "unbounded once
-/// primed" (`tests/bareparam_reentry.rs`), and a descent that hit the fail-closed panic leaves
-/// its registrations behind so a later good call succeeds (`tests/limitation.rs`).
+/// Only shadowing is scoped. A registration that created its slot outlives the frame on purpose:
+/// bare-param cycles are "unbounded once primed" (`tests/bareparam_reentry.rs`), and after a
+/// fail-closed panic a later good call succeeds (`tests/limitation.rs`).
 #[test]
 fn a_created_registration_outlives_its_frame() {
     struct Primed(#[allow(dead_code)] u32);

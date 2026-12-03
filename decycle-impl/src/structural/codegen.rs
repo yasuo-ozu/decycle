@@ -1,21 +1,17 @@
-//! Code generation: the per-member `#[repr(transparent)]` terminator `__MTerm`, the trait impl on it
-//! (body via the trait-def-inside-body pattern), and the natural type's delegating impl.
+//! Code generation: each member's terminator `__MTerm`, the trait impl on it, and the natural
+//! type's delegating impl.
 
 use super::*;
 use crate::generics_fmt::{params_decl, params_use, wrap_angle, DeclBounds};
-// See through `(T)` and invisible groups, so the shape checks below match on the real type.
 use crate::names::strip_parens;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
-/// An expression that reinterprets the receiver `self` into `target`-space (a same-layout type).
-/// `&self`/`&mut self` use a pointer cast; any other receiver — owned `self`, or a custom type such as
-/// `self: Box<Self>` / `Pin<&mut Self>` / `Rc<Self>` — casts the whole receiver value from its declared
-/// type to that type with `Self` replaced by `target` (both are same-layout because `__MTerm` is a
-/// `#[repr(transparent)]` wrapper of the natural type).
+/// An expression that reinterprets `self` as the same-layout `target`. `&self` and `&mut self` use
+/// a pointer cast. Any other receiver (`self`, `Box<Self>`, `Pin<&mut Self>`, ...) casts the whole
+/// value to its type with `Self` replaced by `target`.
 fn receiver_cast(r: &syn::Receiver, target: &Type, nonce: u64) -> TokenStream {
-    // Emit the receiver's OWN `self` token (not a fresh one) so its hygiene matches the method's
-    // `self` parameter even when the impl arrived through a `macro_rules!` wrapper.
+    // Reuse the receiver's own `self` token, so hygiene matches even through `macro_rules!`.
     let self_tok = &r.self_token;
     if r.reference.is_some() {
         if r.mutability.is_some() {
@@ -24,21 +20,18 @@ fn receiver_cast(r: &syn::Receiver, target: &Type, nonce: u64) -> TokenStream {
             quote! { unsafe { &*(#self_tok as *const Self as *const #target) } }
         }
     } else {
-        let src = &r.ty; // e.g. `Self` or `Box<Self>` — `Self` = this impl's Self
+        let src = &r.ty;
         let dst = subst_self(&r.ty, target);
         let cast = cast_ident(nonce);
         quote! { unsafe { #cast::<#src, #dst>(#self_tok) } }
     }
 }
 
-/// Replace every `Self` type occurrence in `ty` with `replacement`. Descends into fn-pointer
-/// (`fn(&Self)`), trait-object (`dyn Fn(&Self)`) and `impl Trait` (`impl Fn(&Self)`) types too — a
-/// `Self` buried in a higher-order argument must be cast into `replacement`-space like any other.
+/// Replace every `Self` type in `ty` with `replacement`, including inside `fn(&Self)`,
+/// `dyn Fn(&Self)` and `impl Fn(&Self)`.
 ///
-/// It reaches the types of a type (qualified-path selves, `<..>` and `Fn(..)` type arguments, fn
-/// pointer arguments, the bounds of a trait object or `impl Trait`), and nothing else: not an
-/// associated-type binding or constraint (`Tr<Out = Self>`), not an expression (an array length,
-/// a const argument), and not a macro.
+/// It does not enter an associated-type binding or constraint (`Tr<Out = Self>`), an expression
+/// (array length, const argument), or a macro.
 pub(crate) fn subst_self(ty: &Type, replacement: &Type) -> Type {
     struct SubstSelf<'a>(&'a Type);
     impl syn::visit_mut::VisitMut for SubstSelf<'_> {
@@ -60,9 +53,9 @@ pub(crate) fn subst_self(ty: &Type, replacement: &Type) -> Type {
     ty
 }
 
-/// The call forwarding `sig`'s method into `target`-space through `callee` (`<T as Tr>::m`): the
-/// receiver and `Self`-typed arguments cast into it, the method's own type/const generics
-/// turbofished (lifetimes inferred) so a non-inferable one resolves, and a returned value cast back.
+/// The call that forwards `sig`'s method to `target` through `callee` (`<T as Tr>::m`). The
+/// receiver and `Self`-typed arguments are cast to `target`, and the return value is cast back.
+/// The method's type and const generics are turbofished, since some may not be inferable.
 fn forward_call(
     callee: TokenStream,
     sig: &syn::Signature,
@@ -86,9 +79,8 @@ fn forward_call(
 }
 
 pub(crate) fn codegen_scc(model: &Model, scc: &Scc) -> syn::Result<TokenStream> {
-    // Paired impls per (member, this-trait impl block): body on the terminator, natural delegates.
-    // (The `__MTerm` structs themselves are emitted once, crate-side, by `emit_terminators` — a member
-    // cyclic under several traits must not redefine its terminator per-trait.)
+    // One impl pair per impl block in the SCC. The terminator structs are emitted separately, once
+    // per member.
     model
         .impls
         .iter()
@@ -97,18 +89,11 @@ pub(crate) fn codegen_scc(model: &Model, scc: &Scc) -> syn::Result<TokenStream> 
         .collect()
 }
 
-/// `#[repr(transparent)] <vis> struct __MTerm<params>(<vis> M<params>) <where M's own clause>;` — the
-/// per-member terminator, a same-layout wrapper of the natural type. Its visibility (and its field's)
-/// matches `M`, so wrapping a private cycle type doesn't expose it through a `pub` interface (no
-/// `private_interfaces`).
+/// `#[repr(transparent)] <vis> struct __MTerm<params>(<vis> M<params>) <where clause>;`, the
+/// member's terminator. It has `M`'s visibility, so a private type is not exposed.
 ///
-/// The wrapped type's predicates **come along, in both spellings**: inline bounds via
-/// `DeclBounds::Keep` (`enum Expr<S: Span>`) and the `where`-clause verbatim (`where S: Clone`).
-/// Without them a type whose own well-formedness needs a predicate gives a wrapper whose single field
-/// is ill-formed — `E0277 … required by a bound in Expr`, reported against the *generated* struct and
-/// therefore reading as if the caller's type were at fault. `Bare` is right for the impl generics
-/// below (the impl re-states what it needs) but never for this wrapper, which must be exactly as
-/// constrained as what it wraps.
+/// It keeps `M`'s inline bounds and `where` clause. Without them its field could be ill-formed,
+/// and the E0277 would point at the generated struct.
 pub(crate) fn make_term_item(member: &Adt, nonce: u64) -> TokenStream {
     let term = term_ident(&member.ident.to_string(), nonce);
     let m_id = &member.ident;
@@ -117,8 +102,7 @@ pub(crate) fn make_term_item(member: &Adt, nonce: u64) -> TokenStream {
     let uses = params_use(&member.generics);
     let decl_angle = wrap_angle(&decl);
     let use_angle = wrap_angle(&uses);
-    // Replicate the type's `#[cfg]`s so a cfg-gated cyclic type's terminator strips with it (else the
-    // terminator would wrap a type rustc removed → E0412).
+    // Copy the type's `#[cfg]`s, so the terminator goes away with the type.
     let cfgs = crate::extract_cfg_attrs(&member.attrs);
     let where_clause = member.generics.where_clause.as_ref();
     quote! {
@@ -136,22 +120,16 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     let self_args = &im.self_args;
     let trait_path = im.item.trait_.as_ref().map(|(_, p, _)| p.clone()).unwrap();
 
-    // natural self type `M<self_args>` and its terminator `__MTerm<self_args>` (same layout).
     let term = term_ident(&m, model.nonce);
     let args = (!self_args.is_empty()).then(|| quote!(< #(#self_args),* >));
     let natural: Type = parse_quote!(#m_ident #args);
     let term_ty: Type = parse_quote!(#term #args);
 
-    // `reduced` (all cyclic preds dropped) drives the terminator + natural impls; `local` (only wrapped
-    // cyclic preds dropped) drives each method's local `__DecycleBody` impl so bare cyclic bounds still
-    // pin generics for the body. `stripped_wrapped` → forwarding assertions.
     let (reduced, local, stripped_wrapped) =
         reduce_generics(&im.item.generics, &im.item.self_ty, scc, model);
     let (impl_g, _, where_g) = reduced.split_for_impl();
 
-    // An `unsafe trait` requires `unsafe impl`: the user wrote `unsafe impl` (else E0200 on their own
-    // source), so mirror that keyword onto BOTH generated impls of the trait. The local
-    // `__DecycleBody` trait is safe, so its impl is unaffected.
+    // Copy `unsafe impl` onto both trait impls. The local `__DecycleBody` trait is safe.
     let unsafety = &im.item.unsafety;
 
     let assertions: TokenStream = stripped_wrapped
@@ -159,8 +137,8 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
         .map(|sw| emit_forwarding_assertion(sw, scc, &reduced))
         .collect();
 
-    // Pass 1: associated items (types/consts). They go on BOTH the natural and terminator impls, and
-    // (as decls) into each method's local `__DecycleBody` so a `Self::Assoc` in a body resolves.
+    // Associated types and consts go on both impls, and into each `__DecycleBody` as declarations,
+    // so `Self::Assoc` resolves in a body.
     let mut term_methods = TokenStream::new();
     let mut nat_methods = TokenStream::new();
     let mut assoc_items: Vec<&ImplItem> = Vec::new();
@@ -176,14 +154,10 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
         }
     }
 
-    // Pass 2: methods. Each signature is first canonicalized against the trait's own DECLARATION
-    // (when the trait is declared in this module): an impl may legally spell a `Self` position with
-    // the concrete self type (`fn merge(&self, other: &A)` for `fn merge(&self, other: &Self)`), but
-    // the generated impls are of the same trait for a DIFFERENT self type, so such a position has to
-    // read `Self` again or the terminator impl mismatches the trait it implements (E0053, whose
-    // "help" names the generated `__ATerm`).
-    // Both emitters classify `Self::Out` through this one context — if they disagreed, one side
-    // would cast an argument the other forwards verbatim.
+    // Methods. Each signature is first canonicalized against the trait declaration, so a `Self`
+    // spelled as the concrete type reads `Self` again on the terminator.
+    // Both emitters share one `ProjCtx`. If they disagreed, one side would cast an argument the
+    // other forwards as is.
     let proj = ProjCtx::new(&assoc_items, &trait_path);
     let cx = ImplCx {
         natural: &natural,
@@ -201,8 +175,8 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
             let f = match decl_sig {
                 Some(d) => canonicalize_method_sig(f, d, &im.item.self_ty),
                 None => {
-                    // No declaration to consult: reject a signature that spells the natural self
-                    // type outright, rather than letting E0053 surface a generated name.
+                    // No declaration: reject a signature that spells the self type, rather than
+                    // let E0053 name a generated type.
                     if !model.has_trait_decl(&im.trait_key) {
                         check_concrete_self_spelling(f, m_ident, &trait_path)?;
                     }
@@ -214,9 +188,8 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
         }
     }
 
-    // Replicate the `#[cfg]`s of BOTH the source impl and its self type onto every generated impl:
-    // if either is cfg-gated out, the generated machinery (which references the natural type) must
-    // strip with it rather than reference a removed item.
+    // Copy the `#[cfg]`s of both the impl and its self type, so the generated impls go away with
+    // either.
     let mut cfgs = crate::extract_cfg_attrs(&im.item.attrs);
     cfgs.extend(crate::extract_cfg_attrs(&adt.attrs));
 
@@ -233,48 +206,37 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     })
 }
 
-/// Everything about the enclosing impl block that emitting one of its methods needs. Grouped rather
-/// than threaded as loose parameters — the two emitters below take the same seven values.
+/// What emitting one method needs to know about its impl block.
 struct ImplCx<'a> {
-    /// The natural (user) self type, `M<args>`.
+    /// `M<args>`.
     natural: &'a Type,
-    /// The terminator self type, `__MTerm<args>` — same layout, different type.
+    /// `__MTerm<args>`.
     term_ty: &'a Type,
-    /// Generics driving each method's local `__DecycleBody` trait + impl: only *wrapped* cyclic
-    /// predicates dropped, so a bare cyclic bound still pins the body's generics.
+    /// Generics of each method's `__DecycleBody` trait and impl. Only wrapped cyclic predicates
+    /// are dropped, so a bare cyclic bound still pins the body's generics.
     local: &'a syn::Generics,
-    /// Generics driving the terminator and natural impls: every cyclic predicate dropped.
+    /// Generics of the terminator and natural impls: every cyclic predicate dropped.
     reduced: &'a syn::Generics,
-    /// The impl's associated items (types and consts).
+    /// Associated types and consts.
     assoc_items: &'a [&'a ImplItem],
-    /// The context resolving the impl's `Self` projections.
     proj: &'a ProjCtx,
-    /// The trait being implemented, as written.
     trait_path: &'a syn::Path,
     nonce: u64,
 }
 
-/// Re-spell the impl signature's `Self` positions, using the trait's DECLARATION as the authority.
+/// Re-spell `Self` in the impl signature wherever the trait declaration says `Self`.
 ///
-/// `impl Vis for A { fn merge(&self, other: &A) }` is legal Rust for `fn merge(&self, other: &Self)`
-/// — inside the impl the two spellings *are* the same type. They stop being interchangeable the
-/// moment the same method is emitted on the terminator: there `Self` is `__ATerm`, the trait demands
-/// `&__ATerm`, and the copied `&A` mismatches it (E0053, plus an E0308 at the dispatch, with rustc
-/// helpfully suggesting the user write the generated `__ATerm_<nonce>` themselves). Rewriting each
-/// position the DECLARATION spells `Self` back to `Self` makes the impl carry the same information
-/// the trait does, which is what every later step (the cast decision in `forward_args`, the `__run`
-/// decl, the terminator impl) reads.
-///
-/// The declaration has to drive this: `A` is rewritten only where the decl says `Self`, so a trait
-/// that genuinely declares a concrete `&A` parameter (e.g. `Tr<A>` instantiated at `A`) keeps it.
+/// `fn merge(&self, other: &A)` is legal in `impl Vis for A` for a declared `other: &Self`. On the
+/// terminator, `Self` is `__ATerm`, so a copied `&A` no longer matches (E0053). Only positions the
+/// declaration spells `Self` are rewritten, so a declared concrete `&A` stays.
 fn canonicalize_method_sig(
     f: &syn::ImplItemFn,
     decl: &syn::Signature,
     self_ty: &Type,
 ) -> syn::ImplItemFn {
     let mut out = f.clone();
-    // Receiver: only an explicitly typed one (`self: Box<A>`) carries a type worth rewriting; syn
-    // synthesises `&Self` for a plain `&self`, and only renders the type when `colon_token` is set.
+    // Only an explicitly typed receiver (`self: Box<A>`) needs a rewrite. syn makes up `&Self`
+    // for a plain `&self` and prints the type only when `colon_token` is set.
     if let (Some(syn::FnArg::Receiver(r)), Some(syn::FnArg::Receiver(dr))) =
         (out.sig.inputs.first_mut(), decl.inputs.first())
     {
@@ -282,7 +244,7 @@ fn canonicalize_method_sig(
             canon_self(&mut r.ty, &dr.ty, self_ty);
         }
     }
-    // Typed parameters, matched by position against the declaration's own typed parameters.
+    // Typed parameters are matched by position.
     let typed = |a: &syn::FnArg| matches!(a, syn::FnArg::Typed(_));
     for (input, d) in out
         .sig
@@ -299,11 +261,10 @@ fn canonicalize_method_sig(
     out
 }
 
-/// Walk an impl type and its declared counterpart in parallel, replacing the impl's spelling with
-/// `Self` exactly where the declaration says `Self` **and** the impl spells this impl's self type.
-/// Any other shape is left untouched.
+/// Walk an impl type and its declared type together. Replace the impl's type with `Self` where
+/// the declaration says `Self` and the impl spells the self type.
 fn canon_self(ty: &mut Type, decl_ty: &Type, self_ty: &Type) {
-    // Keep the impl side's parens/groups (a macro-expanded type arrives group-wrapped) and descend.
+    // Keep the impl side's parens and groups (macro output arrives grouped).
     match ty {
         Type::Paren(p) => return canon_self(&mut p.elem, decl_ty, self_ty),
         Type::Group(g) => return canon_self(&mut g.elem, decl_ty, self_ty),
@@ -351,14 +312,13 @@ fn canon_self(ty: &mut Type, decl_ty: &Type, self_ty: &Type) {
     }
 }
 
-/// [`canon_self`] through a return type, when both sides have one.
 fn canon_self_output(output: &mut ReturnType, decl: &ReturnType, self_ty: &Type) {
     if let (ReturnType::Type(_, t), ReturnType::Type(_, d)) = (output, decl) {
         canon_self(t, d, self_ty);
     }
 }
 
-/// [`canon_self`] through a path segment's arguments — both `<..>` and `Fn(..)`-sugar forms.
+/// `canon_self` through `<..>` and `Fn(..)` path arguments.
 fn canon_self_args(args: &mut PathArguments, decl_args: &PathArguments, self_ty: &Type) {
     match (args, decl_args) {
         (PathArguments::AngleBracketed(i), PathArguments::AngleBracketed(d))
@@ -388,7 +348,7 @@ fn canon_self_args(args: &mut PathArguments, decl_args: &PathArguments, self_ty:
     }
 }
 
-/// [`canon_self`] through the trait bounds of a `dyn`/`impl Trait` type (bounds matched by position).
+/// `canon_self` through `dyn`/`impl Trait` bounds, matched by position.
 fn canon_self_bounds(
     bounds: &mut Punctuated<syn::TypeParamBound, syn::Token![+]>,
     decl: &Punctuated<syn::TypeParamBound, syn::Token![+]>,
@@ -409,20 +369,18 @@ fn canon_self_bounds(
     }
 }
 
-/// Are two types spelled identically? syn's `PartialEq` needs the `extra-traits` feature, which this
-/// crate deliberately does not enable, so compare rendered tokens: `A<T>` and `A < T >` both render
-/// as `A < T >`, and groups are stripped first so a macro-wrapped type still matches.
+/// Are two types spelled the same? syn's `PartialEq` needs the `extra-traits` feature, which is
+/// off, so compare rendered tokens. Groups are stripped first, so macro output still matches.
 fn same_spelling(a: &Type, b: &Type) -> bool {
     strip_parens(a).to_token_stream().to_string() == strip_parens(b).to_token_stream().to_string()
 }
 
-/// The trait is `#[decycle] use`-imported, so its declaration is not available to canonicalize
-/// against ([`canonicalize_method_sig`]). Then a signature that spells the natural self type is
-/// *probably* a `Self` position written concretely, and would fail as E0053 on the generated
-/// terminator impl with rustc suggesting the user write `__ATerm_<nonce>`. Say what to do instead.
+/// For a `use`-imported trait there is no declaration to canonicalize against. A signature that
+/// spells the self type is then probably a `Self` position, and would fail as E0053 on the
+/// terminator impl. Reject it with a clear message.
 ///
-/// Skipped when the trait path itself mentions the self type (`impl Tr<A> for A`): there a `&A`
-/// parameter can be the trait's own type argument, which is *not* a `Self` position and must stay.
+/// Skipped when the trait path mentions the self type (`impl Tr<A> for A`). There `&A` may be the
+/// trait's own type argument, not a `Self` position.
 fn check_concrete_self_spelling(
     f: &syn::ImplItemFn,
     self_ident: &Ident,
@@ -461,18 +419,14 @@ fn check_concrete_self_spelling(
     Ok(())
 }
 
-/// Reject a **method-level** generic parameter, or method `where`-predicate, whose BOUND mentions
-/// `Self`.
+/// Reject a method-level generic parameter or `where` predicate whose bound mentions `Self`.
 ///
-/// The structural engine splits every method in two: the terminator's copy (where `Self` is
-/// `__ATerm`) and the `__run` decl carried into the local `__DecycleBody` trait, implemented for the
-/// natural type (where `Self` is `A`). A method's own generics are copied to both — so a bound like
-/// `F: Fn(&Self)` asks the single caller-supplied `F` to be both `Fn(&__ATerm)` and `Fn(&A)`, which
-/// nothing satisfies. Rejecting it here keeps that unprovable obligation from surfacing as a pile of
-/// E0277s naming `__DecycleBody_<nonce>` / `__ATerm_<nonce>`.
+/// Each method is emitted twice: on the terminator (`Self` is `__ATerm`) and as `__run` for the
+/// natural type (`Self` is `A`). So `F: Fn(&Self)` would ask one `F` to be both `Fn(&__ATerm)` and
+/// `Fn(&A)`. Rejecting it here avoids E0277s that name generated items.
 ///
-/// Only the *bounds* are examined: `where Self: Sized` (a very common method-level idiom) bounds
-/// `Self` rather than mentioning it in a bound, and works fine on both sides.
+/// Only bounds are checked. `where Self: Sized` bounds `Self` but does not mention it in a bound,
+/// and works on both sides.
 fn reject_self_mentioning_method_bounds(sig: &syn::Signature, ctx: &ProjCtx) -> syn::Result<()> {
     const MSG: &str = "#[decycle(structural)]: a method-level generic bound that mentions `Self` \
                        (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the \
@@ -496,11 +450,9 @@ fn reject_self_mentioning_method_bounds(sig: &syn::Signature, ctx: &ProjCtx) -> 
     Ok(())
 }
 
-/// [`bounds_mention_self`], but a `Self::Assoc` projection is resolved first, so the answer is about
-/// what the bound MEANS: `F: Fn(&Self::Out)` mentions `Self` with `type Out = Self`, and does not
-/// with `type Out = i64`. A projection that cannot be resolved counts as mentioning `Self` (the
-/// bound would not compile on both sides either way, and this keeps the *bound* diagnostic — which
-/// names the real problem — rather than the projection one).
+/// `bounds_mention_self` after resolving `Self::Assoc` projections. `F: Fn(&Self::Out)` mentions
+/// `Self` with `type Out = Self`, and not with `type Out = i64`. An unresolvable projection counts
+/// as mentioning `Self`, so the user sees the bound error, which names the real problem.
 fn bounds_mention_self_resolved(
     bounds: &Punctuated<syn::TypeParamBound, syn::Token![+]>,
     ctx: &ProjCtx,
@@ -515,28 +467,22 @@ fn bounds_mention_self_resolved(
     }
 }
 
-/// True if `ty` contains an `impl Trait` node whose bounds mention `Self` (`impl Fn(&Self)`,
-/// `&impl Fn(&Self)`). Such an argument can't be cast into terminator-space — its target type
-/// `impl Fn(&__Term)` is unnameable (E0562) — unlike `fn(&Self)` / `dyn Fn(&Self)`, which are.
+/// True if `ty` contains an `impl Trait` whose bounds mention `Self` (`impl Fn(&Self)`). Its cast
+/// target `impl Fn(&__Term)` cannot be named (E0562), unlike `fn(&Self)` or `dyn Fn(&Self)`.
 fn has_self_mentioning_impl_trait(ty: &Type) -> bool {
     Seek::SelfImplTrait.finds(|f| f.visit_type(ty))
 }
 
-/// Body-holding method on the terminator `__MTerm`. Uses the **trait-def-inside-body** pattern: a
-/// local trait `__DecycleBody` whose `__run` holds the ORIGINAL block, implemented for the
-/// *natural* type. Inside that impl `Self` **is** the natural type, so the body is dropped in
-/// **verbatim** — no
-/// `self`/`Self` rewriting. This makes `self` inside a macro (Gap 3) and `Self`-as-constructor
-/// (Gap 4) resolve correctly. The receiver is cast into natural-space at the call, and the natural
-/// result is cast back up to the Rec `Self`.
+/// The method on the terminator. It declares a local trait `__DecycleBody` whose `__run` holds the
+/// original body, implemented for the natural type. There `Self` is the natural type, so the body
+/// is used as written, with no `self`/`Self` rewriting. The call casts the receiver to the natural
+/// type and casts the result back.
 fn rec_method(
     f: &syn::ImplItemFn,
     decl_sig: Option<&syn::Signature>,
     cx: &ImplCx,
 ) -> syn::Result<TokenStream> {
-    // Historical local names: the local `__DecycleBody` trait and impl are rendered from `local`
-    // (called `reduced` throughout this fn), and `body_trait_where` re-states the ENCLOSING impl's
-    // `reduced` predicates (called `outer`).
+    // Here `reduced` means `cx.local`, and `outer` means `cx.reduced`.
     let ImplCx {
         natural,
         local: reduced,
@@ -548,11 +494,8 @@ fn rec_method(
     } = *cx;
     let attrs = &f.attrs;
     let vis = &f.vis;
-    // `async fn` returns an OPAQUE future (`impl Future`). The dispatch would `transmute_copy` the
-    // terminator's future into the natural type's future — two distinct anonymous types — which is
-    // unsound (the layout cast reinterprets an un-polled future). The size guard catches it only when
-    // the sizes differ; a same-size coincidence would be silent UB. Reject it up-front, like the
-    // ranked engine rejects return-position `impl Trait`.
+    // `async fn` returns an opaque future. Casting one future type into another is unsound, and
+    // the size guard misses it when the sizes match.
     if let Some(a) = &f.sig.asyncness {
         return Err(syn::Error::new_spanned(
             a,
@@ -561,9 +504,7 @@ fn rec_method(
              (`-> Pin<Box<dyn Future<Output = ..>>>`) instead.",
         ));
     }
-    // Return-position `impl Trait` (RPITIT) is likewise an opaque return type the layout cast cannot
-    // reinterpret. Reject it up-front (the ranked engine rejects it too); an associated type is the
-    // portable escape hatch since it names the return type.
+    // Return-position `impl Trait` is opaque too.
     if crate::finalize::sig_has_impl_trait_output(&f.sig) {
         return Err(syn::Error::new_spanned(
             &f.sig.output,
@@ -572,15 +513,10 @@ fn rec_method(
              (e.g. `type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type.",
         ));
     }
-    // An argument-position `impl Trait` whose bound mentions `Self` (`impl Fn(&Self)`) is unnameable
-    // as a cast target (`impl Fn(&__Term)` — E0562), unlike a `fn(&Self)` / `dyn Fn(&Self)` arg, which
-    // ARE cast (they're concrete, same-layout as `&Self` → `&__Term`). Reject it up-front, pointing at
-    // those concrete forms.
+    // Argument-position `impl Fn(&Self)` has no nameable cast target.
     for input in &f.sig.inputs {
         if let syn::FnArg::Typed(pt) = input {
-            // Resolve `Self::Out`-style projections first, so the check sees what the type MEANS
-            // (`impl Fn(&Self::Out)` with `type Out = Self` is the unnameable shape; with
-            // `type Out = i64` it is harmless). Unresolvable projections error here, up-front.
+            // Resolve `Self::Out` first: with `type Out = i64` the type is harmless.
             let nty = normalized(&pt.ty, ctx, 0)?;
             if has_self_mentioning_impl_trait(&nty) {
                 return Err(syn::Error::new_spanned(
@@ -592,35 +528,25 @@ fn rec_method(
             }
         }
     }
-    // A method-level generic whose BOUND mentions `Self` (`fn apply<F: Fn(&Self)>`) cannot be
-    // carried across the split: the terminator's method needs `F: Fn(&__ATerm)` while the copied
-    // `__run` decl — implemented for the natural type — needs `F: Fn(&A)`, and no single `F` proves
-    // both. Reject it here, on the user's own bound, instead of emitting three E0277s that name
-    // `__DecycleBody`/`__ATerm`. The trait's own declaration is checked too, so an impl that spells
-    // the bound concretely (`F: Fn(&A)` for a declared `F: Fn(&Self)`) is caught just the same.
+    // Check the declaration too, so `F: Fn(&A)` for a declared `F: Fn(&Self)` is caught.
     reject_self_mentioning_method_bounds(&f.sig, ctx)?;
     if let Some(d) = decl_sig {
         reject_self_mentioning_method_bounds(d, ctx)?;
     }
-    // Rewrite destructured / `mut` / `ref` params to fresh idents so the dispatch can forward them;
-    // the original patterns are rebound at the top of the body. A `mut self` receiver's `mut` is
-    // stripped the same way (it is a pattern, illegal in the bodiless `__run` decl) and returned so
-    // it can be re-applied on the body-holding impl fn below.
+    // Pattern params (destructured, `mut`, `ref`) become fresh idents so the dispatch can forward
+    // them; the patterns are rebound at the top of the body. A `mut self` is illegal in the
+    // bodiless `__run` decl, so it is stripped and put back on the impl fn below.
     let (norm_sig, rebinds, receiver_mut) = normalize_sig(&f.sig, nonce);
     let outer_sig = &norm_sig;
-    // Splice the user body's STATEMENTS (not the whole `{ .. }` block): re-wrapping the block as
-    // `{ #body }` would double-brace a single-expression body (`{ { 1 } }`), tripping `unused_braces`
-    // under `#![deny(warnings)]` / `clippy -D warnings`. (The ranked engine splices statements for the
-    // same reason.) The tail expression stays the tail, so the return value is unchanged.
+    // Splice the statements, not the block: `{ { 1 } }` would trip `unused_braces`.
     let body_stmts = &f.block.stmts;
 
     let body_tr = body_ident(nonce);
     let run = run_ident(nonce);
 
-    // `fn __run(<normalized sig>)` — same signature, renamed. Its parameter/return types get their
-    // `Self` projections resolved too: a verbatim `<Self as Tr>::Out` would need a `Self: Tr` bound
-    // the local `__DecycleBody` trait deliberately does not have, and the resolved form is what the
-    // dispatch's cast target is computed from, so decl, impl and call site agree by construction.
+    // `__run` has the same signature, with `Self` projections resolved. `<Self as Tr>::Out` would
+    // need a `Self: Tr` bound that `__DecycleBody` does not have. The dispatch's cast target uses
+    // the same resolved form, so decl, impl and call agree.
     let mut run_sig = norm_sig.clone();
     run_sig.ident = run.clone();
     for input in run_sig.inputs.iter_mut() {
@@ -629,9 +555,8 @@ fn rec_method(
         }
     }
     normalize_in_output(&mut run_sig.output, ctx, 0)?;
-    // The body-holding impl fn carries the user's `mut self` back (stripped from the decl above) so
-    // the body's mutation of `self` still compiles; a by-value receiver's binding mode is free to
-    // differ between a trait decl and its impl.
+    // The impl fn gets `mut self` back, so the body may mutate `self`. A by-value receiver's
+    // binding mode may differ between a trait decl and its impl.
     let mut run_sig_impl = run_sig.clone();
     if let Some(m) = receiver_mut {
         if let Some(syn::FnArg::Receiver(r)) = run_sig_impl.inputs.first_mut() {
@@ -640,21 +565,13 @@ fn rec_method(
     }
 
     let (impl_g, _, where_g) = reduced.split_for_impl();
-    let trait_g = wrap_angle(&params_decl(reduced, DeclBounds::Bare)); // `<Span, Token>` for the trait decl
+    let trait_g = wrap_angle(&params_decl(reduced, DeclBounds::Bare));
     let trait_where = body_trait_where(outer);
-    let use_g = wrap_angle(&params_use(reduced)); // `<Span, Token>` at the impl/call
+    let use_g = wrap_angle(&params_use(reduced));
 
-    // associated-TYPE decls (for the local trait) and defs (for the local impl), so a `Self::Assoc`
-    // in the body resolves against the natural type.
-    //
-    // Associated CONSTS are deliberately NOT declared here. The body runs inside
-    // `impl __DecycleBody for A`, and `A` also implements the real trait in that same scope — so a
-    // `Self::K` naming a const declared by BOTH traits is ambiguous in the value namespace
-    // (`error[E0034]: multiple applicable items in scope`, one candidate being
-    // `__DecycleBody_<nonce>`). Leaving consts off the local trait leaves exactly one candidate, the
-    // real trait's, which is the one the user meant. The TYPE namespace has no such problem —
-    // `Self::Out` resolves with both traits in scope — so the type decls stay (and they are what
-    // `normalize_projections` reads).
+    // Associated types are declared on the local trait, so `Self::Assoc` resolves in the body.
+    // Consts are not: `A` implements both traits in that scope, so a `Self::K` declared by both
+    // would be ambiguous (E0034). Types have no such problem.
     let assoc_types: Vec<&syn::ImplItemType> = assoc_items
         .iter()
         .filter_map(|it| match it {
@@ -663,26 +580,15 @@ fn rec_method(
         })
         .collect();
 
-    // dispatch: cast receiver + any Self-typed args into natural-space, forward the rest, call __run,
-    // cast result up.
     let callee = quote!(< #natural as #body_tr #use_g >::#run);
     let dispatch = forward_call(callee, outer_sig, natural, ctx, nonce)?;
 
     let inline = inline_attr(attrs);
-    // Replicate `#[track_caller]` / lint / hint attrs onto the body-bearing `__run` too — otherwise
-    // `Location::caller()` in the body stops at the shim, and a method-level `#[allow(..)]` wouldn't
-    // cover the copy holding the user's statements.
+    // Only `#[track_caller]`, lint and hint attrs go on the terminator method and `__run`. So
+    // `Location::caller()` passes through, and `#[allow(..)]` covers the body. Other attrs stay
+    // on the natural method only: a `#[no_mangle]` would clash, and an attribute macro would
+    // expand twice (E0407, duplicate `useless_deprecated`).
     let prop = crate::propagated_method_attrs(attrs);
-    // This is the TERMINATOR (`__MTerm`) copy — an internal delegate, not the callable entry — so it
-    // carries only the attrs meant to be replicated onto every copy (`crate::propagated_method_attrs`:
-    // `#[track_caller]`, lint levels, hints). Everything else stays on the natural impl
-    // (`nat_method`) and applies exactly once: a symbol attr (`#[no_mangle]`) would otherwise fight
-    // for the same fixed symbol, and — the reason this is not just `is_symbol_attr` — an arbitrary
-    // ATTRIBUTE MACRO would be expanded twice, once per copy. Double-expansion is not cosmetic: an
-    // attribute macro that emits a named item alongside the method fails outright (`E0407`), and
-    // `#[deprecated]` yields two `useless_deprecated` errors. The ranked engine keeps such attrs on a
-    // single copy for the same reason. (Same list as `prop`, deliberately: every attr that belongs
-    // on the body-holding `__run` belongs on the terminator frame between it and the caller.)
     Ok(quote! {
         #inline #(#prop)* #vis #outer_sig {
             trait #body_tr #trait_g : Sized #trait_where {
@@ -691,9 +597,7 @@ fn rec_method(
             }
             impl #impl_g #body_tr #use_g for #natural #where_g {
                 #(#assoc_types)*
-                // `run_sig_impl`, not `run_sig`: this copy carries the user's `mut self` back.
-                // The trait decl above must not have it (a receiver pattern is illegal in a
-                // bodiless fn), but the body below may well assign through `self`.
+                // `run_sig_impl` carries the user's `mut self`.
                 #(#prop)* #run_sig_impl { #(#rebinds)* #(#body_stmts)* }
             }
             #dispatch
@@ -701,23 +605,15 @@ fn rec_method(
     })
 }
 
-/// The `where`-clause the body-holding local trait's **declaration** needs.
+/// The `where` clause of the local `__DecycleBody` trait declaration.
 ///
-/// The declaration's generic params are rendered [`Bare`](DeclBounds::Bare) — every bound dropped —
-/// because a param bound may itself be the cyclic one, and re-stating it at the declaration would put
-/// the cycle straight back. But dropping *everything* is too much: `__run`'s signature is copied from
-/// the user's method, so if it projects through a param (`-> ParseError<<Atom as Spanned>::Span>`) the
-/// declaration is ill-formed on its own (E0277 `Atom: Spanned` is not satisfied) even though every impl
-/// and the single call site can prove it.
+/// Its params are rendered `Bare`, since a param bound may be the cyclic one. But `__run`'s
+/// signature may project through a param (`<Atom as Spanned>::Span`), which needs a bound. So
+/// re-state the `reduced` predicates. They are cycle-free, and provable at the only call site,
+/// the terminator impl. The body impl uses `local`, a superset, so it satisfies them.
 ///
-/// So re-state the predicates of the **reduced** generics — the ones already on the enclosing
-/// terminator impl, which is where the only call to `__run` sits, so each is provable there by
-/// construction. They are cycle-free by definition (`reduce_generics` dropped the cyclic bounds), and
-/// the body impl is driven by `local`, which keeps a superset of them, so it satisfies the declaration.
-///
-/// Predicates whose *bounds* mention `Self` are skipped: `Self` means the terminator inside the
-/// enclosing impl but the natural type at the declaration, so re-stating one would change what it
-/// asserts. (`reduce_generics` already substituted `Self` out of every *bounded type*.)
+/// Predicates whose bounds mention `Self` are skipped. `Self` is the terminator in the enclosing
+/// impl but the natural type here, so the meaning would change.
 fn body_trait_where(outer: &syn::Generics) -> TokenStream {
     let preds: Vec<&WherePredicate> = outer
         .where_clause
@@ -728,27 +624,20 @@ fn body_trait_where(outer: &syn::Generics) -> TokenStream {
     quote!(#(if !preds.is_empty()) { where #(#preds),* })
 }
 
-/// The trait-declaration form of an associated type: `type Out = i64;` → `type Out;`.
-///
-/// Associated CONSTS have no declaration form here on purpose — declaring one on the local
-/// `__DecycleBody` trait makes every `Self::K` in a body ambiguous against the real trait's own
-/// const (E0034).
+/// The declaration form of an associated type: `type Out = i64;` becomes `type Out;`.
 fn assoc_decl(t: &syn::ImplItemType) -> TokenStream {
     let (ig, _, wg) = t.generics.split_for_impl();
     quote! { type #{&t.ident} #ig #wg ; }
 }
 
-/// `#[inline]` for a generated dispatch shim, unless the user's own method already carries an
-/// `#[inline]` (the user attrs are cloned onto the shim, and a duplicate would trip
-/// `unused_attributes`). Both shims are tiny pass-throughs; inlining lets a downstream crate collapse
-/// the natural→terminator→`__run` chain to a direct call even without LTO (the user body lives in the
-/// un-attributed `__run`, so this never force-duplicates user code).
+/// `#[inline]` for a dispatch shim, unless the method already has one (a duplicate trips
+/// `unused_attributes`). This lets the shim chain collapse without LTO. The body lives in `__run`,
+/// which gets no `#[inline]`.
 fn inline_attr(attrs: &[Attribute]) -> TokenStream {
     quote!(#(if !attrs.iter().any(|a| a.path().is_ident("inline"))) { #[inline] })
 }
 
-/// Delegating method on the natural type: cast the receiver (if any) into `Rec`-space, call the Rec
-/// impl's trait method, and cast the result back.
+/// The natural type's method. It forwards to the terminator's method through the layout cast.
 fn nat_method(f: &syn::ImplItemFn, cx: &ImplCx) -> syn::Result<TokenStream> {
     let ImplCx {
         term_ty: closed_rec,
@@ -759,8 +648,7 @@ fn nat_method(f: &syn::ImplItemFn, cx: &ImplCx) -> syn::Result<TokenStream> {
     } = *cx;
     let attrs = &f.attrs;
     let vis = &f.vis;
-    // The receiver's `mut` is dropped: this natural method only forwards, it never mutates
-    // `self`, and the binding mode of a by-value receiver is local to each fn.
+    // Drop the receiver's `mut`: this method only forwards.
     let (norm_sig, _, _) = normalize_sig(&f.sig, nonce);
     let sig = &norm_sig;
     let callee = quote!(< #closed_rec as #trait_path >::#{&sig.ident});
@@ -769,30 +657,25 @@ fn nat_method(f: &syn::ImplItemFn, cx: &ImplCx) -> syn::Result<TokenStream> {
     Ok(quote! { #inline #(#attrs)* #vis #sig { #body } })
 }
 
-/// Re-wrap a `&dyn Fn(..)`-shaped argument that mentions `Self` into `target`-space.
+/// Re-wrap a `&dyn Fn(..)` argument that mentions `Self` for `target`.
 ///
-/// The type-punning cast is unsound for trait objects: `dyn Fn(&A) -> R` and `dyn Fn(&ATerm) -> R`
-/// are *different traits*, so `transmute`-ing the wide pointer leaves it carrying a vtable that
-/// names the wrong one (miri: "wrong trait in wide pointer vtable"). Both are pointer-pair sized,
-/// so `__DecycleSizeGuard` cannot see it.
+/// Casting a trait object is unsound. `dyn Fn(&A)` and `dyn Fn(&ATerm)` are different traits, so
+/// a transmuted wide pointer carries the wrong vtable (miri: "wrong trait in wide pointer
+/// vtable"). The sizes match, so the size guard cannot catch it.
 ///
-/// Instead of punning, build a fresh closure whose parameters are already in `target`-space and
-/// which casts each argument back before calling the user's object. `&closure` then coerces to
-/// `&dyn Fn(..)` the ordinary way, so the vtable is produced by the compiler rather than forged.
-/// The closure is a temporary living to the end of the forwarding call, so this costs no
-/// allocation.
+/// Instead, build a closure that takes `target`-side arguments and casts each one back before
+/// calling the user's object. `&closure` coerces to `&dyn Fn(..)` normally, so the compiler makes
+/// the vtable. The closure is a temporary, so there is no allocation.
 ///
-/// Returns `Ok(None)` when `ty` is not a trait object at all (the caller's plain cast is correct
-/// for those — a bare `fn(&Self)` pointer is ABI-compatible and stays punned). Shapes that are
-/// trait objects but cannot be rebuilt this way are rejected rather than silently punned.
+/// Returns `Ok(None)` when `ty` is not a trait object; a plain `fn(&Self)` is safe to cast. Trait
+/// objects that cannot be rebuilt this way are rejected.
 fn dyn_fn_adapter(
     ty: &Type,
     target: &Type,
     id: &syn::Ident,
     nonce: u64,
 ) -> syn::Result<Option<TokenStream>> {
-    // Only `&dyn ..` is in scope here; `Box<dyn ..>`/`&mut dyn ..` fall through to the reject
-    // below via `mentions_self` on their inner object.
+    // Only `&dyn ..` is rebuilt. Other trait-object shapes are rejected.
     let Type::Reference(r) = ty else {
         return match strip_parens(ty) {
             Type::TraitObject(_) => Err(syn::Error::new(
@@ -816,8 +699,8 @@ fn dyn_fn_adapter(
              reference (`&dyn Fn(&Self) -> _`), or use a generic parameter instead.",
         ));
     }
-    // Exactly one trait bound, spelled with `Fn(..)` sugar. Extra trait bounds (`+ Send`) are
-    // refused because the rebuilt closure would have to prove them itself.
+    // Exactly one trait bound, written `Fn(..)`. Extra bounds (`+ Send`) are refused, since the
+    // rebuilt closure would have to prove them.
     let mut fn_bound = None;
     for b in &to.bounds {
         match b {
@@ -861,8 +744,7 @@ fn dyn_fn_adapter(
     for (i, src_ty) in pa.inputs.iter().enumerate() {
         let p = syn::Ident::new(&format!("__dcl_adapt_{i}_{nonce:x}"), Span::call_site());
         let dst_ty = subst_self(src_ty, target);
-        // The adapter is declared in target-space and casts each argument back before handing it
-        // to the user's closure, which still expects natural-space types.
+        // The user's closure expects natural types, so cast each argument back.
         if mentions_self(src_ty) {
             args.push(quote! { unsafe { #cast::<#dst_ty, #src_ty>(#p) } });
         } else {
@@ -871,7 +753,7 @@ fn dyn_fn_adapter(
         params.push(quote! { #p: #dst_ty });
     }
     let call = quote! { #id(#(#args),*) };
-    // A `Self`-mentioning return travels the other way: natural-space result out to target-space.
+    // A `Self`-mentioning result is cast the other way.
     let body = match &pa.output {
         syn::ReturnType::Type(_, rt) if mentions_self(rt) => {
             let dst_rt = subst_self(rt, target);
@@ -882,14 +764,11 @@ fn dyn_fn_adapter(
     Ok(Some(quote! { &move |#(#params),*| #body }))
 }
 
-/// Forward the non-receiver parameters (receiver handled separately). An argument whose type mentions
-/// `Self` (e.g. `other: &Self` in `PartialEq::eq`) is cast into `target`-space, exactly like the
-/// receiver; others pass through by ident.
+/// Forward the non-receiver parameters. One whose type mentions `Self` (`other: &Self`) is cast to
+/// `target`; others pass by name.
 ///
-/// Types are first run through [`normalize_projections`], so a parameter typed via a `Self`
-/// projection is classified by what the projection RESOLVES to: `s: Self::Out` with
-/// `type Out = Self` is cast (as `Self`), with `type Out = i64` it is forwarded untouched — never
-/// cast on the strength of the spelling alone.
+/// `Self` projections are resolved first. `s: Self::Out` is cast with `type Out = Self`, and
+/// forwarded as is with `type Out = i64`.
 fn forward_args(
     sig: &syn::Signature,
     target: &Type,
@@ -910,17 +789,12 @@ fn forward_args(
                 };
             let ty = normalized(&pt.ty, ctx, 0)?;
             if mentions_self(&ty) {
-                // A trait object may NOT be punned: `dyn Fn(&A)` and `dyn Fn(&ATerm)` are
-                // different traits, so transmuting the wide pointer keeps a vtable naming the
-                // wrong one. They are the same size, so the size guard cannot catch it. Rebuild
-                // the object by coercion instead — see `dyn_fn_adapter`.
+                // A trait object must not be cast (wrong vtable); rebuild it by coercion.
                 if let Some(adapter) = dyn_fn_adapter(&ty, target, id, nonce)? {
                     out.push(adapter);
                     continue;
                 }
-                // The same vtable forgery hides behind any other pointer shape (`Box<dyn ..>`,
-                // `&&dyn ..`, `fn(&dyn ..)`); none of those can be rebuilt by coercion here, so
-                // refuse them rather than pun them.
+                // Other shapes (`Box<dyn ..>`, `&&dyn ..`, `fn(&dyn ..)`) cannot be rebuilt.
                 if contains_self_dyn(&ty) {
                     return Err(syn::Error::new(
                         pt.ty.span(),
@@ -942,20 +816,14 @@ fn forward_args(
     Ok(out)
 }
 
-/// Rewrite every non-trivial parameter pattern to a fresh ident so the dispatch can forward each
-/// param by name AND the fresh signature is legal in the bodiless `__run` trait declaration. Returns
-/// the rewritten signature plus the `let <original-pattern> = <fresh-ident>;` rebinds to prepend to
-/// the body (which still uses the original bindings). Only a bare `ident: T` (no `mut`, no `ref`, no
-/// subpattern) is left alone — a `mut x` / `ref x` / destructured param must be rewritten too, else it
-/// lands verbatim in the bodiless trait method decl and trips `E0642` (patterns in a fn without a
-/// body) / the deny-by-default `patterns_in_fns_without_body` lint (for `mut`).
+/// Rewrite each parameter pattern other than a plain `ident: T` to a fresh ident. Then the
+/// dispatch can forward by name, and the signature is legal in the bodiless `__run` decl
+/// (patterns there trip E0642 or `patterns_in_fns_without_body`). Returns the new signature and
+/// the `let <pattern> = <fresh>;` rebinds for the top of the body.
 ///
-/// The RECEIVER gets the same treatment: a by-value `mut self` (incl. `mut self: Box<Self>`) is a
-/// binding-mode pattern, illegal in the bodiless `__run` decl for the same reason — but `self` cannot
-/// be rebound with a `let`, so instead of a rebind the stripped `mut` token is RETURNED (third
-/// element) and re-applied by the caller onto the body-holding impl fn only, where the user's body
-/// still expects a mutable `self`. (`&mut self` has `reference` set and is untouched — there the
-/// `mut` is part of the type, not a pattern.)
+/// A by-value `mut self` is also a pattern. `self` cannot be rebound with `let`, so its `mut` is
+/// stripped and returned as the third element, for the caller to put back on the impl fn.
+/// `&mut self` is untouched: there `mut` is part of the type.
 fn normalize_sig(
     sig: &syn::Signature,
     nonce: u64,
@@ -985,27 +853,22 @@ fn normalize_sig(
     (renamed, rebinds, receiver_mut)
 }
 
-/// What a search of a type, a bound or a path looks for. One visitor ([`Finder`]) answers each
-/// question over the whole syntax it is given — array lengths, const arguments, the generics of an
-/// associated-type binding and attributes included, never the tokens of a macro — and the modes
-/// keep the questions apart, as `unify::Reading` keeps the readings of a match apart.
+/// What a `Finder` search looks for. The search covers all syntax it is given, including array
+/// lengths, const arguments and attributes, but not macro tokens.
 #[derive(Clone, Copy)]
 enum Seek<'a> {
-    /// `Self`, as any segment of any path: `Self`, `Self::Out`, `<Self as Tr>::Out`,
-    /// `dyn Tr<Item = Self>`, `[u8; Self::N]`. Detection must err on the side of "mentions",
-    /// because a missed `Self` is forwarded un-cast (E0308 at best).
+    /// `Self` as any path segment: `Self::Out`, `<Self as Tr>::Out`, `[u8; Self::N]`, ... This
+    /// errs toward "mentions", since a missed `Self` is forwarded without a cast.
     SelfMention,
-    /// A trait object whose bounds mention `Self` ([`contains_self_dyn`]).
+    /// A trait object whose bounds mention `Self`.
     SelfDyn,
-    /// An `impl Trait` whose bounds mention `Self` ([`has_self_mentioning_impl_trait`]).
+    /// An `impl Trait` whose bounds mention `Self`.
     SelfImplTrait,
-    /// One of these idents as the LAST segment of a path, the granularity of ADT-name matching:
-    /// `crate::m::A` names `A`, `A::Out` names `Out`.
+    /// One of these idents as the last segment of a path: `crate::m::A` names `A`.
     LastSegment(&'a HashSet<String>),
 }
 
 impl Seek<'_> {
-    /// Does `visit`, run on a [`Finder`] for `self`, find it?
     fn finds(self, visit: impl FnOnce(&mut Finder)) -> bool {
         let mut finder = Finder {
             seek: self,
@@ -1016,7 +879,6 @@ impl Seek<'_> {
     }
 }
 
-/// The visitor behind [`Seek`].
 struct Finder<'a> {
     seek: Seek<'a>,
     found: bool,
@@ -1053,38 +915,29 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 }
 
-/// Whether `ty` mentions the `Self` type anywhere ([`Seek::SelfMention`]).
 fn mentions_self(ty: &Type) -> bool {
     Seek::SelfMention.finds(|f| f.visit_type(ty))
 }
 
-/// Whether any of `bounds` mentions `Self` ([`Seek::SelfMention`]).
 fn bounds_mention_self(bounds: &Punctuated<syn::TypeParamBound, syn::Token![+]>) -> bool {
     Seek::SelfMention.finds(|f| bounds.iter().for_each(|b| f.visit_type_param_bound(b)))
 }
 
-/// Does `ty` contain a trait object whose bounds mention `Self` — in ANY position (`Box<dyn ..>`,
-/// `&&dyn ..`, `fn(&dyn ..)`)? Such an object must never reach the plain layout cast: `dyn Fn(&A)`
-/// and `dyn Fn(&ATerm)` are different traits, so punning the wide pointer (or a pointer leading to
-/// it) leaves a vtable naming the wrong trait, and both sides are pointer-sized so the size guard
-/// cannot see it. The one supported shape (a direct `&dyn Fn(..)` argument) is rebuilt by coercion
-/// in [`dyn_fn_adapter`] before this check runs; everything else is rejected.
+/// Does `ty` contain, anywhere, a trait object whose bounds mention `Self`? Such an object must
+/// never reach the layout cast, because its vtable would name the wrong trait.
 fn contains_self_dyn(ty: &Type) -> bool {
     Seek::SelfDyn.finds(|f| f.visit_type(ty))
 }
 
-/// Recursion cap for [`normalize_projections`] — guards against a self-referential associated-type
-/// definition (`type Out = Self::Out;`), which rustc itself rejects but must not hang the macro.
+/// Recursion cap for `normalize_projections`, so `type Out = Self::Out;` cannot hang the macro.
 const MAX_PROJ_DEPTH: u8 = 16;
 
-/// The impl's own associated-type definitions plus its trait name — the context in which a `Self`
-/// projection in a method signature can be resolved at macro time.
+/// What is needed to resolve a `Self` projection at macro time: the impl's associated types and
+/// its trait name.
 struct ProjCtx {
-    /// assoc-type name → (definition type, whether the assoc type has its own generics).
+    /// Name to (definition, whether it has its own generics).
     assoc: BTreeMap<String, (Type, bool)>,
-    /// Last-segment ident of the trait this impl implements, matched against the trait of a
-    /// `<Self as Tr>::Assoc` projection. (An impl reaching codegen names its trait bare, so this is
-    /// also its coherence key, `ImplBlock::trait_key`.)
+    /// Matched against the trait of a `<Self as Tr>::Assoc` projection.
     trait_ident: String,
 }
 
@@ -1108,24 +961,19 @@ impl ProjCtx {
     }
 }
 
-/// Is `ty` (through parens/groups) exactly the plain `Self` path?
+/// Is `ty` (through parens and groups) exactly `Self`?
 fn is_plain_self(ty: &Type) -> bool {
     matches!(strip_parens(ty),
         Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("Self"))
 }
 
-/// Resolve every `Self`-rooted associated-type projection in `ty` against the impl's OWN assoc-type
-/// definitions, macro-side: `Self::Out` (and `<Self as Tr>::Out` for this impl's trait, and chains
-/// like `Self::Out::Inner`) is replaced by the definition of `Out`, recursively. This is what makes
-/// the cast decision correct — `type Out = Self` means the parameter must be cast into
-/// terminator-space, `type Out = i64` means it must NOT be — and what keeps the `__DecycleBody`
-/// `__run` signature legal (a verbatim `<Self as Tr>::Out` would demand a `Self: Tr` bound the local
-/// trait deliberately does not have).
+/// Replace each `Self` projection in `ty` with the impl's definition, recursively. This covers
+/// `Self::Out`, `<Self as Tr>::Out` for this impl's trait, and chains like `Self::Out::Inner`.
+/// It decides the cast (`type Out = Self` is cast, `type Out = i64` is not). It also keeps
+/// `__run` legal, since `__DecycleBody` has no `Self: Tr` bound.
 ///
-/// Projections that cannot be resolved here are rejected with an explanation rather than emitted
-/// broken: `Self::X` where `X` is not defined in this impl (a supertrait's or another trait's assoc
-/// type), `<Self as OtherTrait>::X`, a projection whose base mentions `Self` without being `Self`
-/// (`<Box<Self> as Tr>::X`), and generic associated types.
+/// Projections it cannot resolve are rejected: an associated type not defined in this impl,
+/// `<Self as OtherTrait>::X`, `<Box<Self> as Tr>::X`, and generic associated types.
 fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result<()> {
     if depth > MAX_PROJ_DEPTH {
         return Err(syn::Error::new(
@@ -1136,7 +984,7 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
     }
     match ty {
         Type::Path(tp) => {
-            // `Self::Out[::Inner..]` — a bare Self-rooted projection.
+            // `Self::Out[::Inner..]`
             if tp.qself.is_none()
                 && tp.path.leading_colon.is_none()
                 && tp.path.segments.len() >= 2
@@ -1186,7 +1034,7 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
                          Spell the concrete type instead.",
                     ));
                 }
-                // Self-free base: keep the projection, normalizing base + segment arguments.
+                // A base without `Self`: keep the projection and normalize its arguments.
             }
             for seg in tp.path.segments.iter_mut() {
                 normalize_in_args(&mut seg.arguments, ctx, depth)?;
@@ -1199,8 +1047,7 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
         Type::Slice(s) => normalize_projections(&mut s.elem, ctx, depth),
         Type::Paren(p) => normalize_projections(&mut p.elem, ctx, depth),
         Type::Group(g) => normalize_projections(&mut g.elem, ctx, depth),
-        // Rebuilt rather than walked in place, which drops a trailing comma (`(A, B,)`) as it always
-        // has.
+        // Rebuilt, not walked in place, so a trailing comma (`(A, B,)`) is dropped.
         Type::Tuple(t) => {
             t.elems = std::mem::take(&mut t.elems)
                 .into_iter()
@@ -1220,7 +1067,6 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
     }
 }
 
-/// [`normalize_projections`] of a copy of `ty`.
 fn normalized(ty: &Type, ctx: &ProjCtx, depth: u8) -> syn::Result<Type> {
     let mut ty = ty.clone();
     normalize_projections(&mut ty, ctx, depth)?;
@@ -1273,9 +1119,8 @@ fn normalize_in_bounds(
     Ok(())
 }
 
-/// Resolve the projection chain `Self::segs[0]::segs[1]::..` — `segs[0]` must be an associated type
-/// defined in THIS impl; its definition becomes the new base, and any remaining segments project off
-/// that (recursing while the base keeps resolving to `Self`).
+/// Resolve `Self::segs[0]::segs[1]::..`. `segs[0]` must be an associated type defined in this
+/// impl. Its definition becomes the base, and the rest project off it.
 fn resolve_self_projection(
     segs: &[syn::PathSegment],
     span: Span,
@@ -1308,7 +1153,7 @@ fn resolve_self_projection(
     if segs.len() == 1 {
         return Ok(base);
     }
-    // A chained projection `Self::Out::Inner`: keep resolving while the base is `Self` again …
+    // `Self::Out::Inner`: keep resolving while the base is `Self` again.
     if is_plain_self(&base) {
         return resolve_self_projection(&segs[1..], span, ctx, depth + 1);
     }
@@ -1319,8 +1164,7 @@ fn resolve_self_projection(
              type mentions `Self` without being `Self`. Spell the concrete type instead.",
         ));
     }
-    // … otherwise the rest projects off a Self-free base: emit `<base>::Rest` and let rustc resolve
-    // it (nothing left for the cast to care about).
+    // The base has no `Self`: emit `<base>::Rest` and let rustc resolve it.
     let path = syn::Path {
         leading_colon: None,
         segments: segs[1..].iter().cloned().collect(),
@@ -1337,21 +1181,20 @@ fn resolve_self_projection(
     }))
 }
 
-/// A cyclic `where`-predicate that was stripped and whose bounded type is a *wrapped* member
-/// (`Box<Stmt>`, `Vec<Stmt>`, …) — carrying the container and the trait it was bounded by.
+/// A stripped cyclic predicate on a wrapped member (`Box<Stmt>: Tr`).
 pub(crate) struct StrippedWrapped {
     pub container: Type,
     pub trait_path: syn::Path,
 }
 
-/// Split an impl's generics into two where-clause variants + the wrapped stripped bounds:
-///  * `reduced` — every cyclic `where`-pred dropped (used for the terminator + natural impls, so the
-///    obligation cycle is broken);
-///  * `local` — only the *wrapped* cyclic preds dropped; a **bare-member** cyclic pred (`B: Frob<N>`)
-///    is KEPT (used for the local `__DecycleBody` impl). It resolves on-sight through the natural
-///    impl (no E0275) and pins otherwise-uninferable generics for the body (e.g. `N` in `B.frob(n)`).
-///  * `wrapped` — the wrapped stripped bounds, for forwarding assertions (kept OUT of `local` so a
-///    `Deref`-reached wrapped bound needn't be provable).
+/// Split an impl's generics in two, plus the stripped wrapped bounds:
+///  * `reduced`: every cyclic predicate dropped. Used by the terminator and natural impls, so the
+///    cycle is broken.
+///  * `local`: only wrapped cyclic predicates dropped. Used by the `__DecycleBody` impl. A bare
+///    cyclic bound (`B: Frob<N>`) resolves directly through the natural impl (no E0275), and pins
+///    generics the body cannot infer (`N` in `B.frob(n)`).
+///  * `wrapped`: the stripped wrapped bounds, for forwarding assertions. They stay out of `local`,
+///    so a bound reached through `Deref` need not be provable.
 fn reduce_generics(
     generics: &syn::Generics,
     self_ty: &Type,
@@ -1368,23 +1211,18 @@ fn reduce_generics(
 
     for pred in generics.where_clause.iter().flat_map(|w| &w.predicates) {
         let WherePredicate::Type(pt) = pred else {
-            // lifetime / eq predicates are never cyclic — keep verbatim in both.
+            // Lifetime predicates are never cyclic.
             reduced_preds.push(pred.clone());
             local_preds.push(pred.clone());
             continue;
         };
-        // Resolve `Self` in the bounded type to the impl's self type, so `where Self: Tr` (and
-        // `where Box<Self>: Tr`) is detected, classified, and re-emitted exactly like `where A: Tr`:
-        // the SCC graph and the forwarding assertion key on the concrete ADT, which `Self` alone
-        // never matches. A bound with no `Self` is unchanged.
+        // Resolve `Self` to the self type, so `where Self: Tr` is handled like `where A: Tr`.
         let mut pt = pt.clone();
         pt.bounded_ty = subst_self(&pt.bounded_ty, self_ty);
         let refs = local_refs(&pt.bounded_ty, &adt_names);
-        // Split THIS predicate's bounds: a *cyclic* bound is a trait `TrB` where a referenced type
-        // `B` makes `(B, TrB)` a member of THIS SCC (possibly a different trait — that is what breaks
-        // a cross-trait cycle). Only cyclic bounds break the obligation cycle; any co-bound on the
-        // same predicate (`Clone` in `Expr: Eval + Clone`) must SURVIVE onto the reduced impls, else
-        // valid input fails to compile.
+        // A bound `TrB` is cyclic if a referenced type `B` makes `(B, TrB)` part of this SCC. Only
+        // cyclic bounds are dropped. Other bounds on the same predicate (`Clone` in
+        // `Expr: Eval + Clone`) must stay.
         let mut cyclic_paths: Vec<syn::Path> = Vec::new();
         let mut noncyclic: Punctuated<syn::TypeParamBound, syn::Token![+]> = Punctuated::new();
         for b in &pt.bounds {
@@ -1399,20 +1237,17 @@ fn reduce_generics(
             }
         }
         if cyclic_paths.is_empty() {
-            // no cyclic bound: keep the whole (Self-resolved) predicate in both.
             reduced_preds.push(WherePredicate::Type(pt.clone()));
             local_preds.push(WherePredicate::Type(pt));
             continue;
         }
-        // The surviving (non-cyclic) bounds rebuilt as their own predicate, if any remain.
         let survivor = (!noncyclic.is_empty()).then(|| {
             let mut keep = pt.clone();
             keep.bounds = noncyclic.clone();
             WherePredicate::Type(keep)
         });
         if is_wrapped_member(&pt.bounded_ty, &member_set) {
-            // wrapped cyclic bound(s): dropped from both impls; each gets a forwarding assertion. The
-            // co-bounds survive onto both.
+            // Wrapped: drop from both, and emit a forwarding assertion for each.
             for trait_path in cyclic_paths {
                 wrapped.push(StrippedWrapped {
                     container: pt.bounded_ty.clone(),
@@ -1424,10 +1259,8 @@ fn reduce_generics(
                 local_preds.push(s.clone());
             }
         } else {
-            // bare cyclic bound: dropped from `reduced` (breaks the cycle) but the FULL (Self-resolved)
-            // predicate is kept in `local` so the bare bound still pins generics on-sight through the
-            // natural impl. Kept as a where-clause, it would hide the member's impl from the body, so
-            // it states the member's associated types too.
+            // Bare: drop from `reduced`, but keep the full predicate in `local` to pin generics,
+            // with the member's associated types stated on it.
             if let Some(s) = survivor {
                 reduced_preds.push(s);
             }
@@ -1441,10 +1274,10 @@ fn reduce_generics(
     (reduced, local, wrapped)
 }
 
-/// The bare-member predicate kept in `local`, with each cyclic bound stating the associated types
-/// of the member's impl (`Stmt<S>: Tr<A>` → `Stmt<S>: Tr<A, Error = X>`). As a where-clause, the
-/// bound takes precedence over that impl, so without the binding `<Stmt<S> as Tr<A>>::Error` is
-/// opaque in the body. See [`super::member_bindings`] for when a binding is added.
+/// The bare predicate kept in `local`, with each cyclic bound stating the associated types of the
+/// member's impl (`Stmt<S>: Tr<A>` becomes `Stmt<S>: Tr<A, Error = X>`). A where-clause hides that
+/// impl from the body, so without the binding `<Stmt<S> as Tr<A>>::Error` is opaque there. See
+/// [`super::member_bindings`] for when a binding is added.
 fn with_member_bindings(
     pt: &syn::PredicateType,
     refs: &[String],
@@ -1489,27 +1322,23 @@ fn finish_where(g: &mut syn::Generics, preds: Punctuated<WherePredicate, syn::To
     }
 }
 
-/// Is `ty` a *container around* a member (not the bare member itself)? `Box<Stmt>` → yes, `Stmt` → no.
-///
-/// Only a bare (or `self::`) path is the member, so `crate::other::B<B>` is a container around `B`
-/// even beside a local `B`.
+/// Is `ty` a container around a member, not the member itself? `Box<Stmt>` is, `Stmt` is not.
+/// Only a bare (or `self::`) path is the member, so `crate::other::B<B>` is a container.
 fn is_wrapped_member(ty: &Type, members: &HashSet<String>) -> bool {
     !is_member_path(ty, members)
 }
 
-/// Is `ty` a path naming one of `members` by its bare name?
 fn is_member_path(ty: &Type, members: &HashSet<String>) -> bool {
     match ty {
         Type::Path(tp) if tp.qself.is_none() => {
             bare_ident(&tp.path).is_some_and(|h| members.contains(&h.to_string()))
         }
-        _ => false, // tuple / array / reference / … are always containers
+        _ => false,
     }
 }
 
-/// Replace every member-headed path in `ty` with the ident `__DecycleX` (dropping its args), so
-/// `Box<Stmt<T>>` becomes `Box<__DecycleX>` — the generic container for the forwarding assertion.
-/// A member is recognised as [`is_wrapped_member`] recognises one.
+/// Replace each member path in `ty` with the placeholder, so `Box<Stmt<T>>` becomes
+/// `Box<__DecycleElem>` for the forwarding assertion.
 fn generalize_members(ty: &Type, members: &HashSet<String>) -> Type {
     fn go(ty: &mut Type, members: &HashSet<String>) {
         if is_member_path(ty, members) {
@@ -1529,7 +1358,7 @@ fn generalize_members(ty: &Type, members: &HashSet<String>) -> Type {
                     }
                 }
             }
-            // Collected anew, which drops a trailing comma (`(A, B,)`) as it always has.
+            // Collected anew, so a trailing comma (`(A, B,)`) is dropped.
             Type::Tuple(t) => {
                 t.elems = std::mem::take(&mut t.elems)
                     .into_iter()
@@ -1553,18 +1382,13 @@ fn generalize_members(ty: &Type, members: &HashSet<String>) -> Type {
     ty
 }
 
-/// The forwarding assertion for a stripped wrapped predicate `Container<Member>: Trait`: a private
-/// `const _` block that type-checks `for<__DecycleElem: Trait> Container<__DecycleElem>: Trait`
-/// (encoded via two helper fns, since HRTBs can't carry trait bounds). If it fails, the user stripped
-/// a container bound whose container does not forward the trait — a real soundness signal. Skipped
-/// when the trait or generalized container still mentions an impl generic (would be out of the
-/// const's scope) — the assertion stays a pure crate-private item, so no `private_interfaces` arises.
+/// The forwarding assertion for a stripped `Container<Member>: Trait`. A `const _` block checks
+/// `for<__DecycleElem: Trait> Container<__DecycleElem>: Trait`, using two helper fns because an
+/// HRTB cannot carry trait bounds. If it fails, the container does not forward the trait.
+/// Skipped when the trait or container still mentions an impl generic, which is out of scope there.
 ///
-/// All items here are LOCAL to the `const _ {}` block, so they carry no hygiene nonce — a nonce would
-/// only clutter the failing-bound diagnostic. The requirement fn is named as a sentence so rustc's
-/// `... required by a bound in <name>` note reads as guidance, and the placeholder is `__DecycleElem`
-/// so the message reads `the trait bound Box<__DecycleElem>: Tr is not satisfied`. The primary span
-/// lands on the user's own `Container<Member>` bound (its tokens are cloned verbatim).
+/// The items are local to the block, so they need no nonce. The helper fn is named as a sentence,
+/// so rustc's "required by a bound in ..." note reads as guidance.
 fn emit_forwarding_assertion(
     sw: &StrippedWrapped,
     scc: &Scc,
@@ -1582,9 +1406,6 @@ fn emit_forwarding_assertion(
         return quote!();
     }
 
-    // Named so the failing bound reads as an explanation:
-    //   error[E0277]: the trait bound `Box<__DecycleElem>: Tr` is not satisfied
-    //   note: required by a bound in `stripped_wrapped_bound_needs_its_container_to_forward_the_trait`
     let needs = Ident::new(
         "stripped_wrapped_bound_needs_its_container_to_forward_the_trait",
         Span::call_site(),
@@ -1604,23 +1425,16 @@ fn emit_forwarding_assertion(
     }
 }
 
-/// Does `ty` name one of `idents` as the last segment of a path ([`Seek::LastSegment`])?
+/// Does `ty` name one of `idents` as the last segment of a path?
 fn type_mentions(ty: &Type, idents: &HashSet<String>) -> bool {
     Seek::LastSegment(idents).finds(|f| f.visit_type(ty))
 }
 
-/// Does `path` mention any of `idents` — as a segment, a type argument, **or inside an
-/// associated-type binding**?
+/// Does `path` mention any of `idents`? Any segment of `path` counts. Inside its arguments, a path
+/// counts by its last segment.
 ///
-/// The binding case is not a detail: a cyclic bound of the form `Tr<Assoc = X>` puts `X` somewhere no
-/// type *argument* appears, and `X` is very often an invented impl generic (syan's `Spanned` cyclic
-/// bound always carries `Span = __Syan_Span`). Missing it made the forwarding-assertion guard above
-/// fail to fire, and the assertion was then emitted referring to a parameter that is not in scope
-/// inside its `const _` block — `E0412: cannot find type __Syan_Span`, pointing at the macro rather
-/// than at anything the caller wrote.
-///
-/// Any segment of `path` itself counts; inside its arguments (a `Tr<Assoc: Bound>` constraint's bound
-/// too) a path counts by its last segment ([`Seek::LastSegment`]).
+/// This includes associated-type bindings. In `Tr<Assoc = X>`, `X` is often an impl generic. If
+/// missed, the forwarding assertion would name a parameter that is out of scope (E0412).
 fn path_mentions(path: &syn::Path, idents: &HashSet<String>) -> bool {
     path.segments
         .iter()
@@ -1631,6 +1445,3 @@ fn path_mentions(path: &syn::Path, idents: &HashSet<String>) -> bool {
             }
         })
 }
-
-// Generics rendering (`params_decl`/`params_use`/`wrap_angle`) lives in `crate::generics_fmt`,
-// shared with the ranked engine.

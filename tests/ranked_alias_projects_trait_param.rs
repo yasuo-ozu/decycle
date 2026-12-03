@@ -1,41 +1,23 @@
-//! Ranked: the generated `__Fp` fn-pointer alias must carry the **trait's** type-param bounds, not
-//! only the method's.
+//! Ranked: the generated `__Fp` fn-pointer alias carries the trait's type-param bounds, not only
+//! the method's.
 //!
-//! `emit_reentry_items` declares both sets on the alias with [`DeclBounds::Unsized`] — every bound
-//! stripped — then re-states bounds in the alias's `where` clause. It used to re-state only the
-//! METHOD's (`m_tycon_alias`), which is fine while the trait's params are merely *named*, but not
-//! when a bound **projects through** one. Without the fix:
+//! The alias declares all params without bounds, then restates bounds in its `where` clause. A
+//! bound that projects through a trait param also needs that param's bounds (else E0277, "the
+//! trait bound `A: HasOut` is not satisfied").
 //!
-//! ```text
-//! error[E0277]: the trait bound `A: HasOut` is not satisfied
-//!   --> tests/ranked_alias_projects_trait_param.rs:17:1
-//!    | #[decycle]
-//! ```
+//! The shape needs all three of these:
 //!
-//! # What the shape has to contain, and why
+//! 1. `type Error` in the return type. `-> Result<i64, Self::Error>` puts `A` in the alias's
+//!    signature. With a plain `i64`, `A` is dropped from the alias and no bound is missing.
+//! 2. An associated function (no `self`), so the alias is keyed on `DclSelf`, like syan's
+//!    `Parse::parse_stream`.
+//! 3. A method-generic bound that projects through the trait param: `L: Sink<Out<A>>`, where
+//!    `Out<A> = <A as HasOut>::Out`. It needs `A: HasOut` to be well-formed.
 //!
-//! Three ingredients, each necessary — two weaker repros failed to reproduce before this one landed:
+//! `S: Src<Atom = A>` mirrors syan's `S: ParseStream<Atom = Atom>`.
 //!
-//! 1. **`type Error` used in the return type.** `-> Result<i64, Self::Error>` becomes
-//!    `<DclSelf as EvalRanked<_, A>>::Error` in the alias, so `A` appears in the alias's *signature
-//!    types*. Without that, `tmask` drops `A` from the alias's parameter list entirely and there is
-//!    no bound to be missing. Return a plain `i64` and the bug vanishes.
-//! 2. **An associated function** (no `self`), so the alias is keyed on `DclSelf` rather than a
-//!    receiver — this is what syan's `Parse::parse_stream` is.
-//! 3. **A method-generic bound that projects through the trait param** — `L: Sink<Out<A>>`, where
-//!    `Out<A> = <A as HasOut>::Out`. This is the predicate that needs `A: HasOut` to be well-formed.
-//!
-//! `S: Src<Atom = A>` mirrors syan's `S: ParseStream<Atom = Atom>` and keeps the shape faithful.
-//!
-//! # Why it cannot be worked around downstream
-//!
-//! Restating `where A: HasOut` on the *method* does not help: the same code path drops method-level
-//! `where` clauses onto the alias too. Verified against syan, where the equivalent edit left all
-//! five errors in place. So decycle is the only place this is fixable.
-//!
-//! This is the ranked twin of `structural_body_trait_where.rs` — the same defect in the other
-//! engine, found separately. Real-world instance: syan's `Parse::parse_stream` gaining
-//! `L: ErrorLogger<ParseError<SpanOf<Atom>>>`, which broke every `#[recurse]` module.
+//! Adding `where A: HasOut` to the method does not work around it. This is the ranked twin of
+//! `structural_body_trait_where.rs`.
 #![allow(dead_code)]
 use decycle::decycle;
 
@@ -115,8 +97,8 @@ fn a_method_generic_bound_may_project_through_a_trait_param() {
     use m::Eval;
     let mut src = S0;
     assert_eq!(<m::Sum as Eval<Tag>>::eval(&mut src, &mut ()), Ok(5));
-    // The collecting sink proves the parameter is genuinely threaded through the cycle
-    // rather than discarded — 4 from `Sum`, then 1 from `Lit` across the cycle edge.
+    // The collecting sink shows the param is passed through the cycle: 4 from `Sum`, then 1
+    // from `Lit` across the cycle edge.
     let mut got: Vec<i64> = Vec::new();
     assert_eq!(<m::Sum as Eval<Tag>>::eval(&mut src, &mut got), Ok(5));
     assert_eq!(got, vec![4, 1]);

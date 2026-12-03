@@ -5,11 +5,8 @@
 
 use decycle::decycle;
 
-// A sibling's predicate that mentions a LIFETIME the receiving impl does not declare must not be
-// shared into it. `impl_param_idents` used to report only type/const params, so the "declares
-// everything it mentions" guard never looked for lifetimes and injected `&'a str: Clone` into
-// `B`'s copies -> `error[E0261]: use of undeclared lifetime name 'a`, on code that compiles fine
-// without `#[decycle]`.
+// A sibling's predicate that mentions a lifetime the receiving impl does not declare is not
+// shared into it (else E0261 on code that compiles without `#[decycle]`).
 #[decycle]
 mod sibling_lifetime_pred {
     #[decycle]
@@ -48,9 +45,8 @@ fn sibling_lifetime_predicate_is_not_shared() {
     );
 }
 
-// The counterweight: `'static` is always in scope, so it must NOT count as a parameter the
-// receiving impl has to declare — otherwise the guard above would withhold every ordinary
-// `T: 'static` co-bound and the pass would under-share instead of over-sharing.
+// The counterweight: `'static` is always in scope, so it is not a param the receiving impl must
+// declare. Otherwise every `T: 'static` co-bound would be withheld.
 #[decycle]
 mod static_cobound_still_shared {
     #[decycle]
@@ -88,10 +84,8 @@ fn static_cobound_is_still_shared() {
     );
 }
 
-// Grouping used to be "every adopted impl of the trait", keyed by trait ident, so an impl with no
-// obligation path to the cycle still inherited its premises: `C<T>` acquired `T: Clone` from
-// `A<T>`, and the failure only surfaced at a caller, with the diagnostic pointing at `A`'s impl.
-// Sharing is now scoped to the impls each impl's rank chain can actually reach.
+// Sharing covers only the impls an impl's rank chain can reach. `C<T>` has no path to the cycle,
+// so it must not get `T: Clone` from `A<T>`.
 pub struct NoClone;
 
 #[decycle]
@@ -132,13 +126,12 @@ mod acyclic_sibling {
 #[test]
 fn acyclic_impl_does_not_inherit_cycle_premises() {
     use acyclic_sibling::Tr;
-    // `NoClone` is deliberately not `Clone`: this call does not compile if `C<T>` inherited
-    // `T: Clone` from the A/B cycle.
+    // `NoClone` is not `Clone`, so this compiles only if `C<T>` did not get `T: Clone`.
     assert_eq!(acyclic_sibling::C(NoClone).f(), 7);
     assert_eq!(acyclic_sibling::B(None).f(), 2);
 }
 
-// Two DISJOINT cycles of one trait must not union each other's premises either.
+// Two disjoint cycles of one trait do not share premises either.
 #[decycle]
 mod disjoint_cycles {
     #[decycle]
@@ -167,7 +160,7 @@ mod disjoint_cycles {
             self.0
         }
     }
-    // A separate cycle whose participant is NOT `Clone`-bounded.
+    // A separate cycle whose member is not `Clone`-bounded.
     impl<T> Tr for P<T>
     where
         Q: Tr,

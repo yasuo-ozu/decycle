@@ -1,7 +1,5 @@
-//! A `#[cfg]` on a method of an announced trait is evaluated in the defining crate: a method that is
-//! cfg'd out there does not reach the `#[decycle] use` site. In 0.5.3 the consuming crate evaluated
-//! it, and a cfg'd-out method that the carried trait still listed failed with E0576 (`cannot find
-//! method or associated constant `gone` in trait `super::super::Gen``).
+//! A `#[cfg]` on a method of an announced trait is evaluated in the defining crate. A method that
+//! is cfg'd out there does not reach the `#[decycle] use` site (else E0576 in the consuming crate).
 #![allow(dead_code)]
 
 mod defs {

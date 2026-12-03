@@ -1,39 +1,36 @@
-//! State a cycle member's associated types on the bound kept for a body.
+//! States a cycle member's associated types on the bound kept for a body.
 //!
-//! The structural engine keeps a bare cyclic bound (`Stmt<S>: Tr<A>`) as a where-clause on the local
-//! `__DecycleBody` impl that runs the user's body, where it pins the body's generics (see
-//! `reduce_generics`). A where-clause candidate takes precedence over impls, so in the body
-//! `<Stmt<S> as Tr<A>>::Error` stays an opaque projection that carries only the trait's declared
-//! bounds, even though `Stmt`'s impl, right there in the module, says `type Error = X`. A body that
-//! needs that equality (`?` converting `Stmt`'s error into its own) fails to compile.
+//! The structural engine keeps a bare cyclic bound (`Stmt<S>: Tr<A>`) as a where-clause on the
+//! `__DecycleBody` impl that runs the user's body, to pin the body's generics (see
+//! `reduce_generics`). A where-clause candidate takes precedence over impls. So in the body
+//! `<Stmt<S> as Tr<A>>::Error` is an opaque projection with only the trait's declared bounds, even
+//! though `Stmt`'s impl in the module says `type Error = X`. A body that needs that equality (`?`
+//! converting `Stmt`'s error into its own) fails to compile.
 //!
-//! The fix is the binding a user would write by hand: `Stmt<S>: Tr<A, Error = X>`, with `X` read off
-//! the member's impl and its parameters mapped through the bound. The body impl is called from the
-//! terminator impl, which proves the bound through the member's natural impl, whose `type Error` is
-//! the same `X`, so the binding always holds.
+//! The fix is the binding a user would write by hand: `Stmt<S>: Tr<A, Error = X>`, with `X` read
+//! off the member's impl and its parameters mapped through the bound. The terminator impl calls the
+//! body impl and proves the bound through the member's natural impl, whose `type Error` is the same
+//! `X`. So the binding always holds.
 //!
-//! A binding is added only when it is certainly right and certainly well-formed where it lands
-//! (rustc checks a where-clause binding's well-formedness at the impl that carries it):
+//! A binding is added only when it is certainly right and well-formed where it lands (rustc checks
+//! a where-clause binding at the impl that carries it):
 //!
 //! - **The member's impl is known.** Exactly one impl of the trait in the module matches the bound,
-//!   by one-way matching of its header (its own generic parameters are the variables). A match means
-//!   that impl applies to the bound, so by coherence it is the impl rustc selects.
-//! - **The type stays within reach.** It may not mention `Self` or a cycle member, so neither a
-//!   member's projection (`type Error = <Expr<S> as Tr<A>>::Error`) nor anything whose
-//!   well-formedness needs a cyclic bound. Anything else it can need is a non-cyclic predicate of the
-//!   member's impl, which the terminator impl already proves (that is how it proves the bound, through
-//!   the member's natural impl), and the body impl's where-clause holds every predicate the
-//!   terminator impl's does.
-//! - **Nothing is guessed.** A generic associated type, a `#[cfg]`-gated or `default` one, a type
-//!   with `_`, `impl Trait` or a macro, a parameter used as a path (`T::Out`) or in a const
-//!   expression, and a name the receiving impl's own parameters would capture are all skipped. So is
-//!   an associated type the bound already binds.
+//!   by one-way matching of its header. By coherence, that is the impl rustc selects.
+//! - **The type stays within reach.** It names neither `Self` nor a cycle member, so it is not a
+//!   member's projection (`<Expr<S> as Tr<A>>::Error`) and needs no cyclic bound to be well-formed.
+//!   Anything else it needs is a non-cyclic predicate of the member's impl. The terminator impl
+//!   proves those, and the body impl has every predicate the terminator impl has.
+//! - **Nothing is guessed.** These are skipped: a generic, `#[cfg]`-gated or `default` associated
+//!   type; a type with `_`, `impl Trait` or a macro; a parameter used as a path (`T::Out`) or in a
+//!   const expression; a name the receiving impl's own parameters would capture; and an associated
+//!   type the bound already binds.
 //!
-//! A skipped associated type is left as before: the bound is kept as written.
+//! A skipped associated type is left out, and the bound is kept as written.
 //!
-//! The ranked engine does not use this. Once both bounds of a two-member cycle carry the binding on
-//! their rank-lowered form (`Stmt<S>: TrRanked<Rank, A, Error = X>`), a method call whose rank the
-//! trait solver infers overflows (`E0275`), where the bare bounds settle the rank.
+//! The ranked engine does not use this. With the binding on both rank-lowered bounds of a
+//! two-member cycle (`Stmt<S>: TrRanked<Rank, A, Error = X>`), a method call whose rank the trait
+//! solver infers overflows (`E0275`). Without it, the bare bounds settle the rank.
 
 use std::collections::{HashMap, HashSet};
 use syn::visit::Visit;
@@ -44,12 +41,11 @@ use syn::{
 };
 use template_quote::ToTokens;
 
-/// The associated-type bindings `bounded: <trait_seg>` gets from the one impl among `impls` it
-/// names, as `(ident, type)` pairs in the impl's order.
+/// The associated-type bindings for `bounded: <trait_seg>`, read off the one impl among `impls`
+/// that matches it, as `(ident, type)` pairs in the impl's order.
 ///
-/// `impls` may hold impls of any trait and type: only those of `trait_seg`'s trait (by ident) for
-/// `bounded`'s head are considered. `members` holds the cycle members' idents, and
-/// `receiving` the generics of the impl that will carry the bound.
+/// Only impls of `trait_seg`'s trait (by ident) for `bounded`'s head count. `members` holds the
+/// cycle members' idents. `receiving` is the generics of the impl that will carry the bound.
 pub(crate) fn member_bindings<'a>(
     bounded: &Type,
     trait_seg: &PathSegment,
@@ -203,8 +199,8 @@ struct Matcher<'r> {
     lifetime_vars: HashSet<String>,
     types: HashMap<String, GenericArgument>,
     lifetimes: HashMap<String, Lifetime>,
-    /// The receiving impl's parameter names: a target ident among them is a parameter, never the
-    /// pattern's type of the same name.
+    /// The receiving impl's parameter names. A target ident among them is that parameter, never a
+    /// pattern type of the same name.
     receiving: &'r HashSet<String>,
 }
 
@@ -274,7 +270,7 @@ impl<'r> Matcher<'r> {
             (Type::Paren(g), _) => self.ty(&g.elem, t),
             (_, Type::Group(g)) => self.ty(p, &g.elem),
             (_, Type::Paren(g)) => self.ty(p, &g.elem),
-            // A const parameter in a trait argument parses as a type too (`Tr<N>`); it binds the
+            // A const parameter in a trait argument parses as a type too (`Tr<N>`). It binds the
             // same way, and `substitute` never puts it into a type.
             _ if self.var_of(p).is_some() => {
                 let var = self.var_of(p).unwrap();
@@ -325,8 +321,8 @@ impl<'r> Matcher<'r> {
                 let len = self.opaque(&pa.len, &ta.len);
                 all([len, self.ty(&pa.elem, &ta.elem)])
             }
-            // Two different shapes, neither a projection: never the same type (an alias could
-            // be, but a missed match only leaves the bound as written).
+            // Two different shapes, neither a projection, are never the same type. An alias could
+            // be, but a missed match only keeps the bound as written.
             _ if plain_shape(p) && plain_shape(t) => Match::No,
             _ => self.opaque(p, t),
         }
@@ -360,8 +356,8 @@ impl<'r> Matcher<'r> {
             return Match::Unknown;
         }
         if t.segments.len() == 1 && self.receiving.contains(&t.segments[0].ident.to_string()) {
-            // The target is one of the receiving impl's parameters, which no fixed pattern type
-            // names (a pattern variable was bound above).
+            // The target is a parameter of the receiving impl. No fixed pattern type names it (a
+            // pattern variable was bound in `ty`).
             return Match::No;
         }
         let mut results = Vec::new();
@@ -378,7 +374,7 @@ impl<'r> Matcher<'r> {
         all(results)
     }
 
-    /// Positional generic arguments, pairwise; a binding the target carries is not matched.
+    /// Positional generic arguments, pairwise. A binding the target carries is not matched.
     fn args(&mut self, p: &PathArguments, t: &PathArguments) -> Match {
         let positional = |args: &PathArguments| -> Option<Vec<GenericArgument>> {
             match args {
@@ -519,7 +515,7 @@ impl<'ast> Visit<'ast> for Supported<'_> {
         syn::visit::visit_path(self, p);
     }
     fn visit_expr(&mut self, _: &'ast syn::Expr) {
-        // An array length or const argument: kept as written (no variable can be in it, see
+        // An array length or const argument is kept as written. No variable can be in it (see
         // `substitute`).
     }
 }

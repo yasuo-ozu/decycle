@@ -1,15 +1,10 @@
-//! Ported from cycling:main tests/hrtb_where_bound.rs — a NON-cyclic (leaf) HRTB
-//! `where`-predicate carrying a `for<'a>` binder must be preserved verbatim,
-//! binder included, on every generated impl, and must be genuinely usable.
+//! A non-cyclic (leaf) HRTB where-predicate keeps its `for<'a>` binder on every generated impl,
+//! and stays usable.
 //!
-//! decycle's `hrtb_reentry.rs` already covers an HRTB bound that IS the cyclic
-//! edge (`for<'a> Wrap<&'a A>: Cb`). This is the complementary case: the HRTB
-//! bound is a plain non-cyclic leaf obligation (`for<'a> &'a i64: Frob`) sitting
-//! alongside the real cyclic bound. Dropping its binder while re-emitting it onto
-//! the ranked impls would be an unbound-lifetime E0261 (cycling's original bug),
-//! so this doubles as a regression that decycle threads such binders through its
-//! rank-rewrite. The bound is exercised at runtime (`(&v).frob()` inside `ca`),
-//! and the cycle re-enters well past the floor.
+//! `hrtb_reentry.rs` covers an HRTB bound that is the cyclic edge. Here the HRTB bound
+//! (`for<'a> &'a i64: Frob`) is a plain leaf obligation next to the cyclic bound. Dropping its
+//! binder on the ranked impls would give E0261. `ca` uses the bound at run time, and the cycle
+//! re-enters well past the floor.
 
 use decycle::decycle;
 
@@ -17,8 +12,7 @@ pub trait Frob {
     fn frob(&self) -> i64;
 }
 
-// The explicit binder mirrors the HRTB `for<'a> &'a i64: Frob` under test; clippy's elision
-// suggestion would obscure that parallel.
+// The explicit binder mirrors the HRTB under test, so clippy's elision lint is off.
 #[allow(clippy::needless_lifetimes)]
 impl<'x> Frob for &'x i64 {
     fn frob(&self) -> i64 {
@@ -46,8 +40,7 @@ mod m {
         for<'a> &'a i64: crate::Frob,
     {
         fn ca(&self, n: usize) -> usize {
-            // Actually uses the HRTB leaf bound: if its binder were dropped from
-            // the generated impls this wouldn't compile.
+            // Uses the HRTB leaf bound, so dropping its binder fails to compile.
             let v: i64 = 7;
             let _ = (&v).frob();
             if n == 0 {

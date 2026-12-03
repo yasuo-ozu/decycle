@@ -1,11 +1,11 @@
-//! `#[decycle] use path::T as R;` renames the carried trait to `R` once. It used to be renamed twice,
-//! the second time by matching the ORIGINAL name against every trait of the module, which hit the
-//! wrong trait whenever the original name was also the name of another trait there:
+//! `#[decycle] use path::T as R;` renames the carried trait to `R` once. Matching the original
+//! name against the module's traits again would hit the wrong trait when the name is also used
+//! there:
 //!
 //! - a trait of the module named like the original (`T`), and
 //! - a chain of renames, where one `use`'s alias is another's original (`X as Y; Y as Z`).
 //!
-//! Both worked in 0.5; both are pinned for the ranked and the structural engine.
+//! Both are tested for the ranked and the structural engine.
 #![allow(dead_code)]
 
 pub mod d {

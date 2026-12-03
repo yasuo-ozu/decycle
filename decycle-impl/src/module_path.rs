@@ -1,36 +1,27 @@
 //! `#[decycle(module = path)]`: the absolute path of the annotated module.
 //!
-//! The engines read the module as written, and a cycle participant only by the name the module
-//! gives it, bare or `self::`-qualified: a bound `Term: Eval` is an edge of the cycle, and
-//! `crate::m::Term: Eval` (or `Term: crate::m::Eval`, or an `impl Eval for crate::m::Term`) is not —
-//! a path the module writes names the item itself, the opt-out. An item that `#[announce]` re-reads
-//! elsewhere (a struct or enum another attribute announces, say) must instead spell every path
-//! absolutely, so the two requirements used to collide inside a `#[decycle]` module. Given the
-//! module's own path, [`ModuleScope::qualify_item`] reconciles them, once the cycle is solved: the
-//! items an engine re-emits as written (the structs, enums, unions, traits, type aliases, fns,
-//! consts and statics, and every impl it does not take over) get each bare (or `self::`) name of a
-//! type or trait declared directly in the module re-spelled `<module>::X`, so an `#[announce]` on
-//! one of them, which expands after the module, sees absolute paths only (and an absolute path the
-//! module writes stays as written).
+//! The engines see a participant as a cycle member only when the module names it bare or with
+//! `self::`. A bound `Term: Eval` is an edge, but `crate::m::Term: Eval` is not: a path names the
+//! item itself, which is the opt-out. But an item that `#[announce]` reads again elsewhere must
+//! spell every path absolutely. `ModuleScope::qualify_item` reconciles the two once the cycle is
+//! solved. In the items an engine re-emits as written (structs, enums, unions, traits, type
+//! aliases, fns, consts, statics, and impls it does not take over), each bare or `self::` name of
+//! a type or trait declared in the module becomes `<module>::X`. So an `#[announce]` on one of
+//! them, which expands after the module, sees absolute paths only.
 //!
-//! The impls an engine takes over are generated anew, partly inside helper modules where a bare
-//! trait name deliberately resolves to something else, so they keep the bare spelling.
+//! The impls an engine takes over are generated anew, partly in helper modules where a bare trait
+//! name resolves to something else on purpose. They keep the bare spelling.
 //!
-//! The rewrite is syntactic and conservative. It touches only paths in type and trait-bound
-//! positions (field types, the types of consts and statics, generics and their bounds, where
-//! clauses, supertraits, signatures, impl headers, associated types), never an expression, a
-//! pattern, a body, an attribute, a macro's tokens or a nested module. A bare name shadowed by a
-//! generic parameter in scope is left alone, as is `Self` and any other path of more than one
-//! segment. Being syntactic, it has two blind spots:
+//! The rewrite is syntactic and conservative. It only touches paths in type and trait-bound
+//! positions, never an expression, pattern, body, attribute, macro's tokens or nested module. A
+//! bare name shadowed by a generic parameter in scope is left alone, as are `Self` and any path of
+//! more than one segment. It has two blind spots:
 //!
-//! - **`#[cfg]` is not evaluated**: a type declared under an inactive `#[cfg]` still counts as
-//!   declared, so its name is qualified wherever the module uses it — even where it means the
-//!   prelude's item of that name (a `#[cfg(any())] struct String;` turns every `String` into
-//!   `<module>::String`, which then does not exist).
-//! - **macro-generated items are invisible**: a type a `macro_rules!` invocation declares in the
-//!   module is not seen as declared, so a bare use of it is left bare.
+//! - `#[cfg]` is not evaluated. A type under an inactive `#[cfg]` still counts as declared, so a
+//!   `#[cfg(any())] struct String;` turns every `String` into `<module>::String`.
+//! - Items a `macro_rules!` invocation declares are not seen, so their bare uses stay bare.
 //!
-//! [`ModuleScope::path_check`] checks the path against the module: no syntactic rule can tell a
+//! `ModuleScope::path_check` checks the path against the module: no syntactic rule can tell a
 //! wrong but well-formed path from the right one.
 
 use proc_macro2::{Span, TokenStream};
@@ -47,12 +38,12 @@ pub(crate) struct ModuleScope {
     /// The module's absolute path, as written in the attribute.
     path: Path,
     /// Types and traits declared directly in the module: struct, enum, union, type alias, trait and
-    /// trait alias. These are what [`ModuleScope::qualify_item`] makes absolute.
+    /// trait alias. `qualify_item` makes these absolute.
     declared: HashSet<String>,
-    /// The nominal types among them (struct, enum, union): the ones a path can name with no doubt
-    /// about which type it is, unlike an alias. See [`ModuleScope::own_type_by_path`].
+    /// The nominal types among them (struct, enum, union). Unlike an alias, a path to one names
+    /// exactly that type.
     nominal: HashSet<String>,
-    /// The nonce-named marker item [`ModuleScope::path_check`] declares in the module.
+    /// The nonce-named marker item `path_check` declares in the module.
     marker: Ident,
 }
 
@@ -70,8 +61,8 @@ fn seg_name(ident: &Ident) -> String {
 impl ModuleScope {
     /// Validate `path` as the path of `module` and collect the module's names.
     ///
-    /// Aborts (through `proc_macro_error`) when `path` is not absolute (`crate::..`, `$crate::..` or
-    /// `::..`), carries generic arguments, or does not end in the module's own name.
+    /// Aborts when `path` is not absolute, carries generic arguments, or does not end in the
+    /// module's own name.
     pub(crate) fn new(path: &Path, module: &ItemMod) -> Self {
         check_module_path(path, &module.ident);
         let mut declared = HashSet::new();
@@ -101,15 +92,14 @@ impl ModuleScope {
         }
     }
 
-    /// The name of the module's own struct, enum or union that `path` names **by a path**:
-    /// `<module>::X`, or `super::<name>::X`, which is the same path once `super` is resolved
-    /// against the module path. `None` for every other path: bare `X` and `self::X` are the
-    /// module's name for the item, not a path to it; a path to another module, to a re-export or
-    /// to an import, or one with generic arguments, does not provably name this module's `X`.
+    /// The name of the module's own struct, enum or union that `path` names by a path:
+    /// `<module>::X`, or `super::<name>::X` (the same once `super` is resolved). `None` for any
+    /// other path. Bare `X` and `self::X` are the module's name for the item, not a path to it. A
+    /// path to another module, a re-export or an import, or with generic arguments, does not
+    /// prove it names this `X`.
     ///
-    /// The comparison is by segment name (`$crate` reads as `crate`, `r#X` as `X`), and only proves
-    /// something together with [`ModuleScope::path_check`], which rejects a module path that is
-    /// not this module's.
+    /// Segments compare by name (`$crate` as `crate`, `r#X` as `X`). This only proves something
+    /// together with `path_check`, which rejects a wrong module path.
     pub(crate) fn own_type_by_path(&self, path: &Path) -> Option<String> {
         if path.segments.iter().any(|seg| !seg.arguments.is_none()) {
             return None;
@@ -122,9 +112,8 @@ impl ModuleScope {
             .collect();
         let written: Vec<String> = path.segments.iter().map(|s| seg_name(&s.ident)).collect();
         let resolved = match written.split_first() {
-            // `super::m::X` inside `crate::..::m`: `super` is the module path without its last
-            // segment. (A second `super` stays a `super` and matches nothing; the ranked engine
-            // rejects that spelling anyway.)
+            // `super::m::X` inside `crate::..::m`: `super` is the module path minus its last
+            // segment. A second `super` stays and matches nothing.
             Some((first, rest)) if first == "super" && path.leading_colon.is_none() => {
                 let parent = &module[..module.len() - 1];
                 if parent.is_empty() {
@@ -139,21 +128,18 @@ impl ModuleScope {
         (prefix == module.as_slice() && self.nominal.contains(name)).then(|| name.clone())
     }
 
-    /// Is `ident` (bare) the name of a struct, enum or union declared directly in the module?
+    /// Whether bare `ident` names a struct, enum or union declared directly in the module.
     pub(crate) fn declares_nominal(&self, ident: &Ident) -> bool {
         self.nominal.contains(&seg_name(ident))
     }
 
-    /// The check that `path` is this module's own: a nonce-named marker item in the module, and a
-    /// use of it through `path`, spanned at the `module` argument.
+    /// The check that `path` is this module's own: a nonce-named marker item in the module, used
+    /// through `path`, spanned at the `module` argument.
     ///
-    /// Nothing else can tell a wrong but well-formed path from the right one: `module = crate::m` on
-    /// a module that is really `crate::outer::m` still names a module, and when that module
-    /// declares a `Leaf` too, the qualified items quietly use it instead of this module's. Through
-    /// the check, a path that is not this module's fails once, at the argument (``cannot find type
-    /// `__DecycleModule_..` in module `crate::m` ``), whether or not it names a module at all. The
-    /// marker lives in this module only, so no other path reaches it; `::core` keeps the check
-    /// usable from a `#![no_std]` crate.
+    /// `module = crate::m` on a module that is really `crate::outer::m` may still name a module.
+    /// If that one declares a `Leaf` too, the qualified items would silently use it. With the
+    /// check, a wrong path fails once, at the argument. The marker exists only in this module, so
+    /// no other path reaches it. `::core` keeps the check usable in a `#![no_std]` crate.
     pub(crate) fn path_check(&self) -> TokenStream {
         let marker = &self.marker;
         let at = self
@@ -181,7 +167,7 @@ impl ModuleScope {
         item
     }
 
-    /// [`ModuleScope::qualify_item`] over every direct item of `module`.
+    /// `qualify_item` over every direct item of `module`.
     pub(crate) fn qualify_module(&self, module: &mut ItemMod) {
         if let Some((_, items)) = &mut module.content {
             for item in items {
@@ -192,8 +178,8 @@ impl ModuleScope {
 
     fn qualify(&self, item: &mut Item) {
         match item {
-            // A nested module has its own names, and a macro its own syntax; a `use`/`extern crate`
-            // names no type position.
+            // A nested module has its own names and a macro its own syntax. `use` and
+            // `extern crate` have no type position.
             Item::Mod(_) | Item::Macro(_) | Item::Use(_) | Item::ExternCrate(_) => {}
             _ => Qualifier {
                 scope: self,
@@ -205,13 +191,11 @@ impl ModuleScope {
 
     /// `X` (the segment, with its arguments) as `<module>::X`.
     ///
-    /// The path's FIRST token (the leading `::`, or else `crate`/`$crate`) is relocated to `seg`'s
-    /// position, so the qualified path spans exactly the name the user wrote, and a diagnostic about
-    /// the type points there; its hygiene is kept (`located_at`), which is what makes a `$crate`
-    /// from a `macro_rules!` resolve. The other tokens of the module path keep their place in the
-    /// `module` argument: a diagnostic about one of them is about the argument (a module that does
-    /// not exist), and pointing every qualified name at the same token makes rustc report it once,
-    /// next to the [`ModuleScope::path_check`] error, instead of once per name.
+    /// The path's first token (the leading `::`, or `crate`/`$crate`) moves to `seg`'s position,
+    /// so a diagnostic about the type points at the name the user wrote. Its hygiene is kept
+    /// (`located_at`), so a `$crate` from a `macro_rules!` still resolves. The other tokens stay
+    /// at the `module` argument. So rustc reports a missing module once, next to the `path_check`
+    /// error, not once per name.
     fn qualified(&self, seg: PathSegment) -> Path {
         let span = seg.ident.span();
         let relocate = |s: Span| s.located_at(span);
@@ -236,7 +220,7 @@ impl ModuleScope {
     }
 }
 
-/// Why a `module = path` cannot be the path of its module; see [`module_path_error`].
+/// Why a `module = path` cannot be the path of its module.
 #[doc(hidden)]
 pub struct ModulePathError {
     /// The offending part of the path, for the error's span.
@@ -247,10 +231,9 @@ pub struct ModulePathError {
 
 /// Why `path` cannot be the `module = path` of the module `module_ident`, or `None` if it can.
 ///
-/// The path must be absolute (its first segment `crate`, or `$crate` as a `macro_rules!` passes it,
-/// or a leading `::`), carry no generic arguments, and end in the module's own name. Exposed (hidden)
-/// so that the attribute can expand the module without the path before it reports the error, which
-/// keeps the error alone (see `decycle-macro`).
+/// The path must be absolute (`crate::..`, `$crate::..` or `::..`), carry no generic arguments,
+/// and end in the module's own name. It is public (hidden) so the attribute can expand the module
+/// without the path before it reports the error. That keeps the error alone.
 #[doc(hidden)]
 pub fn module_path_error(path: &Path, module_ident: &Ident) -> Option<ModulePathError> {
     let module_name = module_ident.unraw();
@@ -285,7 +268,7 @@ pub fn module_path_error(path: &Path, module_ident: &Ident) -> Option<ModulePath
     None
 }
 
-/// [`module_path_error`], as an abort.
+/// `module_path_error`, as an abort.
 fn check_module_path(path: &Path, module_ident: &Ident) {
     if let Some(err) = module_path_error(path, module_ident) {
         abort!(err.at, "{}", err.message; help = "{}", err.help);
@@ -298,7 +281,7 @@ fn is_self_segment(seg: &PathSegment) -> bool {
 }
 
 /// `VisitMut` methods for the nodes whose `generics` scope everything inside them: each enters that
-/// scope ([`Qualifier::enter`]), walks the node, and leaves it.
+/// scope, walks the node, and leaves it.
 macro_rules! scoped {
     ($($visit:ident($ty:ty)),* $(,)?) => {$(
         fn $visit(&mut self, it: &mut $ty) {
@@ -309,7 +292,7 @@ macro_rules! scoped {
     )*};
 }
 
-/// The rewrite of one item, `X` → `<module>::X`; see the module docs for what it touches.
+/// The rewrite of one item, `X` → `<module>::X`.
 struct Qualifier<'a> {
     scope: &'a ModuleScope,
     /// The generic parameters in scope (item, impl, method, GAT), innermost last. A parameter
@@ -332,8 +315,8 @@ impl Qualifier<'_> {
         self.shadowed.iter().any(|scope| scope.contains(name))
     }
 
-    /// Does the module's name `X` take `<module>::X` here: bare `X` (unless a generic parameter in
-    /// scope shadows it), or `self::X`, which no generic parameter can shadow?
+    /// Whether the module's name `X` becomes `<module>::X` here: bare `X` unless a generic
+    /// parameter shadows it, or `self::X`, which no parameter can shadow.
     fn qualifies(&self, name: &Ident, via_self: bool) -> bool {
         let name = seg_name(name);
         name != "Self"
@@ -416,8 +399,8 @@ impl VisitMut for Qualifier<'_> {
 
     // ----- generic scopes -----
 
-    // Every fn (free, trait method, impl method, foreign) is scoped through its signature: its
-    // generics scope its inputs, output and where clause.
+    // Every fn is scoped through its signature: its generics scope its inputs, output and where
+    // clause.
     scoped! {
         visit_item_struct_mut(ItemStruct),
         visit_item_enum_mut(ItemEnum),

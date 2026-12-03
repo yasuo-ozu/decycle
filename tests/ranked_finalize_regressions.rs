@@ -1,8 +1,5 @@
-//! Regression tests for `decycle-impl/src/ranked/finalize.rs`.
-//!
-//! Every test here pins a defect that was reproduced before the fix landed: each cycle below
-//! panicked (`re-entry fn not registered`) or failed to compile on the parent commit, and the
-//! assertions check the actual computed value, not merely that expansion succeeded.
+//! Regression tests for `decycle-impl/src/ranked/finalize.rs`. The assertions check the computed
+//! value, not only that expansion succeeds.
 
 // The non-entry traits of each cycle are only ever reached through their ranked variants.
 #![allow(dead_code)]
@@ -10,11 +7,9 @@
 use decycle::decycle;
 
 // ---------------------------------------------------------------------------------------------
-// (2) A cross-edge (rule 2) to a GENERIC cyclic method used to be skipped outright, so the
-// callee's floor found no registration and the fail-closed lookup panicked. The two cycles below
-// are byte-identical apart from the method's `<T: Copy>`; both must return the same value.
-// `recurse_level = 1` is what makes this observable: at level >= 2 the callee's own inductive
-// frame runs (and rule 1 registers it) before any floor is crossed.
+// A cross edge to a generic cyclic method is registered, so the callee's floor finds it. The two
+// cycles below differ only in the method's `<T: Copy>` and must return the same value.
+// `recurse_level = 1` matters: at level >= 2 the callee's own frame registers before any floor.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]
@@ -104,10 +99,8 @@ fn generic_cross_edge_matches_its_non_generic_twin() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// (3) A cyclic bound spelled `where Self: OtherTrait` used to lose its cross-edge registration:
-// `cyclic_where_bounds` kept the literal `Self` as the obligation target, which no candidate
-// impl's self type ever unified with, so the reachability check rejected the bound and the
-// registration was dropped. The concrete spelling of the same cycle always worked.
+// A cyclic bound spelled `where Self: OtherTrait` keeps its cross-edge registration, like the
+// concrete spelling. `Self` must be read as the impl's self type when matching candidate impls.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]
@@ -193,10 +186,8 @@ fn self_spelled_cyclic_bound_matches_its_named_twin() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// (4) `fingerprint_expr` folded `size_of::<Self>()` unconditionally, so an impl on a
-// conditionally-sized self type (`impl<T: ?Sized> Ca for Wrap<T>` — valid Rust, and fine without
-// the macro) failed with E0277 at the attribute. The layout fold must be skipped whenever the
-// target may be unsized.
+// An impl on a maybe-unsized self type (`impl<T: ?Sized> Ca for Wrap<T>`). The fingerprint must
+// skip the layout fold when the target may be unsized (else E0277).
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]

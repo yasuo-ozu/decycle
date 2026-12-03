@@ -1,11 +1,8 @@
-//! How a `#[decycle]` module names its own items, as both engines (and [`crate::analysis`]) read
-//! it.
+//! How a `#[decycle]` module names its own items, as both engines and `crate::analysis` read it.
 //!
-//! A cycle participant — a routed trait, or a type implementing one — is named by its **bare** name
-//! or by the no-op `self::` form of it ([`bare_ident`]). Any other path (`crate::m::Term`,
-//! `super::Term`, `::dep::Term`, and a leading `::` on one segment, `::Term`) names the item
-//! itself, which merely shares the last segment: that is the opt-out, and such a path takes no part
-//! in the cycle.
+//! A cycle participant (a routed trait, or a type implementing one) is named by its bare name or
+//! its no-op `self::` form. Any other path (`crate::m::Term`, `super::Term`, `::Term`) names the
+//! item itself. That is the opt-out: such a path takes no part in the cycle.
 
 use std::collections::HashSet;
 use syn::visit::Visit;
@@ -14,11 +11,8 @@ use syn::{
     TraitItemFn, Type, TypeParamBound, TypePath, UseGlob, UseTree, WherePredicate,
 };
 
-/// Strips a leading, argument-less `self` segment (`self::Trait` -> `Trait`,
-/// `self::Trait::method` -> `Trait::method`) so a `self::`-qualified reference to a
-/// #[decycle] trait is recognized the same way the bare name is. A leading `self` is only
-/// ever a no-op module-path prefix (it can't itself carry generic arguments), so stripping
-/// it is always semantics-preserving.
+/// Strip a leading `self` segment (`self::Trait::method` -> `Trait::method`), so a
+/// `self::`-qualified name reads like the bare name. A leading `self` is always a no-op prefix.
 pub(crate) fn strip_leading_self(path: &mut Path) {
     if path.leading_colon.is_none()
         && path.segments.len() > 1
@@ -29,9 +23,8 @@ pub(crate) fn strip_leading_self(path: &mut Path) {
     }
 }
 
-/// The ident `path` names a cycle participant by: its bare name (`Tr`), or the no-op `self::` form
-/// (`self::Tr`). Any other path (`crate::m::Tr`, `super::Term`, `::other::B`, `::Tr`) names the
-/// item itself, the opt-out — in an impl header, a bound, and a type alike, in both engines.
+/// The ident `path` names a cycle participant by: its bare name (`Tr`) or `self::Tr`. Any other
+/// path (`crate::m::Tr`, `super::Term`, `::Tr`) is the opt-out and gives `None`.
 pub(crate) fn bare_ident(path: &Path) -> Option<&Ident> {
     if path.leading_colon.is_some() {
         return None;
@@ -49,8 +42,7 @@ pub(crate) fn bare_ident(path: &Path) -> Option<&Ident> {
     }
 }
 
-/// Is `bound` a trait bound whose path names ([`bare_ident`]) one of `routed`? Any other spelling
-/// is the caller's documented opt-out and never a cycle edge.
+/// Whether `bound` is a trait bound naming one of `routed` by its bare name.
 pub(crate) fn is_routed_bound(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
     let TypeParamBound::Trait(TraitBound { path, .. }) = bound else {
         return false;
@@ -58,14 +50,11 @@ pub(crate) fn is_routed_bound(bound: &TypeParamBound, routed: &HashSet<Ident>) -
     bare_ident(path).is_some_and(|ident| routed.contains(ident))
 }
 
-/// The head ident of a type, but **only** when the type is spelled as a module-local item — a bare
-/// single-segment path, or its no-op `self::`-qualified form ([`bare_ident`]). `None` for a
-/// non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
+/// The head ident of a type, only when it is spelled as a module-local item: a bare name or its
+/// `self::` form. `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
 ///
-/// For the places that compare a head against a set of the *processed module's own* idents. Using
-/// the last segment there confuses `crate::other::B` with the local `B`: a foreign type would join
-/// a sibling's premise group (`sharing_sources`), or pass the "this bound is rank-lowerable" check
-/// (`validate_impl_where_bounds`, `peel`) and get rank-lowered into a `TrRanked<…>` wall.
+/// Use it to compare a head against the module's own idents. The last segment would confuse
+/// `crate::other::B` with the local `B`.
 pub(crate) fn local_type_head_ident(ty: &Type) -> Option<Ident> {
     match ty {
         Type::Path(TypePath { qself: None, path }) => bare_ident(path).cloned(),
@@ -73,21 +62,14 @@ pub(crate) fn local_type_head_ident(ty: &Type) -> Option<Ident> {
     }
 }
 
-/// Does `path` name one of `names` as a **module-local** item ([`bare_ident`])?
-///
-/// Only those two spellings can denote an item of the module being processed. A path rooted
-/// anywhere else — `crate::other::Stmt`, `super::Stmt`, `::dep::Stmt` — reaches a *different* item
-/// that merely happens to share its last segment, and must be treated as an ordinary outer type.
+/// Whether `path` names one of `names` as a module-local item (bare or `self::`).
 pub(crate) fn path_names_local_ident(path: &Path, names: &HashSet<Ident>) -> bool {
     bare_ident(path).is_some_and(|ident| names.contains(ident))
 }
 
-/// Collects every path naming a participant (`is_participant`) by its bare name ([`bare_ident`]),
-/// outermost first, wherever it is visited from.
-///
-/// A path that names none still has its arguments visited, and so does one that names one: a
-/// member nested inside a foreign wrapper (`crate::other::Wrap<Stmt>`) or inside another member's
-/// arguments (`Stmt<Expr>`) is found.
+/// Collects every path naming a participant (`is_participant`) by its bare name, outermost first.
+/// Arguments of every path are visited too, so a member inside a foreign wrapper
+/// (`crate::other::Wrap<Stmt>`) or inside another member (`Stmt<Expr>`) is found.
 pub(crate) struct BareNamed<'p, 'ast> {
     is_participant: &'p dyn Fn(&Ident) -> bool,
     pub(crate) found: Vec<&'ast TypePath>,
@@ -111,7 +93,7 @@ impl<'ast> Visit<'ast> for BareNamed<'_, 'ast> {
     }
 }
 
-/// [`BareNamed`] over `ty`: the paths inside it naming a participant, outermost first.
+/// The paths inside `ty` naming a participant, outermost first.
 pub(crate) fn bare_named_in<'ast>(
     ty: &'ast Type,
     is_participant: &dyn Fn(&Ident) -> bool,
@@ -140,7 +122,7 @@ pub(crate) fn where_predicates(generics: &Generics) -> impl Iterator<Item = &Whe
     generics.where_clause.iter().flat_map(|wc| &wc.predicates)
 }
 
-/// The type predicates of `generics`' `where`-clause (`T: Bound`, `for<'a> X<'a>: Bound`), in order.
+/// The type predicates of `generics`' `where` clause (`T: Bound`, `for<'a> X<'a>: Bound`).
 pub(crate) fn type_predicates(generics: &Generics) -> impl Iterator<Item = &PredicateType> {
     where_predicates(generics).filter_map(|pred| match pred {
         WherePredicate::Type(pt) => Some(pt),
@@ -156,7 +138,7 @@ pub(crate) fn trait_fns(trait_: &ItemTrait) -> impl Iterator<Item = &TraitItemFn
     })
 }
 
-/// The idents of `generics`' type parameters — a bound on one targets the parameter, never a
+/// The idents of `generics`' type parameters. A bound on one targets the parameter, never a
 /// participant it may shadow.
 pub(crate) fn type_param_idents(generics: &Generics) -> HashSet<Ident> {
     generics.type_params().map(|t| t.ident.clone()).collect()
@@ -192,8 +174,7 @@ impl<'a> UseLeaf<'a> {
     }
 }
 
-/// The leaves of `tree`, in source order: what a `#[decycle] use` routes, read the same way by both
-/// engines, [`crate::analysis`] and `crate::growth`.
+/// The leaves of `tree`, in source order: what a `#[decycle] use` routes.
 pub(crate) fn use_leaves(tree: &UseTree) -> Vec<UseLeaf<'_>> {
     fn walk<'a>(tree: &'a UseTree, out: &mut Vec<UseLeaf<'a>>) {
         match tree {
@@ -212,7 +193,7 @@ pub(crate) fn use_leaves(tree: &UseTree) -> Vec<UseLeaf<'_>> {
     out
 }
 
-/// The names `tree` binds, in source order: [`UseLeaf::local`] of each leaf (a glob binds none).
+/// The names `tree` binds, in source order. A glob binds none.
 pub(crate) fn use_names(tree: &UseTree) -> impl Iterator<Item = &Ident> {
     use_leaves(tree).into_iter().filter_map(|leaf| leaf.local())
 }

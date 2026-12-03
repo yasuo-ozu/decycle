@@ -1,18 +1,13 @@
 //! The impls of a cycle share their premises across traits, in both engines.
 //!
-//! A cycle may alternate between traits (`Expr: Eval` needs `Term: Size`, which needs `Expr: Eval`).
-//! Each impl's generated code reaches the next one through the public trait, and that impl demands
-//! its own premises (`T: Clone` on `Term`'s `Size` impl), which the impl before it need not state:
-//! plain Rust proves them through the cyclic bound, which the engines strip or rank. Both engines
-//! shared premises among the impls of one trait only, so `Expr` (the cycle's only `Eval` impl)
-//! never received `Term`'s `T: Clone`: with `structural` its generated impl failed with `E0277`,
-//! and the ranked engine skipped the re-entry registrations that need the premise, so a recursion
-//! past its floor panicked (here: `three_traits`, `unshared`). Premises now travel along the
-//! cycle's bounds, whatever their trait, with the generic parameters mapped through each bound
-//! (`Term: Size<T>` says `Size`'s parameter is `T` there), not matched by name.
+//! A cycle may alternate between traits (`Expr: Eval` needs `Term: Size`, which needs
+//! `Expr: Eval`). Each impl reaches the next through the public trait, and that impl demands its
+//! own premises (`T: Clone` on `Term`'s `Size` impl). Plain Rust proves them through the cyclic
+//! bound, which the engines strip or rank. So premises travel along the cycle's bounds, whatever
+//! their trait. Generic params are mapped through each bound (`Term: Size<T>` says `Size`'s param
+//! is `T` there), not matched by name.
 //!
-//! Every scenario is expanded by both engines and checked the same way, past the ranked engine's
-//! floor (40 levels).
+//! Each scenario runs under both engines, past the ranked floor (40 levels).
 
 #![allow(dead_code)]
 // `impl<'u, T> .. where T: 'u`: a lifetime only a bound names, on purpose (see `unshared`).
@@ -62,8 +57,8 @@ macro_rules! both {
     };
 }
 
-// `Expr` is the cycle's only `Eval` impl and `Term` its only `Size` impl, so sharing per trait
-// never brought `T: Clone` to `Expr`.
+// `Expr` is the only `Eval` impl and `Term` the only `Size` impl, so sharing per trait would not
+// bring `T: Clone` to `Expr`.
 both! {
     probe {
         #[decycle] pub trait Eval<T> { fn eval(&self, t: &T) -> usize; }
@@ -254,10 +249,10 @@ both! {
     }
 }
 
-// Premises with lifetimes, mapped by position as well: `Term<'t>`'s `'t: 'b`, `U: 'b` and
-// `for<'x> &'x U: Debug` reach `Expr<'s>` (whose impl calls the trait's lifetime `'x`) as `'s: 'x`,
-// `T: 'x` and a `for<..>` bound whose binder is renamed apart from the impl's own `'x`. (The ranked
-// engine, whose registration check compares premises by spelling, takes the first two only.)
+// Premises with lifetimes are also mapped by position. `Term<'t>`'s `'t: 'b`, `U: 'b` and
+// `for<'x> &'x U: Debug` reach `Expr<'s>` as `'s: 'x`, `T: 'x`, and a `for<..>` bound whose binder
+// is renamed apart from the impl's own `'x`. The ranked engine compares premises by spelling, so
+// it takes only the first two.
 both! {
     lifetimes {
         #[decycle] pub trait Eval<'a, T> { fn eval(&self, t: &'a T) -> usize; }
@@ -297,10 +292,10 @@ both! {
 
 // Premises that must not be shared as written.
 //
-// - `Term`'s `T: 'u` names a lifetime that only `Term`'s impl has (no bound of the cycle says what
-//   it is on `Expr`'s side): it is not copied, while its co-bound `T: Clone` is.
-// - `Expr` reaches `Term` at `u8` only (`Term: Size<u8>`), so `Term`'s `T: Clone` is `u8: Clone`
-//   on `Expr`'s side, not `T: Clone`: `Expr` still takes a `T` that is `Default` but not `Clone`.
+// - `Term`'s `T: 'u` names a lifetime only `Term`'s impl has, so it is not copied. Its co-bound
+//   `T: Clone` is.
+// - `Expr` reaches `Term` only at `u8` (`Term: Size<u8>`), so `Term`'s `T: Clone` is `u8: Clone`
+//   on `Expr`'s side. `Expr` still accepts a `T` that is `Default` but not `Clone`.
 both! {
     unshared {
         #[decycle] pub trait Eval<T> { fn eval(&self, t: &T) -> usize; }

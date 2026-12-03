@@ -1,55 +1,37 @@
-//! Share the premises of a cycle's impls between them — both engines, through [`share_premises`].
+//! Share the premises of a cycle's impls between them, for both engines (`share_premises`).
 //!
-//! An impl's generated code reaches each impl its cyclic bounds name through the public trait, and
-//! that impl demands its own premises. Plain Rust proves them through the cyclic bound itself; the
-//! engines strip (structural) or rank (ranked) that bound, so the impl needs them in its own
-//! environment. Two passes give them, each scoped by the engine (which impls are a cycle's, and
-//! which bounds are its edges, `is_edge`, are the engine's to say):
+//! Generated code reaches each impl a cyclic bound names through the public trait, and that impl
+//! demands its own premises. Plain Rust proves them through the cyclic bound. The engines strip
+//! (structural) or rank (ranked) that bound, so the impl must state the premises itself. The
+//! engine says which impls form a cycle and which bounds are its edges (`is_edge`). Two passes:
 //!
-//! - **by name** ([`share_side_predicates_scoped`]): the impls of one trait take the union of each
-//!   other's premises, computed from their *real* predicates rather than re-derived from field
-//!   types, so an obligation a caller introduced by hand (or through a generated helper type) is
-//!   covered too. A cycle's own edges are never shared: the ranked engine ranks them, and copying
-//!   one onto a sibling would rank-lower it there as well; the structural engine strips them. Which
-//!   impls an impl may inherit from (`sources`) is the engine's too: an impl of the same trait that
-//!   shares no obligation path — a standalone acyclic impl, or a member of a *different*, disjoint
-//!   cycle — receives nothing, so it does not silently acquire premises (`C<T>` acquiring
-//!   `T: Clone`) that reject code valid without the macro.
-//! - **along the bounds** ([`mapped_premises`]): by name never reaches an impl of another trait in
-//!   a cycle that alternates between traits (`Expr: Eval` needing `Term: Size`), and it cannot map
-//!   a parameter that is named differently on the two sides. This pass follows the bounds instead:
+//! - **By name** (`share_side_predicates_scoped`): the impls of one trait take the union of each
+//!   other's real predicates. A cycle's own edges are never shared: the engine ranks or strips
+//!   them. An impl only inherits from its `sources`. An impl that shares no obligation path (a
+//!   standalone impl, or a member of another cycle) gets nothing, so it gains no premise that
+//!   would reject valid code.
+//! - **Along the bounds** (`mapped_premises`): by name cannot reach an impl of another trait
+//!   (`Expr: Eval` needing `Term: Size`), nor map a parameter named differently on each side. An
+//!   impl `J` is reached by the bound `X: Tr<..>` of an impl `I` when `J`'s header matches the
+//!   bound, with `J`'s parameters as the variables. The match is the mapping: `impl<U> Size<U> for
+//!   Term` against `Term: Size<T>` maps `U` to `T`. `J`'s premises, mapped, become premises of
+//!   `I`, and flow on transitively.
 //!
-//! - an impl `J` is reached by the bound `X: Tr<..>` of an impl `I` when `X` names `J`'s self type
-//!   and `Tr` its trait, and `J`'s header **matches** the bound: `J`'s self-type and trait arguments,
-//!   with `J`'s generic parameters as the variables, are matched against the bound's. The match is
-//!   the mapping: `impl<U> Size<U> for Term` against `Term: Size<T>` maps `U` to `T`, and
-//!   `impl<R> Size<u8> for Term<R>` against `Term<S>: Size<T>` does not match at all (the bound is
-//!   then discharged by no impl this pass can see, and nothing flows through it);
-//! - `J`'s premises, with `J`'s parameters replaced by what the match maps them to, become premises
-//!   of `I`, and so on transitively: what `J` received flows on to the impls reaching `J`.
+//! This adds nothing an impl does not already require: proving `X: Tr<..>` selects `J` (by
+//! coherence no other impl applies), and `J` demands those premises. A wrapped bound
+//! (`Box<Term>: Size<T>`) relies on the wrapper implementing the trait when its argument does. A
+//! lifetime the bound binds (`for<'a> Term<'a>: Size<T>`) is bound on the premise too.
 //!
-//! What `I` receives is what its cyclic bound already required of every instantiation, only spelled
-//! in `I`'s terms: proving `X: Tr<..>` selects `J` (the header matched; by coherence no other impl
-//! applies) at the mapped instantiation, which demands those premises. So the added bounds change
-//! nothing an impl effectively requires. For a wrapped bound (`Box<Term>: Size<T>`) that rests on
-//! the contract both engines read such a bound by, that the wrapper implements the trait when its
-//! argument does (the structural engine asserts it). A lifetime the bound binds
-//! (`for<'a> Term<'a>: Size<T>`) is bound on the premise as well (`for<'a> T: 'a`).
+//! A premise that cannot be said in `I`'s terms is skipped, never copied as written: a parameter
+//! of `J` the match leaves open, a name `I` shadows with a parameter, a projection `T::Out` whose
+//! `T` maps to a non-path type, a macro, or a `Self` that is not the whole type. If `I` needed it,
+//! rustc reports the unproven bound at the user's cyclic bound. Each bound is one premise
+//! (`T: Clone + 'u` is two), and inline parameter bounds count too. The ranked engine takes fewer
+//! (`Respell::TypeParams`).
 //!
-//! A premise that cannot be expressed in `I`'s terms is skipped, never copied as written: one naming
-//! a parameter of `J` the match leaves open (a lifetime of `J`'s that no argument of the bound fixes,
-//! `impl<'u, T> .. where T: 'u`), one naming a concrete item that `I` shadows with a parameter of the
-//! same name, a projection `T::Out` whose `T` maps to a type that is no plain name, a premise behind a
-//! macro, and a `Self` that is not the whole type (`Self::Out`). Nothing is reported: the premise is
-//! then only missing as it was before, and if `I` needed it rustc reports the unproven bound at the
-//! user's cyclic bound. A premise is one bound: `T: Clone + 'u` is read as `T: Clone` (shared) and
-//! `T: 'u` (not), and inline parameter bounds (`impl<T: Clone>`) count as premises too. The ranked
-//! engine takes fewer of them ([`Respell::TypeParams`]).
-//!
-//! A premise travels along at most `2n + 2` bounds (`n` the number of impls): every simple path,
-//! and the extra laps a cycle needs whose mapping permutes its parameters. The limit only matters to
-//! a *growing* cycle (`Term: Size<Vec<T>>` back to `Expr: Eval<Vec<T>>`), whose premises would
-//! otherwise grow forever; no engine can monomorphise such a cycle anyway.
+//! A premise travels along at most `2n + 2` bounds (`n` impls): every simple path, plus the extra
+//! laps a cycle needs when its mapping permutes parameters. The limit only matters for a growing
+//! cycle (`Term: Size<Vec<T>>` back to `Expr: Eval<Vec<T>>`), which no engine can monomorphise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use syn::punctuated::Punctuated;
@@ -65,26 +47,24 @@ use template_quote::quote;
 use crate::names::{bare_ident, local_type_head_ident, strip_parens};
 use crate::unify::{parenthesize, spelling, Apply, Matcher, Names, Params, Reading, Subst};
 
-/// One cyclic bound of an impl, as this pass follows it: the bound `trait_path` on `target`, a cycle
-/// member's type. A wrapped bound (`Box<Term<S>>: Size<T>`) is followed to the member inside it
-/// (`Term<S>`), as the engines read it: a wrapper implements the trait when its arguments do.
+/// One cyclic bound of an impl: the bound `trait_path` on `target`, a cycle member's type. A
+/// wrapped bound (`Box<Term<S>>: Size<T>`) is followed to the member inside it (`Term<S>`).
 pub(crate) struct CycleEdge {
-    /// The member's type as the bound spells it, `Self` resolved to the impl's self type.
+    /// The member's type as the bound spells it, with `Self` resolved.
     pub target: Type,
     /// The bound's trait, with its arguments (`Size<T>`).
     pub trait_path: Path,
-    /// The lifetimes the predicate (`for<'x> Term<'x>: ..`) or the bound (`Term: for<'x> ..`) binds.
+    /// The lifetimes bound by the predicate (`for<'x> Term<'x>: ..`) or the bound
+    /// (`Term: for<'x> ..`).
     pub binder: Vec<Lifetime>,
-    /// The impls of the group (indices) that may discharge the bound: those of its trait for the
-    /// member's type. Each one whose header matches the bound is reached.
+    /// Indices of the impls of the bound's trait for the member's type. Each one whose header
+    /// matches the bound is reached.
     pub candidates: Vec<usize>,
 }
 
 impl CycleEdge {
-    /// The edge the bound `tb` of the predicate `pt` makes to the member `target` (`Self`
-    /// resolved), which the impls of `impls` of the bound's trait for the member's head may
-    /// discharge — both read by their bare names ([`crate::names`]), as both engines take an impl
-    /// over.
+    /// The edge of bound `tb` in predicate `pt` to `target` (`Self` resolved). The candidates are
+    /// the `impls` of the bound's trait for the target's head, compared by bare name.
     pub(crate) fn new(
         target: Type,
         pt: &PredicateType,
@@ -130,33 +110,26 @@ fn binder_lifetimes(binder: Option<&BoundLifetimes>) -> impl Iterator<Item = Lif
 /// How the impl receiving a premise may spell it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Respell {
-    /// In whatever way says the same thing in its terms: lifetimes renamed, a binder renamed apart
-    /// or added, `Self` spelled as the reached impl's self type (the structural engine).
+    /// Any spelling that means the same in its terms: lifetimes renamed, a binder renamed or
+    /// added, `Self` spelled as the reached self type. Used by the structural engine.
     Any,
     /// Only as the ranked engine's re-entry registration check (`reachable_side_bounds_ok`) spells
-    /// it. That check maps a reached impl's premises back into the terms of the impl reaching it
-    /// through the same matcher, read as [`Reading::Registration`]: it substitutes type parameters
-    /// only (in the bounded type and in the bound's `<..>` type arguments) and compares the result
-    /// by spelling, where this pass maps lifetimes and const parameters too and respells what it
-    /// substitutes ([`Reading::Premises`]). A premise it would spell differently from this pass
-    /// would not be recognised there, and the registration of an impl that registered before would
-    /// now be skipped. So a premise with a trait bound is only shared when the two spellings agree
-    /// under any substitution: no lifetime but `'static` and no `for<..>`, no const parameter, no
-    /// projection on a parameter (`T::Out`), no parameter in `Fn(..)` sugar, an associated-item
-    /// constraint or a const argument of the bound; and a premise naming `Self` is not shared at
-    /// all (the check reads `Self` as written: `Self: Debug` would not recognise `Term<R>: Debug`).
-    /// A premise with lifetime bounds only (`T: 'a`, `'a: 'b`) is never compared, and is shared.
+    /// it. That check substitutes type parameters only (`Reading::Registration`) and compares by
+    /// spelling. A premise it spells differently is not recognised, and a registration is skipped.
+    /// So a premise with a trait bound is shared only when both spellings agree under any
+    /// substitution: no lifetime but `'static`, no `for<..>`, no const parameter, no projection on
+    /// a parameter (`T::Out`), and no parameter in `Fn(..)` sugar, an associated-item constraint
+    /// or a const argument. A premise naming `Self` is never shared: the check reads `Self` as
+    /// written. A premise with lifetime bounds only (`T: 'a`) is never compared, so it is shared.
     TypeParams,
 }
 
-/// Share the premises of `impls`, in place, by both passes (see the module docs); whether any impl
-/// changed.
+/// Share the premises of `impls` in place, by both passes. Returns whether any impl changed.
 ///
-/// `edges[i]` are the cyclic bounds of `impls[i]`, and `is_edge` tells a cyclic bound from a
-/// premise, as the engine reads them. `by_name` are the groups of the by-name pass: the indices
-/// (into `impls`, ascending) of the impls of one trait, with each one's `sources`, indexed the same
-/// way ([`share_side_predicates_scoped`]). The premises along the bounds are computed on the impls
-/// as written, before the by-name pass adds to them, and added after it.
+/// `edges[i]` are the cyclic bounds of `impls[i]`. `is_edge` tells a cyclic bound from a premise.
+/// Each `by_name` group holds the indices of one trait's impls (ascending) and each one's
+/// `sources`. The premises along the bounds are computed on the impls as written, and added after
+/// the by-name pass.
 pub(crate) fn share_premises(
     impls: &mut [&mut ItemImpl],
     edges: &[Vec<CycleEdge>],
@@ -184,10 +157,8 @@ pub(crate) fn share_premises(
     changed
 }
 
-/// The premises each impl of `impls` receives along `edges` (`edges[i]` the cyclic bounds of
-/// `impls[i]`), in its own terms, without the ones it states already. `is_edge` tells a cyclic bound
-/// from a premise, as the engine reads them; neither a cyclic bound nor a premise that would read as
-/// one in the receiving impl is shared.
+/// The premises each impl receives along `edges`, in its own terms, minus those it already
+/// states. A premise that would read as a cyclic bound in the receiving impl is not shared.
 fn mapped_premises(
     impls: &[&ItemImpl],
     edges: &[Vec<CycleEdge>],
@@ -254,11 +225,10 @@ fn mapped_premises(
         .collect()
 }
 
-/// Add `premises` to `im`, but those it states already (as a `where`-predicate, one bound of one, or
-/// an inline parameter bound); whether anything was added. A premise on a parameter that has inline
-/// bounds joins them (`impl<T: Clone>` given `T: Default` becomes `impl<T: Clone + Default>`): a
-/// parameter bounded in both places trips `clippy::multiple_bound_locations` in the user's crate,
-/// on the user's own impl header. Anything else goes to the `where`-clause.
+/// Add `premises` to `im`, except those it already states. Returns whether anything was added.
+/// A premise on a parameter with inline bounds joins them (`impl<T: Clone + Default>`): a
+/// parameter bounded in both places trips `clippy::multiple_bound_locations` on the user's impl.
+/// Anything else goes to the `where` clause.
 fn add_premises(im: &mut ItemImpl, premises: Vec<WherePredicate>) -> bool {
     let mut have: HashSet<String> = inline_bound_predicates(im).iter().map(key).collect();
     for pred in im
@@ -380,24 +350,16 @@ fn key(p: &WherePredicate) -> String {
 
 // ----- by name ------------------------------------------------------------------------------
 
-/// The by-name pass over one trait's impls — see the module docs; whether any impl changed.
+/// The by-name pass over one trait's impls. Returns whether any impl changed.
 ///
-/// A cycle member's body reaches its siblings through the *public* trait (`Vec<Expr<S>>: Unparse<A>`
-/// ⇒ `Expr<S>: Unparse<A>`), which decycle discharges through `Expr`'s delegating impl — and that
-/// impl carries `Expr`'s **own** leaf bounds. A sibling (or a `#[group]` substruct) whose leaf set is
-/// smaller therefore cannot prove it from its own `where`-clause. Sharing the union closes that gap;
-/// it is the same idea as the `#[predicate_unparse(<leaf union>)]` injection the direct
-/// `Unparse`/`Spanned` path uses, computed from the real predicates rather than re-derived from field
-/// types (so a `#[group]`'s `Fill` obligation is covered too).
+/// A member's body reaches its siblings through the public trait, whose delegating impl carries
+/// that member's own leaf bounds. A sibling with fewer leaf bounds cannot prove them from its own
+/// `where` clause. Sharing the union closes that gap.
 ///
-/// `sources[i]` lists the indices (into `impls`) of the impls whose premises `impls[i]` may inherit —
-/// the impls it can actually reach, as computed by the caller from the obligation edges.
-/// `is_edge(im, pred)` says whether a predicate of `im` is an edge of the cycle rather than a premise
-/// — never shared (see the ranked engine's `is_ranked_edge` and the structural engine's
-/// `is_cycle_edge`).
-///
-/// A predicate is only injected into an impl that declares every generic parameter it mentions, so a
-/// cycle whose members carry *different* parameters stays well-formed.
+/// `sources[i]` are the indices of the impls `impls[i]` may inherit from: those it can reach.
+/// `is_edge` marks the cycle's edges, which are never shared. A predicate is only added to an impl
+/// that declares every generic parameter it names, so members with different parameters stay
+/// well-formed.
 fn share_side_predicates_scoped(
     impls: &mut [&mut ItemImpl],
     is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
@@ -405,7 +367,7 @@ fn share_side_predicates_scoped(
 ) -> bool {
     debug_assert_eq!(impls.len(), sources.len());
     let mut changed = false;
-    // Per-impl data up front — the injection loop below holds the mutable borrow.
+    // Computed first: the loop below holds the mutable borrow.
     let param_sets: Vec<HashSet<String>> = impls.iter().map(|im| impl_param_idents(im)).collect();
     let shareable: Vec<Vec<WherePredicate>> = impls
         .iter()
@@ -414,18 +376,14 @@ fn share_side_predicates_scoped(
                 .where_clause
                 .iter()
                 .flat_map(|wc| wc.predicates.iter())
-                // Skip the cycle's edges: those are the engine's to rank or strip.
                 .filter(|p| !is_edge(im, p))
-                // `Self` is impl-relative: `Self: Debug` on `impl Tr for A` says *A* is `Debug`, so
-                // copying it onto `impl Tr for B` silently asserts something about a different type
-                // (and fails if B is not `Debug`). Only impl-independent premises can be shared.
+                // `Self` differs per impl: `Self: Debug` on `impl Tr for A` is about `A`, not `B`.
                 .filter(|p| !Names::of_predicate(p).idents.contains("Self"))
                 .cloned()
                 .collect()
         })
         .collect();
     for (i, im) in impls.iter_mut().enumerate() {
-        // The union this impl may inherit, from its sources only.
         let mut union: Vec<WherePredicate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for j in sources[i].iter() {
@@ -438,11 +396,7 @@ fn share_side_predicates_scoped(
         if union.is_empty() {
             continue;
         }
-        // Idents that are a generic parameter of this impl or of one of its sources — used below to
-        // tell a parameter apart from a concrete type name. Scoped to the receiver's own slice of the
-        // group on purpose: it was previously a `thread_local!` that accumulated and was never
-        // cleared, so parameters leaked between separate `#[decycle]` expansions compiled on the same
-        // thread, making unrelated idents look param-like and silently suppressing predicate sharing.
+        // Parameters of this impl and its sources, to tell a parameter from a concrete type name.
         let group_params: HashSet<String> = sources[i]
             .iter()
             .flat_map(|j| param_sets[*j].iter())
@@ -471,8 +425,8 @@ fn share_side_predicates_scoped(
             if have.contains(&quote!(#p).to_string()) {
                 continue;
             }
-            // Every *declared* parameter the predicate names must exist here too. An ident that is
-            // not a parameter anywhere (a concrete type, a trait) is not a constraint.
+            // Every parameter the predicate names must be declared here too. Other idents (a
+            // concrete type, a trait) do not matter.
             let idents = pred_idents(p);
             let missing = idents
                 .iter()
@@ -480,10 +434,8 @@ fn share_side_predicates_scoped(
             if missing {
                 continue;
             }
-            // A shared HRTB predicate (`for<'a> <G as EmptyGroup>::Fill<Sub<'a, ..>>: …`) can carry a
-            // binder lifetime that the receiving impl already declares as a parameter — a `#[group]`
-            // substruct's impl declares exactly the lifetime its own predicate binds. Rename the
-            // binder rather than shadowing it (E0496); an HRTB binder name is not observable.
+            // A shared `for<'a>` binder may reuse a lifetime this impl declares (a `#[group]`
+            // substruct's impl does). Rename the binder to avoid E0496; its name is not observable.
             add.push(freshen_binder_lifetimes(p.clone(), &lifetimes));
         }
         if add.is_empty() {
@@ -501,8 +453,7 @@ fn share_side_predicates_scoped(
     changed
 }
 
-/// The generic-parameter idents an impl declares — used to decide whether a sibling's predicate can be
-/// injected into it (see [`share_side_predicates_scoped`]).
+/// The generic parameter idents an impl declares.
 pub(crate) fn impl_param_idents(item_impl: &ItemImpl) -> HashSet<String> {
     item_impl
         .generics
@@ -511,27 +462,22 @@ pub(crate) fn impl_param_idents(item_impl: &ItemImpl) -> HashSet<String> {
         .map(|p| match p {
             syn::GenericParam::Type(t) => t.ident.to_string(),
             syn::GenericParam::Const(c) => c.ident.to_string(),
-            // Lifetimes count too. Leaving them out let a predicate naming a SIBLING's lifetime
-            // (`where &'a str: Clone`) past the "declares everything it mentions" guard and into
-            // an impl with no `'a` of its own — E0261 on code that is valid without the macro.
-            // `freshen_binder_lifetimes` does not help: it renames `for<>` binders, not free
-            // lifetimes.
+            // Lifetimes count too: a predicate naming a sibling's lifetime (`&'a str: Clone`)
+            // must not reach an impl with no `'a` (E0261).
             syn::GenericParam::Lifetime(l) => l.lifetime.ident.to_string(),
         })
         .collect()
 }
 
-/// Every single-segment ident appearing anywhere in a predicate.
+/// Every ident in a predicate, and every lifetime but `'static` and `'_`.
 fn pred_idents(pred: &WherePredicate) -> HashSet<String> {
     struct V(HashSet<String>);
     impl syn::visit::Visit<'_> for V {
         fn visit_ident(&mut self, i: &proc_macro2::Ident) {
             self.0.insert(i.to_string());
         }
-        // `'static` and `'_` are always in scope, so they must not count as something the
-        // receiving impl has to declare — otherwise, now that `impl_param_idents` reports
-        // lifetimes, an ordinary `T: 'static` co-bound would never be shared. Deliberately does
-        // not recurse: the default impl would feed the bare ident to `visit_ident`.
+        // `'static` and `'_` are always in scope, so the receiver need not declare them. Does
+        // not recurse: the default would pass the bare ident to `visit_ident`.
         fn visit_lifetime(&mut self, lt: &syn::Lifetime) {
             if lt.ident != "static" && lt.ident != "_" {
                 self.0.insert(lt.ident.to_string());
@@ -564,7 +510,7 @@ fn freshen_binder_lifetimes(mut pred: WherePredicate, taken: &HashSet<String>) -
             }
         }
     }
-    // The binder itself is renamed above; only the predicate's type and bounds are rewritten.
+    // The binder is already renamed; rewrite only the type and the bounds.
     if !rename.is_empty() {
         let mut r = RenameLifetimes(&rename);
         r.visit_type_mut(&mut pt.bounded_ty);
@@ -635,10 +581,9 @@ fn is_relaxed(pred: &WherePredicate) -> bool {
             if matches!(tb.modifier, TraitBoundModifier::Maybe(_)))))
 }
 
-/// `im`'s premises, one bound each, in its own terms with `Self` spelled as its self type: its inline
-/// parameter bounds and `where`-predicates, but the cyclic bounds (`is_edge`) and relaxed bounds. A
-/// premise naming `Self` other than as a whole type (`Self::Out`), or at all unless `share_self`, is
-/// left out.
+/// `im`'s premises, one bound each, with `Self` spelled as its self type: inline parameter bounds
+/// and `where` predicates, minus cyclic and relaxed bounds. A premise naming `Self` other than as
+/// a whole type (`Self::Out`), or at all unless `share_self`, is left out.
 fn own_premises(
     im: &ItemImpl,
     is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
@@ -680,9 +625,8 @@ fn resolve_self(mut pred: WherePredicate, self_ty: &Type) -> Option<WherePredica
     (!Names::of_predicate(&pred).idents.contains("Self")).then_some(pred)
 }
 
-/// Would the ranked engine's registration check spell `q` (a premise of the impl with parameters
-/// `params`) as [`translate`] does, mapped on through any substitution of type parameters? See
-/// [`Respell::TypeParams`].
+/// Whether the ranked engine's registration check spells `q` as `translate` does, under any
+/// substitution of type parameters. See `Respell::TypeParams`.
 fn spelled_alike_by_ranked(q: &WherePredicate, params: &Params) -> bool {
     let WherePredicate::Type(pt) = q else {
         return true;
@@ -745,9 +689,8 @@ fn spelled_alike_by_ranked(q: &WherePredicate, params: &Params) -> bool {
 
 // ----- matching an impl header against a bound ------------------------------------------------
 
-/// Match `j`'s header against `edge`: the mapping of `j`'s parameters (`vars`) that makes its self
-/// type the edge's target and its trait the edge's trait, if there is one. `receiver` are the
-/// parameters of the impl the edge belongs to.
+/// Match `j`'s header against `edge`. Returns the mapping of `j`'s parameters (`vars`) that makes
+/// its self type and trait those of the edge. `receiver` are the parameters of the edge's impl.
 fn match_header(j: &ItemImpl, vars: &Params, edge: &CycleEdge, receiver: &Params) -> Option<Subst> {
     let mut m = Matcher::new(vars, receiver, Reading::Premises);
     let j_trait = &j.trait_.as_ref()?.1;
@@ -771,8 +714,8 @@ fn last_args_of_type(ty: &Type) -> Option<&PathArguments> {
 // ----- translating a premise ------------------------------------------------------------------
 
 /// `pred`, a premise of the reached impl (parameters `vars`), in the terms of the impl reaching it
-/// (parameters `receiver`) through a bound whose match is `subst` and whose binder is `binder` — or
-/// `None` when it cannot be said there (see the module docs).
+/// (parameters `receiver`) through a bound with match `subst` and binder `binder`. `None` when it
+/// cannot be said there.
 fn translate(
     pred: &WherePredicate,
     vars: &Params,
@@ -791,8 +734,7 @@ fn translate(
                 return None;
             }
         } else if receiver.names.contains(ident) {
-            // A name of the reached impl's that the receiving impl declares as a parameter would
-            // mean that parameter there.
+            // The receiver declares this name as a parameter, so it would mean that parameter.
             return None;
         }
     }
@@ -804,8 +746,8 @@ fn translate(
             return None;
         }
     }
-    // The lifetimes the premise's own binders must stay apart from: the receiving impl's, and those
-    // the substitution brings in (the edge's binder among them).
+    // The premise's own binders must avoid the receiver's lifetimes and those the substitution
+    // brings in, the edge's binder included.
     let mut taken: HashSet<String> = receiver.lifetimes.clone();
     taken.extend(binder.iter().map(|l| l.to_string()));
     for name in names.idents.iter().chain(&names.lifetimes) {
@@ -831,7 +773,7 @@ fn translate(
     if apply.failed {
         return None;
     }
-    // A lifetime the edge's binder binds is one for every instantiation: bind it on the premise too.
+    // A lifetime the edge's binder binds holds for every instantiation: bind it here too.
     let now = Names::of_predicate(&pred);
     let used: Vec<&Lifetime> = binder
         .iter()
@@ -877,9 +819,8 @@ mod tests {
     use super::*;
     use syn::parse_quote;
 
-    /// Run the pass over `impls`, reading a bound `X: Tr<..>` as an edge to every impl of `Tr` whose
-    /// self type has `X`'s head, as both engines do; the premises each impl receives, spelled
-    /// without whitespace.
+    /// Run the pass, with a bound `X: Tr<..>` as an edge to each impl of `Tr` whose self type has
+    /// `X`'s head. Returns the premises each impl receives, without whitespace.
     fn run(impls: &[ItemImpl], respell: Respell) -> Vec<Vec<String>> {
         let refs: Vec<&ItemImpl> = impls.iter().collect();
         let head = |ty: &Type| crate::names::local_type_head_ident(strip_parens(ty));
@@ -976,8 +917,7 @@ mod tests {
 
     #[test]
     fn a_premise_follows_the_instantiation_the_bound_names() {
-        // `Expr` reaches `Term` at `u8` only: `Term`'s `T: Clone` is `u8: Clone` there, never
-        // `Expr`'s `T: Clone`; `Term` reaches `Expr` at its own `T`, so it needs `T: Default`.
+        // `Expr` reaches `Term` at `u8` only, so `Term`'s `T: Clone` arrives as `u8: Clone`.
         let got = run(
             &[
                 parse_quote!(
@@ -1149,8 +1089,7 @@ mod tests {
 
     #[test]
     fn the_ranked_spelling_shares_what_its_check_reads_alike() {
-        // A trait bound naming a renamed lifetime or binder is left out; lifetime bounds, which
-        // the check never compares, and plain type parameters are shared.
+        // Only trait bounds the check spells alike are shared. Lifetime bounds always are.
         let got = run(
             &[
                 parse_quote!(

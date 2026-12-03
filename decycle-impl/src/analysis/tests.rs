@@ -1,19 +1,4 @@
 //! Unit tests of the obligation graph (`analyze_module`, `cyclic_subgraph`).
-//!
-//! Regressions kept from the audits of the former public API:
-//!
-//! 1. A generic parameter of an impl that shadows a participant's name must not fabricate an
-//!    edge: a bound targeting one of the impl's own type parameters is "not represented", and the
-//!    engine (`remove_cyclic_bounds` / `cyclic_where_bounds`) already consults the impl's param
-//!    idents.
-//! 2. A raw-identifier participant (`struct r#loop`) must not panic `analyze_module` — the
-//!    node idents are cloned from the source, never re-created via `Ident::new`.
-//! 3. A bound wrapped in a container that is ITSELF a participant (`Wrap<Stmt>: Tr`, `Wrap`
-//!    implementing the trait too) must report both endpoints. Emitting only the head edge made
-//!    `cyclic_subgraph` answer "no participants" for a fully cyclic module.
-//! 4. A bound whose target is a FOREIGN type sharing its last path segment with a participant
-//!    (`::other::Stmt: Tr`) is no edge at all — the same bare-or-`self::` rule the engine's own
-//!    `peel::cycle_types_within` applies.
 
 use super::{analyze_module, cyclic_subgraph};
 use proc_macro2::Ident;
@@ -84,7 +69,7 @@ fn only_routed_traits_and_bare_spellings_count() {
             where
                 Stmt: Tr,                 // routed + bare  -> edge
                 Leaf: Other,              // not routed     -> no edge
-                Stmt: ::other::Tr,        // qualified      -> the documented opt-out, no edge
+                Stmt: ::other::Tr,        // qualified      -> opt-out, no edge
             { fn f(&self) {} }
             impl Tr for Stmt { fn f(&self) {} }
             impl Other for Leaf { fn g(&self) {} }   // Leaf is not a participant at all
@@ -161,11 +146,8 @@ fn empty_and_traitless_modules_are_empty_graphs() {
     assert!(nodes(&no_traits).is_empty());
 }
 
-/// The qualified spelling is the "not an edge" opt-out, and that cuts both ways: a module whose
-/// bounds are *all* qualified has no participants at all.
-///
-/// So `analyze_module` cannot be used to *discover* a caller's cycles: it reads a classification
-/// that the caller has already expressed in how it spells each path.
+/// The qualified spelling is the opt-out, so a module whose impls are all qualified has no
+/// participants.
 #[test]
 fn a_fully_qualified_module_has_no_participants() {
     let m: syn::ItemMod = parse_quote! {
@@ -238,8 +220,7 @@ fn a_lone_referenced_node_is_not_a_cycle() {
     assert!(sorted_nodes(&cyc).is_empty(), "a DAG has no cyclic nodes");
 }
 
-/// Defect 1: `impl<Stmt> Tr for Expr where Stmt: Tr` — the bound targets the impl's OWN type
-/// parameter `Stmt`, which merely shadows the participant of the same name. No edge, no cycle.
+/// A bound on the impl's own type parameter `Stmt`, which shadows a participant, is no edge.
 #[test]
 fn own_type_param_shadowing_a_participant_is_not_an_edge() {
     let m: syn::ItemMod = parse_quote! {
@@ -257,14 +238,12 @@ fn own_type_param_shadowing_a_participant_is_not_an_edge() {
         Vec::<(String, String)>::new(),
         "a bound on the impl's own type parameter is not a graph edge"
     );
-    // And therefore no fabricated cycle either.
     let cyc = cyclic_subgraph(&analyze_module(&m, &parse_quote!(::decycle)));
     let n: Vec<String> = cyc.nodes().map(|n| n.to_string()).collect();
     assert!(n.is_empty(), "no cycle: {n:?}");
 }
 
-/// Defect 1, control: the same shape WITHOUT the shadowing parameter is a real edge — the skip
-/// must key on the impl's own generics, not on the name.
+/// Control: the same shape without the shadowing parameter is an edge.
 #[test]
 fn unshadowed_bound_of_the_same_shape_still_counts() {
     let m: syn::ItemMod = parse_quote! {
@@ -286,7 +265,7 @@ fn unshadowed_bound_of_the_same_shape_still_counts() {
     );
 }
 
-/// Defect 1, sibling promise: a bound targeting `Self` is likewise not represented.
+/// A bound on `Self` is no edge either.
 #[test]
 fn self_bound_is_not_an_edge() {
     let m: syn::ItemMod = parse_quote! {
@@ -300,8 +279,7 @@ fn self_bound_is_not_an_edge() {
     assert_eq!(edges(&m), Vec::<(String, String)>::new());
 }
 
-/// Defect 2: a raw-identifier participant must round-trip without panicking, keeping its raw
-/// spelling in the returned graph.
+/// A raw-identifier participant does not panic and keeps its raw spelling.
 #[test]
 fn raw_ident_participant_does_not_panic() {
     let m: syn::ItemMod = parse_quote! {
@@ -325,17 +303,13 @@ fn raw_ident_participant_does_not_panic() {
             ("r#loop".into(), "Expr".into()),
         ]
     );
-    // The cycle machinery must survive the raw ident too (compose/decompose round-trip).
     let cyc = cyclic_subgraph(&g);
     let mut nodes: Vec<String> = cyc.nodes().map(|n| n.to_string()).collect();
     nodes.sort();
     assert_eq!(nodes, vec!["Expr", "r#loop"]);
 }
 
-/// A caller-built graph may (unlike anything `analyze_module` returns) contain two nodes with
-/// the same name. `cyclic_subgraph` used to key nodes by `Ident::to_string()` on the way out and
-/// back in, conflating them: the cycle's edges were reattached to the LAST same-named node and
-/// the bystander survived into the result. Nodes are now tracked by position.
+/// A caller-built graph may hold two nodes of the same name. `cyclic_subgraph` keeps them apart.
 #[test]
 fn cyclic_subgraph_keeps_same_named_nodes_distinct() {
     use proc_macro2::Span;
@@ -356,13 +330,8 @@ fn cyclic_subgraph_keeps_same_named_nodes_distinct() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Defect 3: a participating container must not swallow the participants nested inside it
-// ---------------------------------------------------------------------------------------------
-
-/// `Expr: Tr` needs `Wrap<Stmt>: Tr`, which needs `Stmt: Tr`, which needs `Wrap<Expr>: Tr`, which
-/// needs `Expr: Tr` — a genuine cycle (E0275 without decycle), and one `#[decycle(structural)]`
-/// breaks. Kept character-for-character identical to the module in
+/// `Expr: Tr` needs `Wrap<Stmt>: Tr`, then `Stmt: Tr`, `Wrap<Expr>: Tr` and `Expr: Tr` again: a
+/// real cycle the structural engine breaks. Keep it identical to the module in
 /// `tests/nested_participant_cycle.rs`, which compiles and runs it.
 fn wrapped_cycle_module() -> syn::ItemMod {
     parse_quote! {
@@ -414,9 +383,7 @@ fn wrapped_cycle_module() -> syn::ItemMod {
     }
 }
 
-/// The head of `Wrap<Stmt>` is a participant, so the bound is an edge to `Wrap` — and that
-/// used to be ALL of it: the nested `Stmt` was dropped, both back-edges with it, and the graph came
-/// out acyclic. Both endpoints are now reported.
+/// `Wrap<Stmt>: Tr` is an edge to the participant `Wrap` and to the nested `Stmt`.
 #[test]
 fn a_participating_container_does_not_swallow_its_nested_participants() {
     let m = wrapped_cycle_module();
@@ -448,9 +415,8 @@ fn a_participating_container_does_not_swallow_its_nested_participants() {
     );
 }
 
-/// The structural engine unrolls this cycle exactly where the graph says it is: both members get a
-/// terminator, `Wrap` (which only forwards its own parameter) none — the module
-/// `tests/nested_participant_cycle.rs` compiles and runs.
+/// The structural engine gives both members a terminator, and none to `Wrap`, which only forwards
+/// its own parameter.
 #[test]
 fn the_structural_run_emits_terminators_for_a_wrapped_cycle() {
     let p: syn::Path = parse_quote!(::decycle);
@@ -465,12 +431,7 @@ fn the_structural_run_emits_terminators_for_a_wrapped_cycle() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Defect 4: a foreign bound target is not an edge to the local type of the same name
-// ---------------------------------------------------------------------------------------------
-
-/// `::other::Stmt` / `crate::other::Stmt` are different items from the module's own `Stmt`. Matching
-/// on the last path segment fabricated a cycle `{Expr, Stmt}` that does not exist.
+/// `::other::Stmt` and `crate::other::Stmt` are not the module's own `Stmt`, so they are no edge.
 #[test]
 fn a_foreign_bound_target_is_not_an_edge_to_the_local_type_of_that_name() {
     let m: syn::ItemMod = parse_quote! {
@@ -497,8 +458,7 @@ fn a_foreign_bound_target_is_not_an_edge_to_the_local_type_of_that_name() {
     assert!(n.is_empty(), "no cycle exists: {n:?}");
 }
 
-/// Control: the bare and the no-op `self::` spellings still name the local participant, and a local
-/// participant nested inside a FOREIGN container is still reached.
+/// Control: bare and `self::` names reach the local participant, also inside a foreign container.
 #[test]
 fn local_spellings_and_foreign_containers_still_reach_the_participant() {
     let m: syn::ItemMod = parse_quote! {
@@ -520,8 +480,7 @@ fn local_spellings_and_foreign_containers_still_reach_the_participant() {
     );
 }
 
-/// `analysis.rs:72` used to `.expect()` on an empty `decycle` path. An empty path names no
-/// crate, so nothing can be routed: the empty graph, not a panic.
+/// An empty `decycle` path routes nothing: the empty graph, not a panic.
 #[test]
 fn empty_decycle_path_yields_empty_graph_not_panic() {
     let m: syn::ItemMod = parse_quote! {
@@ -540,8 +499,7 @@ fn empty_decycle_path_yields_empty_graph_not_panic() {
     assert_eq!(g.nodes().count(), 0);
 }
 
-/// A self type spelled by a path names the item itself: like a path-spelled trait, it is no node of
-/// the module's graph, which stays the engines' own participant set. `self::` is the bare name.
+/// A self type spelled by a path is no node. `self::` counts as the bare name.
 #[test]
 fn self_types_are_read_by_their_bare_name() {
     let m: syn::ItemMod = parse_quote! {
@@ -562,8 +520,8 @@ fn self_types_are_read_by_their_bare_name() {
     assert_eq!(sorted_nodes(&cyclic_subgraph(&g)), vec!["Expr", "Term"]);
 }
 
-/// Without a graph, an impl of a path-spelled self type beside a member of the same name is no
-/// member: the structural engine re-emits it as written, next to the member's generated impls.
+/// An impl of a path-spelled self type is no member, even beside a member of that name. The
+/// structural engine re-emits it as written.
 #[test]
 fn structural_path_spelled_self_type_is_emitted_as_written() {
     let m: syn::ItemMod = parse_quote! {
@@ -584,8 +542,7 @@ fn structural_path_spelled_self_type_is_emitted_as_written() {
     );
 }
 
-/// The graph is built in a deterministic order (nodes sorted, edges in item order), so two runs over
-/// one module agree to the index.
+/// Two runs over one module give the same graph, to the index.
 #[test]
 fn the_graph_is_the_same_every_time() {
     let m: syn::ItemMod = parse_quote! {
@@ -613,8 +570,8 @@ fn the_graph_is_the_same_every_time() {
     }
 }
 
-/// A leading `::` on one segment (`::Tr`) is a path like any other, the opt-out: an impl of `::Tr`
-/// is no node, and a bound naming `::Tr` no edge.
+/// A leading `::` (`::Tr`) is a path, so it is the opt-out: an impl of `::Tr` is no node, and a
+/// bound on `::Tr` no edge.
 #[test]
 fn a_leading_colon_is_a_path() {
     let m: syn::ItemMod = parse_quote! {

@@ -59,8 +59,8 @@ fn test_circular_coinduction_minimal() {
             name: "beta".to_string(),
             child_b: Some(Box::new(node_b)),
         };
-        // Exact, not `contains`: the recursive part is the `:16` suffix, so a `contains("NodeA:beta")`
-        // assertion passes even when the cycle contributes nothing at all.
+        // Exact, not `contains`: the recursive part is the `:16` suffix, so
+        // `contains("NodeA:beta")` passes even when the cycle adds nothing.
         assert_eq!(node_a2.test_method(), "NodeA:beta:16");
     });
 }
@@ -76,7 +76,7 @@ fn test_circular_coinduction_sizes() {
             count: 5,
             child_a: Some(Box::new(node_a)),
         };
-        // Exact: `count` alone is 5, so `>= 5` held even if the cross-crate cycle never recursed.
+        // Exact: `count` alone is 5, so `>= 5` holds even if the cross-crate cycle never recurses.
         assert_eq!(node_b.local_method(), 18);
     });
 }

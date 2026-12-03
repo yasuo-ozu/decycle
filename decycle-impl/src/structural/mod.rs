@@ -1,24 +1,12 @@
-//! The **structural unroll** algorithm (`#[decycle(structural)]`): break infinite trait-obligation
-//! cycles by giving each cyclic type a `#[repr(transparent)]` terminator `__XxxTerm` that carries the
-//! trait impl (body via the trait-def-inside-body pattern) and layout-casting the natural type's
-//! delegating impl to it. Emits no runtime machinery — a simpler sibling of the `ranked` engine.
+//! The structural engine (`#[decycle(structural)]`). It breaks a trait-obligation cycle by giving
+//! each cycle member a `#[repr(transparent)]` terminator `__XxxTerm`. The terminator carries the
+//! trait impl, and the natural type's impl layout-casts to it. It emits no runtime machinery.
 //!
-//! Unlike the ranked engine it does NOT scan every impl: only impls of the traits annotated
-//! `#[decycle]` in the module participate (`collect_decycle_traits`), matching the ranked convention.
+//! Only impls of traits marked `#[decycle]` in the module take part, as in the ranked engine.
 //!
-//! Scope: trait methods with no growing type arguments. A method whose generic argument grows per
-//! level (the `Dup`/stream-tower case) is not a scope limit of *this* engine — no engine can break it,
-//! since the growth is in the monomorphisation rather than the obligation — and `crate::growth` now
-//! rejects it up-front for both. Handles associated fns + every `self`-receiver shape, method generics,
-//! APIT, associated items, multiple traits per cycle, and multiroot SCCs; emits a forwarding assertion
-//! when a wrapped container predicate (`Box<Stmt>: Tr`) is stripped.
-//!
-//! Method generics are supported *except* when a bound mentions `Self` (`fn apply<F: Fn(&Self)>`):
-//! this engine emits the method twice, once with `Self` = the terminator and once with `Self` = the
-//! natural type, and one caller-supplied `F` cannot satisfy both. Such a bound is rejected with an
-//! explanation pointing at `fn(&Self)` / `&dyn Fn(&Self)`, which the layout cast CAN carry across.
-//! An impl is free to spell any `Self` position with the concrete self type (`&A` for a declared
-//! `&Self`); the signature is canonicalized against the trait's declaration before codegen.
+//! A method bound that mentions `Self` (`fn apply<F: Fn(&Self)>`) is rejected. The method is
+//! emitted twice, once per `Self`, and one caller-supplied `F` cannot satisfy both. The error
+//! points at `fn(&Self)` or `&dyn Fn(&Self)`, which the layout cast can carry.
 
 use proc_macro2::{Span, TokenStream};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -36,7 +24,6 @@ mod rho;
 #[cfg(test)]
 mod tests;
 
-// The bare-name rule a participant is read by, shared with the ranked engine.
 use crate::names::bare_ident;
 
 pub(crate) use analyze::*;
@@ -44,24 +31,19 @@ pub(crate) use codegen::*;
 pub(crate) use collect::*;
 pub(crate) use rho::*;
 
-/// Apply the structural `#[decycle(structural)]` transformation to `module`, programmatically —
-/// the no-runtime unroll. `decycle` is the path to the decycle crate (its leading segment names the
-/// crate, used to recognise `#[<crate>::decycle]` on inner items). For macro authors wrapping
-/// `#[decycle(structural)]`; most users should use the attribute.
+/// Apply `#[decycle(structural)]` to `module`, for macro authors. `decycle` is the path to the
+/// decycle crate; its first segment is used to recognise `#[<crate>::decycle]` on inner items.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
     expand_or_fall_back(module, decycle, None)
 }
 
-/// [`process_module`] for a module whose absolute path is `module_path` — the programmatic form of
-/// `#[decycle(structural, module = path)]`.
+/// `process_module` for `#[decycle(structural, module = path)]`.
 ///
-/// `module_path` must be absolute (`crate::..`, `$crate::..` or `::..`), without generic arguments,
-/// and end in the module's own name; anything else aborts (through `proc_macro_error`). The cycle is
-/// solved on the module as written, where only a bare (or `self::`) name is the module's; once it
-/// is, the items re-emitted as written (everything but the impls the unroll replaces) have each bare
-/// or `self::` name of a type or trait declared in the module spelled `<module_path>::X`, so an
-/// `#[announce]` on one of them sees absolute paths only. A check that `module_path` names this
-/// module is emitted into it (an error at the path otherwise).
+/// `module_path` must be absolute (`crate::..`, `$crate::..` or `::..`), have no generic
+/// arguments, and end in the module's name; otherwise this aborts. The cycle is solved on the
+/// module as written. Then each re-emitted item has its bare or `self::` names of module types
+/// and traits spelled `<module_path>::X`, so an `#[announce]` on it sees only absolute paths. A
+/// check that `module_path` names this module is emitted into it.
 pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) -> TokenStream {
     let scope = crate::module_path::ModuleScope::new(module_path, &module);
     expand_or_fall_back(module, decycle, Some(&scope))
@@ -75,7 +57,7 @@ fn expand_or_fall_back(
     match expand(module.clone(), decycle, scope) {
         Ok(ts) => ts,
         Err(e) => {
-            // Re-emit the module verbatim alongside the error so downstream code still sees the defs.
+            // Re-emit the module with the error, so later code still sees its items.
             let err = e.to_compile_error();
             let module = as_written(module, scope);
             quote! { #err #module }
@@ -83,8 +65,7 @@ fn expand_or_fall_back(
     }
 }
 
-/// `module` re-emitted as written: qualified, and with the check of its path, under
-/// `module = path`.
+/// `module` as written. Under `module = path` it is also qualified and gets the path check.
 fn as_written(mut module: ItemMod, scope: Option<&crate::module_path::ModuleScope>) -> TokenStream {
     if let Some(scope) = scope {
         scope.qualify_module(&mut module);
@@ -95,9 +76,8 @@ fn as_written(mut module: ItemMod, scope: Option<&crate::module_path::ModuleScop
     module.to_token_stream()
 }
 
-/// `scope` is the `module = path` of the attribute, when given: the cycle is solved on the module as
-/// written, and every item re-emitted as written is qualified on the way out, after it. See
-/// `crate::module_path`.
+/// `scope` is the attribute's `module = path`, if any. The cycle is solved on the module as
+/// written; re-emitted items are qualified only on output.
 fn expand(
     mut module: ItemMod,
     decycle: &Path,
@@ -113,13 +93,11 @@ fn expand(
         .map(|s| s.ident.clone())
         .ok_or_else(|| syn::Error::new(decycle.span(), "empty decycle path"))?;
 
-    // Before anything else: reject value-level instantiation growth (a cyclic method reborrowing its
-    // own by-value generic parameter). Neither engine can break it, and left alone it surfaces as a
-    // monomorphisation limit naming generated internals. See `crate::growth`.
+    // Reject value-level generic growth first. No engine can break it, and left alone it shows up
+    // as a monomorphisation limit that names generated internals.
     crate::growth::check_value_generic_growth(&module, decycle)?;
 
-    // Per-expansion hygiene nonce, derived from the (pre-mutation) module tokens. Every generated
-    // identifier carries it so nothing the engine emits can collide with a user identifier.
+    // Hash the module before any change, so the nonce is stable.
     let nonce = make_nonce(&module.to_token_stream());
 
     let brace_items = match &mut module.content {
@@ -132,14 +110,11 @@ fn expand(
         }
     };
 
-    // Only impls of traits annotated `#[decycle]` in this module participate — collect their idents
-    // and strip the `#[decycle]` attrs from the trait/use items. A marked trait alias or glob
-    // `use`, and a `#[decycle]` in a nested module, are rejected as the ranked engine rejects them.
+    // A `#[decycle]` in a nested module is rejected, as in the ranked engine.
     let decycle_traits = collect_decycle_traits(brace_items, &decycle_crate);
     if brace_items.iter().any(|item| matches!(item, Item::Mod(_))) {
-        // On that abort the module is emitted as the ranked engine leaves it: its own markers
-        // taken, a nested module as written (which then expands on its own), not the caller's
-        // fallback.
+        // If that aborts, emit the module with its markers taken and nested modules as written,
+        // not the caller's fallback.
         proc_macro_error::set_dummy(as_written(module.clone(), scope));
         for item in module.content.iter().flat_map(|(_, items)| items) {
             if let Item::Mod(nested) = item {
@@ -155,40 +130,30 @@ fn expand(
 
     let mut items = brace_items.clone();
 
-    // No `#[decycle]`-annotated trait/use → no cyclic participants. Re-emit the module unchanged (its
-    // inner `#[decycle]` attrs were already stripped in place): the impls are valid Rust on their own,
-    // so a `structural` annotation on a module with nothing to unroll is a silent no-op, not an error.
-    // (The ranked engine instead REQUIRES an annotated cycle and rejects this — `NO_DECYCLE_TRAITS_MSG`.)
+    // Nothing to unroll is a silent no-op, not an error (unlike the ranked engine). The markers
+    // are already stripped, and the impls are valid Rust on their own.
     if decycle_traits.is_empty() {
         return Ok(as_written(module, scope));
     }
 
     let mut model = Model::collect(&items, nonce)?;
     let sccs = model.cyclic_sccs(&decycle_traits);
-    // Annotated traits present but they form no cycle — the same silent no-op pass-through.
     if sccs.is_empty() {
         return Ok(as_written(module, scope));
     }
 
-    // The impls of one cycle share their non-cyclic premises. A member's generated terminator impl
-    // reaches the impls its cyclic bounds name through the public trait, which their natural impls
-    // discharge — and those demand their OWN leaf premises, which the member's `where`-clause need
-    // not state (a generated helper type's `Leaf: Parse<A>`, members written with different leaf
-    // bounds, or the impl of another trait in a cycle that alternates between traits). Plain Rust
-    // proves those through the cyclic bound itself; the unroll strips that bound, so the member needs
-    // them in its own environment. Scoped to the members of the cycle: an impl outside every cycle,
-    // and a disjoint cycle, acquire nothing. Adding them does not change what a natural impl requires
-    // in effect — the stripped cyclic bound required them already, transitively, at the instantiation
-    // the bound names, which is the one the premises are mapped to (see `share_cycle_premises`; the
-    // by-name pass kept beside it can over-state that, where two impls of one trait name different
-    // things alike).
+    // The impls of one cycle share their non-cyclic premises. A terminator impl reaches the other
+    // members through their natural impls, which need their own leaf premises. Plain Rust proves
+    // those through the cyclic bound, but the unroll strips that bound, so the member must state
+    // them itself. This does not change what a natural impl requires in effect: the stripped bound
+    // already required them. Impls outside the cycle get nothing.
     if share_cycle_premises(brace_items, &sccs, &model) {
         items = brace_items.clone();
         model = Model::collect(&items, nonce)?;
     }
 
     let mut replaced_impls: HashSet<(String, String)> = HashSet::new();
-    // Ordered, so the terminators below are emitted in a stable order.
+    // Ordered, so terminators are emitted in a stable order.
     let mut cycle_adts: BTreeSet<String> = BTreeSet::new();
     for scc in &sccs {
         for (ty, tr) in &scc.pairs {
@@ -199,15 +164,13 @@ fn expand(
 
     let mut out = TokenStream::new();
 
-    // The one layout-cast helper. `a` is placed in `ManuallyDrop` and never moved again, so the
-    // bitwise `transmute_copy` result is the only owner: moving `a` into a `forget` *after* the copy
-    // (the previous shape) retagged any `Box`/`&mut` inside it and invalidated the copy's tags —
-    // Stacked-Borrows UB for every by-value `Self` shape containing a `Box`. Reading through a shared
-    // `&ManuallyDrop<A>` performs no such retag, so the returned value's provenance stays valid.
-    // Defense-in-depth: `transmute_copy` reads `size_of::<__B>()` bytes from a `&__A` without any
-    // compile-time size check, so a (hypothetical future) codegen bug producing a size mismatch would
-    // be silent UB. `#Guard::<A,B>::OK` is a post-monomorphization `assert!` (MSRV-safe — inline
-    // `const{}` is 1.79) that turns any such mismatch into a compile error at zero runtime cost.
+    // The layout-cast helper. `a` goes into `ManuallyDrop` and is never moved again, so the
+    // `transmute_copy` result is its only owner. Moving `a` after the copy (e.g. into `forget`)
+    // would retag any `Box` or `&mut` inside it and invalidate the copy: Stacked-Borrows UB.
+    // Reading through a shared `&ManuallyDrop<A>` does no retag.
+    // `transmute_copy` does not check sizes, so `#guard::<A, B>::OK` asserts them after
+    // monomorphization. A size mismatch is then a compile error. It is an associated const
+    // because inline `const {}` needs Rust 1.79, above the MSRV.
     let cast = cast_ident(nonce);
     let guard = sizeguard_ident(nonce);
     out.extend(quote! {
@@ -229,8 +192,8 @@ fn expand(
         }
     });
 
-    // Re-emit every item (the `__MTerm` is `#[repr(transparent)]`, so the natural types need no repr
-    // change), skipping impls that are replaced by generated ones.
+    // Re-emit every item except the replaced impls. The terminator is `#[repr(transparent)]`, so
+    // the natural types need no repr change.
     for it in &items {
         if let Item::Impl(im) = it {
             if let (Some(key), Some(self_id)) = (impl_trait_key(im), impl_self_ident(im)) {
@@ -242,8 +205,7 @@ fn expand(
         out.extend(qualify(it).to_token_stream());
     }
 
-    // One terminator per unique cycle member (deduped across SCCs, so a type cyclic under several
-    // traits gets a single `__MTerm`).
+    // One terminator per cycle member, even if it is cyclic under several traits.
     for m in &cycle_adts {
         let adt = model
             .adts
@@ -252,12 +214,10 @@ fn expand(
         out.extend(make_term_item(adt, model.nonce));
     }
 
-    // Generated impls, per cyclic SCC.
     for scc in &sccs {
         out.extend(codegen_scc(&model, scc)?);
     }
 
-    // `module = path`: checked against the module, in the module (`ModuleScope::path_check`).
     if let Some(scope) = scope {
         out.extend(scope.path_check());
     }
@@ -275,27 +235,21 @@ fn expand(
     })
 }
 
-/// Give the impls of each cycle (`sccs`) the premises of the impls their cyclic bounds reach, in
-/// place; whether any impl changed. See `expand`.
+/// Give each cycle's impls the premises of the impls their cyclic bounds reach, in place.
+/// Returns whether any impl changed.
 ///
-/// A premise is one of the `where`-predicates (or inline parameter bounds) `reduce_generics` keeps on
-/// the generated impls: one carrying no bound that is an edge of the same cycle (a bound `X: Tr`
-/// where `X` names a member `M` with `(M, Tr)` in the SCC). Both passes of [`crate::premise_flow`],
-/// scoped to the members of one cycle:
+/// A premise is a predicate with no bound that is an edge of the same cycle. Two passes of
+/// `crate::premise_flow` run per cycle:
 ///
-/// - **along the bounds, across traits**: an impl receives the premises of every impl its cyclic
-///   bounds reach, transitively and whatever their trait, with the reached impl's generic
-///   parameters mapped through the bound (`Term: Size<T>` reaching
-///   `impl<U> Size<U> for Term where U: Clone` gives `T: Clone`). A premise with no counterpart (a
-///   parameter the bound does not fix) is skipped. Computed on the impls as written, before the
-///   second pass adds anything.
-/// - **by name, per trait** (as before): the impls of one trait in the cycle take the union of each
-///   other's premises: a predicate is only injected into an impl that declares every generic
-///   parameter it names, a `Self`-mentioning one is never shared, and an HRTB binder is renamed
-///   apart from the receiver's lifetimes. It adds nothing the first pass gives when the parameters
-///   correspond by name, and it still covers a bound the first pass cannot match.
+/// - Along the bounds, across traits: an impl gets the premises of every impl its cyclic bounds
+///   reach, with parameters mapped through the bound. `Term: Size<T>` reaching
+///   `impl<U> Size<U> for Term where U: Clone` gives `T: Clone`. A premise with no mapping is
+///   skipped.
+/// - By name, per trait: impls of one trait take the union of each other's premises. A predicate
+///   goes only into an impl that declares all its parameters. A `Self`-mentioning one is never
+///   shared. This covers bounds the first pass cannot match.
 ///
-/// The cycles have no impl in common, so each one is shared on its own.
+/// Cycles share no impl, so each is handled on its own.
 fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool {
     let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
     let in_scc = |im: &ItemImpl, scc: &Scc| {
@@ -347,9 +301,9 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
     changed
 }
 
-/// The bounds of `im` that are edges of `scc`, for [`crate::premise_flow`]: one per member a bound
-/// names (`Box<Term<S>>: Size<T>` is the edge to `Term<S>`), with the impls of `impls` (the cycle's)
-/// that may discharge it.
+/// The bounds of `im` that are edges of `scc`, one per member a bound names
+/// (`Box<Term<S>>: Size<T>` is the edge to `Term<S>`). Each comes with the cycle impls that may
+/// discharge it.
 fn cycle_edges(
     im: &ItemImpl,
     impls: &[&ItemImpl],
@@ -385,8 +339,7 @@ fn cycle_edges(
     out
 }
 
-/// Does `pred` (on `im`) carry a bound that is an edge of `scc` — the bounds `reduce_generics`
-/// strips from the generated impls?
+/// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these.
 fn is_cycle_edge(
     im: &ItemImpl,
     pred: &WherePredicate,
@@ -403,9 +356,7 @@ fn is_cycle_edge(
     })
 }
 
-/// Collect the idents of traits annotated `#[decycle]` (either a `#[decycle] trait Foo` or a
-/// `#[decycle] use path::Foo`) and strip the `#[decycle]` attributes from those items
-/// ([`crate::markers::take_marked`], which rejects a marked trait alias or glob `use`).
+/// Collect the traits marked `#[decycle]` (on a `trait` or a `use`) and strip the markers.
 fn collect_decycle_traits(items: &mut [Item], decycle_crate: &Ident) -> HashSet<String> {
     let mut traits = HashSet::new();
     for marked in crate::markers::take_marked(items, decycle_crate) {
@@ -415,10 +366,7 @@ fn collect_decycle_traits(items: &mut [Item], decycle_crate: &Ident) -> HashSet<
             }
             crate::markers::Marked::Use(u, names) => {
                 traits.extend(names.iter().map(|i| i.to_string()));
-                // This engine reads no trait through the `use`: its name is all it takes, and the
-                // module's impls spell the trait by it. Nothing else may name the import (a
-                // stand-in that is only the real trait's copy, reached under a rename), so it
-                // would be reported unused.
+                // This engine only needs the trait's name. The import itself may go unused.
                 u.attrs.push(parse_quote!(#[allow(unused_imports)]));
             }
         }

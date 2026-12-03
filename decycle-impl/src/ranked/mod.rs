@@ -1,5 +1,5 @@
-//! The default **ranked** engine's programmatic API. Most users want the `#[decycle]` attribute;
-//! these entry points are for macro authors and tooling built on decycle.
+//! The default ranked engine's programmatic API. Most users want the `#[decycle]` attribute.
+//! These entry points are for macro authors and tooling built on decycle.
 
 pub mod finalize;
 pub(crate) mod helper;

@@ -1,22 +1,21 @@
 //! `#[decycle(module = path)]`: the module's own absolute path.
 //!
-//! The cycle is solved on the module as written, where only a bare (or `self::`) name is the
-//! module's: a bound spelled by a path (`crate::m::Term: Eval`) is the opt-out, as without `module`
-//! (see `ui/module_absolute_bound*.rs`). Once it is solved, the items re-emitted as written have each
-//! bare or `self::` name of a type or trait declared in the module spelled `<module>::X`, so an
-//! `#[announce]` on one of them (which requires absolute paths) accepts its bare fields, and keep the
-//! absolute paths written in them. A path that is not the module's is an error at the argument
-//! (`ui/module_wrong_path.rs`, `ui/module_missing_path.rs`).
+//! The cycle is solved on the module as written, where only a bare or `self::` name is the
+//! module's. A bound spelled by a path (`crate::m::Term: Eval`) is the opt-out, as without `module`
+//! (see `ui/module_absolute_bound*.rs`). In the re-emitted items, each bare or `self::` name of a
+//! module type or trait becomes `<module>::X`, so `#[announce]` (which needs absolute paths)
+//! accepts bare fields. Absolute paths written in them stay as they are. A path that is not the
+//! module's is an error (`ui/module_wrong_path.rs`, `ui/module_missing_path.rs`).
 //!
-//! Every scenario is instantiated under both engines; the module paths are spelled out at each
-//! instantiation, since they are what is being tested.
+//! Each scenario runs under both engines. The module paths are written out at each use, since
+//! they are what is tested.
 
 #![allow(dead_code)]
 
 // Makes `::module_path_test::..` name this crate, for the leading-`::` form of `module`.
 extern crate self as module_path_test;
 
-// ---- the cycle of the issue ----
+// ---- the basic cycle ----
 
 macro_rules! eval_cycle {
     ($m:ident [$($engine:ident)?] Expr: [$($expr_header:tt)*] Term: [$($term_header:tt)*]) => {
@@ -65,8 +64,8 @@ eval_cycle!(structural_bare [structural]
     Expr: [Eval for Expr where Term: Eval]
     Term: [Eval for Term where Expr: Eval]);
 
-// The leading-`::` form, through `extern crate self` (a macro of its own: `eval_cycle!` writes
-// `module = crate::..`).
+// The leading-`::` form, through `extern crate self`. It needs its own macro, because
+// `eval_cycle!` writes `module = crate::..`.
 macro_rules! leading_colon_cycle {
     ($m:ident [$($engine:ident)?]) => {
         #[decycle::decycle($($engine,)? module = ::module_path_test::$m)]
@@ -323,8 +322,8 @@ macro_rules! shadowing {
             pub struct Holder<Term>(pub Term, pub Option<Box<Expr>>);
 
             // `Expr` is the parameter here, and `crate::..::Expr` the enum. The absolute path is
-            // left as written (an opt-out premise on the enum, not an edge), so the bound stays on
-            // the enum, and `Holder<u8>` needs no `u8: Eval`.
+            // left as written (an opt-out premise, not an edge), so `Holder<u8>` needs no
+            // `u8: Eval`.
             impl<Expr: Copy> Holder<Expr>
             where
                 crate::$m::Expr: Eval,

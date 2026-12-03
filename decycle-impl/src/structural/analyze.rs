@@ -1,16 +1,15 @@
-//! Analysis: an obligation graph over `(type, trait)` PAIRS → cyclic SCCs. Keying on pairs (not just
-//! types) is what lets a **cross-trait** cycle — `impl Eval for Expr where Expr: Size` +
-//! `impl Size for Expr where Expr: Eval` — be recognised: the nodes `(Expr, Eval)` and `(Expr, Size)`
-//! form one SCC even though no single trait's sub-graph is cyclic.
+//! Analysis: build an obligation graph over `(type, trait)` pairs and find its cyclic SCCs.
+//! Nodes are pairs, not types, so a cross-trait cycle is found. For example,
+//! `impl Eval for Expr where Expr: Size` and `impl Size for Expr where Expr: Eval` form one SCC,
+//! though neither trait alone has a cycle.
 
 use super::*;
 
 /// A `(type_ident, trait_key)` node in the obligation graph.
 pub(crate) type Pair = (String, String);
 
-/// A recursion cycle: an SCC of the obligation graph, i.e. a set of mutually-cyclic `(type, trait)`
-/// pairs. Each distinct *type* in it gets one `#[repr(transparent)]` terminator; each *pair* gets a
-/// terminator+natural trait impl.
+/// A recursion cycle: an SCC of `(type, trait)` pairs. Each distinct type gets one
+/// `#[repr(transparent)]` terminator. Each pair gets a terminator impl and a natural impl.
 pub(crate) struct Scc {
     pub pairs: Vec<Pair>,
 }
@@ -19,17 +18,16 @@ impl Scc {
     pub fn contains(&self, ty: &str, tr: &str) -> bool {
         self.pairs.iter().any(|(t, k)| t == ty && k == tr)
     }
-    /// The distinct cycle-member type idents (each gets one terminator).
     pub fn types(&self) -> HashSet<String> {
         self.pairs.iter().map(|(t, _)| t.clone()).collect()
     }
 }
 
 impl Model {
-    /// Every cyclic SCC over the `#[decycle]`-annotated traits (`allowed_traits`, keyed by the bare
-    /// name, `collect::trait_key`): the components of the graph over `(type, trait)` pairs that lie
-    /// on a cycle (more than one pair, or a lone self-looping pair), each pair-sorted, in the order
-    /// of their smallest pair. Impls of other traits are left untouched.
+    /// Every cyclic SCC over the `#[decycle]` traits in `allowed_traits` (keyed by bare name).
+    /// A component is cyclic if it has more than one pair or one self-looping pair. Pairs are
+    /// sorted inside each SCC, and SCCs come in the order of their smallest pair. Impls of other
+    /// traits are ignored.
     pub fn cyclic_sccs(&self, allowed_traits: &HashSet<String>) -> Vec<Scc> {
         let adt_names: HashSet<String> = self.adts.keys().cloned().collect();
         let participating = || {
@@ -38,7 +36,6 @@ impl Model {
                 .filter(move |im| allowed_traits.contains(&im.trait_key))
         };
         let pair = |im: &ImplBlock| -> Pair { (im.self_ident.to_string(), im.trait_key.clone()) };
-        // node: (self type, trait) for every impl of an allowed trait
         let nodes: Vec<Pair> = participating()
             .map(pair)
             .collect::<BTreeSet<Pair>>()
@@ -50,8 +47,8 @@ impl Model {
         for im in participating() {
             let src = position(&pair(im)).expect("every participating impl is a node");
             for pt in crate::names::type_predicates(&im.item.generics) {
-                // Resolve `Self` to the impl's self type so `where Self: Tr` forms a real cycle
-                // edge — `Self` never matches a local ADT ident on its own.
+                // Resolve `Self` to the self type. `Self` alone never matches a local ADT, so
+                // `where Self: Tr` would otherwise form no edge.
                 let bounded = subst_self(&pt.bounded_ty, &im.item.self_ty);
                 let refs = local_refs(&bounded, &adt_names);
                 for bound in &pt.bounds {
@@ -80,13 +77,11 @@ impl Model {
     }
 }
 
-/// Local ADT idents appearing anywhere in `ty` (peeling references/containers/tuples), outermost
-/// first, without repeats.
+/// Local ADT idents anywhere in `ty`, outermost first, without repeats.
 ///
-/// A local ADT is named by its bare (or `self::`-qualified) name, as in the ranked engine: a path
-/// the module writes (`crate::m::Stmt`, `super::Stmt`) names the item itself, the opt-out, and is no
-/// edge of the cycle. The arguments of any path are still visited, so `crate::other::Wrap<Stmt>`
-/// names `Stmt`. See [`crate::names::BareNamed`].
+/// Only a bare (or `self::`) name counts. A qualified path (`crate::m::Stmt`, `super::Stmt`) is
+/// the opt-out and forms no edge. Path arguments are still visited, so `crate::other::Wrap<Stmt>`
+/// names `Stmt`.
 pub(crate) fn local_refs(ty: &Type, adt_names: &HashSet<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for tp in local_ref_paths(ty, adt_names) {
@@ -98,8 +93,7 @@ pub(crate) fn local_refs(ty: &Type, adt_names: &HashSet<String>) -> Vec<String> 
     out
 }
 
-/// The occurrences of local ADTs in `ty`, as [`local_refs`] finds them: each path naming one, with
-/// its arguments (`Term<S>` in `Box<Term<S>>`).
+/// Like `local_refs`, but returns each path with its arguments (`Term<S>` in `Box<Term<S>>`).
 pub(crate) fn local_ref_paths(ty: &Type, adt_names: &HashSet<String>) -> Vec<syn::TypePath> {
     crate::names::bare_named_in(ty, &|i| adt_names.contains(&i.to_string()))
         .into_iter()

@@ -1,11 +1,10 @@
 //! The ranked engine peels a wrapped cyclic bound to the cycle members inside it, and gives the
-//! wrapper's other type arguments no bound: which of them the wrapper's impl constrains is up to
-//! that impl, which decycle does not see. Each module below bounds a wrapper whose impl asks for
-//! the trait on the member only, so each bound holds by that impl. They failed to compile when the
-//! peel read every type argument as a premise on the trait (`u8: Loop`, `String: Loop`,
-//! `PhantomData<T>: Loop`).
+//! wrapper's other type arguments no bound. What the wrapper's impl asks of them is up to that
+//! impl, which decycle does not see. Each module below bounds a wrapper whose impl asks for the
+//! trait on the member only. Reading every type argument as a premise (`u8: Loop`,
+//! `String: Loop`, `PhantomData<T>: Loop`) would not compile.
 //!
-//! The bodies call through the wrapper by the trait's path: inside a ranked body the bare name of a
+//! The bodies call through the wrapper by the trait's path: in a ranked body the bare name of a
 //! `#[decycle]` trait reaches only the cycle members.
 
 pub struct Map<K, V>(pub Vec<(K, V)>);
@@ -98,8 +97,8 @@ impl<K, V: map_key::Loop> map_key::Loop for Map<K, V> {
     }
 }
 
-/// A member-free part that mentions the impl's own parameter: reading it as a premise narrowed the
-/// impl to the `T`s with `PhantomData<T>: Loop`, which is none.
+/// A member-free part that mentions the impl's own param. As a premise, it would limit the impl
+/// to the `T`s with `PhantomData<T>: Loop`, which is none.
 #[decycle::decycle]
 pub mod generic_part {
     use core::marker::PhantomData;

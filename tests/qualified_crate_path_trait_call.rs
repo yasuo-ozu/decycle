@@ -1,14 +1,10 @@
-//! Ported from cycling:main tests/mp_qualified_trait_call.rs — a recursive call
-//! spelled through a FULLY-QUALIFIED, crate-rooted qself path
-//! (`<A as crate::Loop>::step(..)`, 3 path segments) must still be recognized and
-//! routed through the ranked engine, exactly like the bare `.step()` /
-//! `Loop::step(..)` spellings.
+//! A recursive call through a fully qualified, crate-rooted qself path
+//! (`<A as crate::Loop>::step(..)`) is routed through the ranked engine, like `.step()` and
+//! `Loop::step(..)`.
 //!
-//! decycle's `legacy_fixes.rs` covers the `self::Loop` qself form (L-M5a) and the
-//! two-segment `Loop::step(..)` value path (L-M5b). This adds the three-segment
-//! `crate::`-rooted qself variant. The trait is declared at the file's own top
-//! level so `crate::Loop` is a valid path from inside the generated shadow module;
-//! it is pulled into the module with `#[decycle] use crate::Loop;`.
+//! `legacy_fixes.rs` covers the `self::Loop` qself form and the two-segment `Loop::step(..)`
+//! path. The trait is declared at the file's top level, so `crate::Loop` resolves inside the
+//! generated shadow module. It enters the module with `#[decycle] use crate::Loop;`.
 
 use decycle::decycle;
 

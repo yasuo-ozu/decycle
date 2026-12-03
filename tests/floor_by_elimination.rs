@@ -1,15 +1,13 @@
-//! The spellings that pin the rank of a call the floor used to take by elimination.
+//! Spellings that fix the rank of a call that the floor would otherwise take by elimination.
 //!
-//! `self.base()` in an impl of another trait with no `Self: Base` bound, and a method call
-//! through an impl of the module whose step impl cannot apply (a pair impl with a part implemented
-//! outside the module), leave the rank to inference with only the floors left. The floor was then
-//! selected by elimination (on the next-generation trait solver for the first case, on every solver
-//! for the second) and the call panicked at run time. Each floor now has a decoy twin, so such a
-//! call is `E0283` (`tests/ui/ranked_floor_by_elimination*.rs`). The spellings below pin the rank
-//! and must keep compiling and running past the floor, on every solver: a `Self: Base` bound, a
-//! supertrait (`trait Eval: Base`), and the call by path, through the public trait. (For the pair,
-//! the public trait's impl needs every part implemented in the module, or the pair impl outside it:
-//! with the pair impl in the module and a part implemented outside, the call by path is `E0277`.)
+//! Two calls leave the rank to inference with only the floors left: `self.base()` in an impl of
+//! another trait with no `Self: Base` bound, and a method call through a module impl whose step
+//! impl cannot apply. Each floor has a decoy twin, so such a call is E0283
+//! (`tests/ui/ranked_floor_by_elimination*.rs`), not a run-time panic. The spellings below fix the
+//! rank and must compile and run past the floor on every solver: a `Self: Base` bound, a
+//! supertrait (`trait Eval: Base`), and a call by path through the public trait. For a pair, the
+//! call by path needs every part implemented in the module, or the pair impl outside it. With the
+//! pair impl in the module and a part implemented outside, the call by path is E0277.
 
 #![allow(dead_code)]
 
@@ -159,9 +157,9 @@ pub mod other {
     pub struct Leaf;
 }
 
-/// A pair impl in the module, called by path (`<(B, Leaf) as crate::tuple_in::Loop>::step`) and
-/// so through the public trait, whose pair impl needs every part's ranked impl: the foreign part's
-/// impl is in the module too, bare through a `use`.
+/// A pair impl in the module, called by path (`<(B, Leaf) as crate::tuple_in::Loop>::step`), so
+/// through the public trait. The pair impl needs a ranked impl for each part, so the foreign
+/// part's impl is in the module too, named bare through a `use`.
 #[decycle::decycle]
 pub mod tuple_in {
     use crate::other::Leaf;

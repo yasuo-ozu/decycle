@@ -306,8 +306,8 @@ macro_rules! generic {
                 }
             }
 
-            // `T: Eval` implies the `T: Base<u32>` that `Wrap<T>: Base<u32>` needs, and the body calls
-            // the supertrait's method on `Self`, an impl generic over its cyclic parameter.
+            // `T: Eval` implies the `T: Base<u32>` that `Wrap<T>: Base<u32>` needs. The body
+            // calls the supertrait's method on `Self`, in an impl generic over its cyclic param.
             impl<T> Eval for Wrap<T>
             where
                 T: Eval,

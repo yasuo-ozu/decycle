@@ -1,10 +1,9 @@
-//! The value-generic growth check reads an impl's self type as the engines do: a qualified-self
-//! type (`impl Eval for <Q as P>::Out`) is no cycle member, even where its last segment spells one
-//! (`Out`), so the check leaves its methods alone. Its method below reborrows its by-value parameter
-//! into the cycle's method, which the check rejects in a member's impl; it used to be rejected here
-//! too, by the member `Out` it names nothing of. The instantiations stop at `&mut S`: the members
-//! take theirs by value. (The ranked engine takes the impl over with the cycle's, so it states the
-//! `B: Eval` it calls through.)
+//! The value-generic growth check reads an impl's self type as the engines do. A qualified-self
+//! type (`impl Eval for <Q as P>::Out`) is not a cycle member, even if its last segment (`Out`)
+//! names one, so the check skips its methods. Its method below reborrows its by-value param into
+//! the cycle's method, which the check rejects in a member's impl. The instantiations stop at
+//! `&mut S`, since the members take theirs by value. (The ranked engine adopts the impl with the
+//! cycle's, so it states the `B: Eval` it calls through.)
 
 pub trait Src {
     fn tick(&mut self) -> u32;

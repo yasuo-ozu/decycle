@@ -1,7 +1,7 @@
-//! Unit tests of the opt-out cycle check (`opt_out_cycles`) and of its fallback (`quiet`).
+//! Unit tests of the opt-out cycle check (`opt_out_cycles`) and its fallback (`quiet`).
 //!
-//! The check reads the module after peeling; the modules here are written in that shape already
-//! (one predicate per bounded type), which is also the shape of a direct bound.
+//! The check reads the module after peeling. The modules here are already in that shape (one
+//! predicate per bounded type).
 
 use super::{opt_out_cycles, quiet};
 use crate::module_path::ModuleScope;
@@ -261,8 +261,8 @@ fn a_chain_longer_than_recurse_level_reaches_the_floor_first() {
 
 #[test]
 fn an_opt_out_edge_re_enters_at_the_top_rank() {
-    // `C` (1) → `D` (the floor) has no cycle edge left, but `D`'s opt-out premise is kept there and
-    // enters `E` at the top rank again, from which `A` is one cycle edge away.
+    // `C` (1) → `D` (the floor) has no cycle edge left. But `D`'s opt-out premise is kept there
+    // and enters `E` at the top rank, one cycle edge from `A`.
     let module: ItemMod = parse_quote! {
         mod m {
             pub trait Loop {}
@@ -337,8 +337,7 @@ fn the_fallback_drops_the_global_bounds_of_the_routed_traits() {
         }),
         expect(parse_quote! { impl Loop for A where crate::m::C: Clone, B: Other {} }),
     );
-    // A bound that names a generic parameter (or `Self`) is no global predicate: a body relies on
-    // it, and rustc does not prove it where it is written.
+    // A bound naming a generic parameter or `Self` is not global: a body relies on it.
     assert_eq!(
         quieted(parse_quote! {
             impl<'a, T> Loop for Wrap<'a, T> where T: Loop, Wrap<'a, u8>: Loop, Self: Loop, A: Loop {}

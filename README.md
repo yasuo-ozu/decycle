@@ -12,9 +12,8 @@ Attribute macros for resolving circular trait obligations in Rust.
 
 ## Overview
 
-Decycle provides a single attribute macro, **`#[decycle]`**, that rewrites a
-module to break mutually recursive trait bounds. It lets you define types and
-traits with circular dependencies that would otherwise fail to compile.
+Decycle provides one attribute macro, **`#[decycle]`**. It rewrites a module to break mutually
+recursive trait bounds, so types and traits with circular dependencies compile.
 
 ## Quick Start
 
@@ -25,17 +24,16 @@ decycle = "0.8.1"
 
 ### Cargo features
 
-All are on by default; a normal `std` user needs none of these flags.
+All features are on by default. A normal `std` user needs none of these flags.
 
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
-| `std` | on | Drops the re-entry registry, which is a `thread_local!` map. The ranked engine then requires `support_infinite_cycle = false`; asking for unbounded re-entry without `std` is a compile error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The structural engine is unaffected — it emits no runtime machinery at all. |
-| `api` | on | Drops the programmatic surface (`decycle::{ranked, structural}`, the engines' entry points for macro authors). This is what keeps `decycle-impl` out of your *target* graph, and is therefore required for `no_std`. |
-| `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module expands to. It builds for a core-only target. |
+| `std` | on | Drops the re-entry registry, a `thread_local!` map. The ranked engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The structural engine is not affected. |
+| `api` | on | Drops `decycle::{ranked, structural}`, the engines' entry points for macro authors. `no_std` needs it off. |
+| `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
 
-**`no_std` needs `default-features = false`.** With the defaults on, `api` pulls `decycle-impl`
-(and `proc-macro2`) into the target graph, so a core-only target fails to build. The working
-spelling is:
+**`no_std` needs `default-features = false`.** With the default features, `api` pulls
+`decycle-impl` and `proc-macro2` into the target build, so a core-only target fails to build. Use:
 
 ```toml
 [dependencies]
@@ -44,14 +42,12 @@ decycle = { version = "0.8.1", default-features = false }
 # decycle = { version = "0.8.1", default-features = false, features = ["announce"] }
 ```
 
-Note that turning `api` off does **not** shrink a normal native build: `decycle-macro` depends on
-`decycle-impl` unconditionally, so it is compiled for the host either way. The feature exists to
-keep it off the *target*, which is what makes cross-compiling to a core-only target work.
+Turning `api` off does not make a native build smaller: `decycle-macro` always builds
+`decycle-impl` for the host. The feature only keeps it off the target.
 
 ## Why Decycle?
 
-Without decycle, circular trait obligations cause compilation errors. Here's
-what happens when trying to create a simple calculator parser:
+Without decycle, circular trait obligations fail to compile. Here is a simple calculator parser:
 
 ```rust,compile_fail
 trait Evaluate {
@@ -98,13 +94,13 @@ where
 }
 ```
 
-The `#[decycle]` macro solves this by breaking the circular dependency cycle.
+`#[decycle]` breaks this cycle.
 
 ## Examples
 
 ### Basic Circular Dependencies
 
-This example shows how to break circular trait dependencies using `#[decycle]`:
+Put the cycle in a `#[decycle]` module, and mark the trait with `#[decycle]`:
 
 ```rust
 # use decycle::decycle;
@@ -165,8 +161,8 @@ fn main() {
 
 ### Using `use` to mark traits
 
-You can also annotate `use` items inside the module to use traits defined out of
-the module:
+To use a trait defined outside the module, mark its `use` item with `#[decycle]`. The trait
+itself must also carry `#[decycle]` where it is defined:
 
 ```rust
 # use decycle::decycle;
@@ -190,8 +186,8 @@ mod cycle {
 
 ## Two algorithms
 
-`#[decycle]` on a module selects one of two independent cycle-breaking strategies: the default
-**ranked** engine  or the **structural** unroll — `#[decycle(structural)]`.
+`#[decycle]` on a module uses one of two engines: the default **ranked** engine, or the
+**structural** engine with `#[decycle(structural)]`.
 
 | | `#[decycle]` (ranked) | `#[decycle(structural)]` |
 | --- | --- | --- |
@@ -199,21 +195,19 @@ mod cycle {
 | **Unbounded depth** | only when `support_infinite_cycle = true` | always |
 | Re-entry across **several instantiations** of a generic method | **✓** | ✗ |
 | **`no_std`** | only when `support_infinite_cycle = false` *and* `default-features = false` | **✓** with `default-features = false` |
-| **`#[track_caller]`** on a cyclic method | only when `support_infinite_cycle = false` (the fn-pointer indirection loses the caller location past the floor) | **✓** |
-| Arg mentioning `Self`: **`impl Fn(&Self)`** (APIT) | **✓** — but see the row below | ✗ (use generics) |
-| Generic arg instantiated with an **anonymous type** (closure, `async` block, `-> impl Trait` value) | ✗ in unbounded mode — see the closure note below | **✓** |
+| **`#[track_caller]`** on a cyclic method | only when `support_infinite_cycle = false` | **✓** |
+| Arg mentioning `Self`: **`impl Fn(&Self)`** (APIT) | **✓**, but see the next row | ✗ (use generics) |
+| Generic arg instantiated with an **anonymous type** (closure, `async` block, `-> impl Trait` value) | ✗ when `support_infinite_cycle = true` (see the note below) | **✓** |
 | Arg mentioning `Self`: **`fn(&Self)`** / **`&dyn Fn(&Self)`** | ✗ | **✓** |
 | Non-`#[decycle]` **supertrait** on the trait | **✓** | ✗ |
 | `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types |
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
 | Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | only through the trait's path (`<Stmt as crate::m::Tr>::run(..)`); by the bare name it is an opaque projection | **✓** |
 
-> **Note on closures (ranked engine, unbounded mode only).** With
-> `support_infinite_cycle = true` (the default), instantiating a cyclic method with a closure or
-> `async` block — any `impl Fn(..)` or other generic argument, whether or not it mentions `Self` —
-> is **rejected at runtime** with a panic whose message contains "anonymous type". The rejection is
-> deterministic and fires on the method's first call, however shallow. Named functions work as-is;
-> a non-capturing closure works once coerced to a function pointer:
+> **Note on closures (ranked engine, unbounded mode only).** With `support_infinite_cycle = true`
+> (the default), a cyclic method whose generic argument is a closure or an `async` block panics on
+> its first call. The message contains "anonymous type". Named functions work. A non-capturing
+> closure works once you cast it to a function pointer:
 >
 > ```rust
 > use decycle::decycle;
@@ -244,25 +238,21 @@ mod cycle {
 > # }
 > ```
 >
-> A closure that *captures* cannot be coerced to a `fn` pointer — pass its captures as ordinary
-> arguments instead, or use bounded mode. The restriction does **not** apply with
-> `support_infinite_cycle = false`, which accepts closures unchanged, nor to the structural engine
-> (which rejects `impl Fn(&Self)` for its own, unrelated reason — see the table).
->
+> A capturing closure cannot be cast to a `fn` pointer. Pass its captures as normal arguments, or
+> use `support_infinite_cycle = false`, which accepts closures. The structural engine accepts them
+> too.
 
-## How the algorithms work?
+## How the engines work
 
 <details>
 
 <summary>Ranked traits</summary>
 
-**The idea.** Every trait in the cycle gets a hidden "Ranked" twin carrying one extra type
-parameter, which stands for remaining recursion depth. Your impls are duplicated against that
-parameter, and calls go through the twin at the current depth. Because each rank refers only to
-the rank below it, the obligation is no longer circular — the compiler can solve it.
-
-That chain has to end somewhere; the last rank is the **floor**. What happens there is what
-`support_infinite_cycle` selects, and it is the whole difference between the two modes below.
+**The idea.** Each trait in the cycle gets a hidden "Ranked" twin with one extra type parameter,
+the rank. The rank stands for the remaining recursion depth. Your impls are copied for the ranks,
+and each rank calls only the rank below it. So the obligation is no longer circular, and the
+compiler can solve it. The last rank is the **floor**. `support_infinite_cycle` selects what
+happens there.
 
 Smallest example (two mutually recursive traits):
 
@@ -288,7 +278,7 @@ mod cycle {
 # fn main() {}
 ```
 
-Expected expansion (simplified, with stable names):
+The expansion, simplified:
 
 ```rust
 trait A { fn a(&self) -> usize; }
@@ -345,57 +335,50 @@ mod cycle {
 # fn main() {}
 ```
 
-**Past the floor (`support_infinite_cycle = true`, the default).** The deepest rank does not
-stop. It re-enters the *original* trait impl at full height through a type-erased fn pointer,
-so recursion depth is bounded only by the OS stack, like any recursive-descent code. (A
-genuinely non-terminating cycle therefore overflows the stack rather than being cut off.)
+**Past the floor (`support_infinite_cycle = true`, the default).** The floor calls the original
+trait impl again, at the top rank, through a fn pointer. So recursion depth is limited only by the
+stack, as in any recursive code. The pointers live in a **thread-local** registry: each frame
+registers what its cycle needs before it recurses. This works for any cycle width, at any
+`recurse_level >= 1`. Each instantiation of a generic method gets its own entry.
 
-The pointer lives in a **thread-local** registry. Every inductive frame registers what it and
-its cyclic-bound siblings need before descending — on the same call stack, hence the same
-thread — so each thread's lookups find their own targets, independently, for any cycle width
-at any `recurse_level >= 1`. Generic methods work too: each instantiation gets its own entry.
+**What it costs.** A few thread-local map inserts per frame, and one lookup each time a call
+crosses the floor (once every `recurse_level` levels).
 
-**What it costs.** A few thread-local map inserts per inductive frame, and one lookup per floor
-crossing — that is, once every `recurse_level` levels of real recursion, not once per call.
+**Where it stops instead.** Some shapes cannot be registered. Their floor panics with a clear
+message, which does not affect other cycles or threads:
 
-**Where it stops instead.** A few shapes cannot be registered. Each fails closed with an
-actionable panic that cannot corrupt or poison other cycles or threads:
+- a method instantiated with a **closure** or `async` block (see the note on closures above);
+- a **generic method** reached from a **non-generic** caller, when no frame of that instantiation
+  ran on this thread before the floor. The type argument is chosen inside the caller's body, so no
+  frame can name it ("re-entry fn not registered"). A caller with the same generics works;
+- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`);
+- an impl whose siblings need a side bound that cannot be carried over to it: one naming `Self`, or
+  a trait bound naming a lifetime, a `for<..>` or a const parameter.
 
-- a method instantiated with a **closure** or `async` block (see the closure note under
-  *Two algorithms*);
-- a **generic method** whose floor is reached before any frame of that instantiation ran on
-  this thread, *and* whose instantiation no frame on the way down can name. A cross edge from a
-  caller that declares the same generics is registered from that caller's prologue, so it works;
-  what still fails closed is a generic method reached from a **non-generic** caller, where the
-  type argument is chosen inside the body and nothing in scope can spell it;
-- an impl whose cyclic bound targets a **bare type parameter**
-  (`impl<T: Cb> Ca for Wrap<T>`), or a heterogeneous side-bound cycle whose registering impl
-  does not syntactically cover what a reachable sibling needs. Each impl is given the side
-  bounds of the impls its cyclic bounds reach (whatever their trait, with the generic
-  parameters mapped through the bound), so this is left to side bounds that cannot be carried:
-  one naming `Self`, or a trait bound naming a lifetime, a `for<..>` or a const parameter. Such
-  a cycle is still unbounded through its other impls.
+In the last two cases, the cycle still has no depth limit through its other impls.
 
-**Calls whose rank nothing pins.** In an impl's body, a call of a `#[decycle]` trait's method
-resolves to the ranked twin at the rank the impl's bounds give it. A call on a type the impl has no
-bound for has no such rank — `self.base()` in `impl Eval for Expr` with no `Self: Base` bound — and
-is a compile error, `E0283` ("type annotations needed", on `…BaseRanked…<_>`). Pin it with any of:
+**At the floor (`support_infinite_cycle = false`).** Nothing is emitted for run time; this is the
+zero-cost mode. A call that recurses deeper than `recurse_level` panics with "decycle: cycle limit
+reached".
+
+**Calls whose rank nothing pins.** In an impl body, a call of a `#[decycle]` trait's method goes to
+the ranked twin, at the rank that the impl's bounds give it. A call on a type that the impl has no
+bound for has no rank. For example, `self.base()` in `impl Eval for Expr` without a `Self: Base`
+bound fails with `E0283` ("type annotations needed", on `…BaseRanked…<_>`). Fix it with any of:
 
 - a bound: `impl Eval for Expr where Term: Base, Self: Base`;
 - a supertrait: `trait Eval: Base`, whose ranked twin carries `Base`'s at the same rank;
 - a call by path, through the public trait: `crate::m::Base::base(self)`.
 
-The same holds for a call through an impl of the module whose ranked step cannot apply: a pair impl
-`impl<X: Loop, Y: Loop> Loop for (X, Y)` called as `(B, crate::other::Leaf).step(n)`, with `Leaf`'s
-impl outside the module (a bound `(B, crate::other::Leaf): Loop` is re-targeted at the member `B`,
-so it pins nothing). Call the pair by path, `<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`,
-which needs `Leaf`'s impl in the module too, or the pair impl moved out of it. (Earlier versions
-compiled both shapes, the first only on the next-generation trait solver, and the call then panicked
-at the floor: "re-entry fn not registered", or "cycle limit reached" when bounded.)
+**Bounds on wrapper types.** A bound on a wrapper, such as `(B, crate::other::Leaf): Loop`, becomes
+a bound on the bare cycle members inside it (`B: Loop`). The other parts get no bound, so a body
+that calls `Leaf` itself fails with `E0283`.
 
-**At the floor (`support_infinite_cycle = false`).** No runtime machinery is emitted at all —
-this is the zero-cost mode. Recursion simply stops at the configured `recurse_level`, panicking
-with `unimplemented!` if it is exceeded.
+A call through the wrapper is not pinned either. With a pair impl in the module
+(`impl<X: Loop, Y: Loop> Loop for (X, Y)`) and `Leaf`'s impl outside it,
+`(B, crate::other::Leaf).step(n)` fails with `E0283`. Call the pair by path instead:
+`<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`. This needs `Leaf`'s impl in the module too,
+or the pair impl outside the module.
 
 </details>
 
@@ -403,8 +386,7 @@ with `unimplemented!` if it is exceeded.
 <details>
 <summary> The structural unroll (`#[decycle(structural)]`) </summary>
 
-A second, self-contained algorithm that emits **no runtime machinery** —
-everything is resolved at compile time.
+This engine emits **nothing for run time**. Everything is resolved at compile time.
 
 ```rust
 # use decycle::decycle;
@@ -444,18 +426,15 @@ fn main() {
 ```
 
 **The idea.** Each cycle-member type `Xxx` gets a `#[repr(transparent)]` twin
-`__XxxTerm(pub Xxx)` — same layout, same visibility, but a *different type* as far as the
-trait solver is concerned. The impl moves onto the twin, and the cyclic `where`-bounds are
-stripped from it, which is what breaks the obligation. Your natural type then delegates to the
-twin through a same-layout cast.
+`__XxxTerm(pub Xxx)`. The twin has the same layout and visibility, but it is a *different type* for
+the trait solver. The impl moves to the twin without its cyclic `where` bounds, and that breaks the
+cycle. Your own type then calls the twin through a cast between the two same-layout types.
 
-**Why your code still reads the same.** The method body is not rewritten. It is placed
-verbatim on a private local trait implemented for the *natural* type, so `self`, `Self` and
-constructors mean exactly what they did before. The one bare cyclic bound that remains lives
-there, where it resolves on sight and still pins generics that would otherwise be uninferable.
+**Why your code still reads the same.** The method body is not rewritten. It moves, unchanged, to
+a private local trait implemented for your own type. So `self`, `Self` and constructors mean the
+same as before. The cyclic bound stays on that local impl, where it still helps type inference.
 
-Cross-trait cycles (`Expr: Eval → Expr: Size → Expr: Eval`) are found with a
-`(type, trait)`-pair obligation graph, so they work the same way.
+Cycles across traits (`Expr: Eval → Expr: Size → Expr: Eval`) work the same way.
 
 The expansion of the example above (simplified, real internal names):
 
@@ -513,68 +492,63 @@ mod ast {
 }
 ```
 
-**Supported.** Self-, multi-type, multiroot and **cross-trait** cycles; every receiver
-shape (`&self`, `&mut self`, owned `self`, `self: Box<Self>`); method generics (but a method
-generic whose *bound* mentions `Self`, such as `F: Fn(&Self)`, is rejected — use `fn(&Self)` or
-`&dyn Fn(&Self)`, or the ranked engine);
-argument-position `impl Trait`; destructured parameters; associated types/consts;
-multiple `#[decycle]` traits on one type; `unsafe` traits (emitted as `unsafe impl`);
-any third-party trait brought in with `#[decycle] use` and implemented for your own types;
-and methods taking an already-erased `&mut dyn Trait` argument. When a *wrapped* cyclic bound
-is stripped (e.g. `Box<Stmt>: Tr`) it also emits a compile-time forwarding assertion
-`for<T: Tr> Box<T>: Tr`.
+**Supported:**
 
-**Limitations.** The headline: the layout cast is monomorphic, so a cycle cannot serve **several
-instantiations** of a generic method — that is what the ranked engine's fn-pointer re-entry is for. (An
-unerased `Dup<…>`-style stream tower is out of reach for both engines; erase it to a fixed
-`&mut dyn Trait` and structural handles it fine — `tests/dyn_stream_reentry.rs`.) Return-position
-`impl Trait` and `async fn` are rejected
-up-front in both engines (declare an associated type, or return a boxed type). See
-[Two algorithms](#two-algorithms) for the full per-engine breakdown of what each side can't do.
+- self, multi-type, multi-root and **cross-trait** cycles;
+- every receiver: `&self`, `&mut self`, `self`, `self: Box<Self>`;
+- method generics, but not one whose bound mentions `Self` (`F: Fn(&Self)`). Use `fn(&Self)`,
+  `&dyn Fn(&Self)`, or the ranked engine;
+- argument-position `impl Trait`, destructured parameters, associated types and consts;
+- several `#[decycle]` traits on one type, and `unsafe` traits;
+- a third-party trait brought in with `#[decycle] use` and implemented for your own types;
+- methods that take a `&mut dyn Trait` argument;
+- a wrapped cyclic bound such as `Box<Stmt>: Tr`. Decycle checks at compile time that
+  `Box<T>: Tr` holds for every `T: Tr`.
+
+**Limitations.** The cast works on one concrete type, so a cycle cannot recurse across **several
+instantiations** of a generic method. Use the ranked engine for that. See
+[Two algorithms](#two-algorithms) for the full comparison.
 
 </details>
 
 ### Comparison with `coinduction`
 
-Decycle is often compared with the [coinduction](https://crates.io/crates/coinduction)
-crate (and its [docs.rs](https://docs.rs/coinduction) documentation), which is developed
-to solve the same problem. Coinduction expands all related dependencies into a flat set,
-which removes the dependency loop at the type level and lets mutually recursive bounds
-resolve in one pass.
+The [coinduction](https://crates.io/crates/coinduction) crate
+([docs.rs](https://docs.rs/coinduction)) solves the same problem in another way. It expands all
+related bounds into one flat set, which removes the loop at the type level.
 
 ## Attribute Arguments
 
-- **Module**: 
-  - `#[decycle::decycle(module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
-  - `structural`: use the structural unroll instead of the ranked engine (see [Two algorithms](#two-algorithms)); incompatible with `recurse_level` / `support_infinite_cycle`
-  - `module`: the absolute path of the annotated module (`module = crate::path::to::m`; it may also
-    start with `$crate`, or with `::` through `extern crate self as ..`, takes no generic
-    arguments, and must end in the module's name). The cycle is still solved on the module as
-    written; once it is, the items the engines emit as written (structs, enums, unions, type
-    aliases, traits, fns, consts, statics, and every impl they do not take over) have each bare or
-    `self::` name of a type or trait declared directly in the module spelled `path::X` — so an item
-    inside the module can carry [`#[announce]`](https://docs.rs/announce), which requires absolute
-    paths, with bare fields. Bare names shadowed by a generic parameter, `Self`, other multi-segment
-    paths, fn bodies, macro invocations, nested modules and imported names are left as written.
-    The rewrite is syntactic: a type declared under an inactive `#[cfg]` still counts as declared,
-    and a type declared by a macro invocation does not. The path is checked against the module, so
-    a path that is not this module's (one naming another module, or none) is an error at the
-    argument.
-  - Both engines read a cycle participant only by the name the module gives it, bare (or
-    `self::`-qualified): the trait of an impl, its self type, and the trait and the types of a
-    bound. A trait or a type the module names by a path (`impl crate::m::Eval for X`,
-    `impl super::Eval for X` for a `#[decycle] use super::Eval`, `impl Eval for crate::m::Term`,
-    `where crate::m::Term: Eval`) is the opt-out and is left as written, with or without `module`,
-    so a cycle through it fails to compile: with `structural`, rustc's own overflow (`E0275`); with
-    the ranked engine an `E0275` too, which may name its internal `…Ranked` traits. A wrapped bound
-    with the ranked engine is re-targeted at the bare members inside it, and its other type
-    arguments get no bound (which of them the wrapper's impl constrains is up to that impl), so
-    `(B, crate::m::C): Eval` is the edge `B: Eval` alone, and a body that then calls `C` itself
-    fails to compile (`E0283`: nothing pins the call's rank).
-  - With `module`, the ranked engine reports such a cycle itself, in the module's terms, when it
-    is certain: a bound that names one of the module's own structs, enums or unions by its path
-    (`crate::m::C`, or `super::m::C` resolved against the module path), where `C`'s impl leads back
-    to the impl carrying the bound through impls without generics:
+- **Module**:
+  - `#[decycle::decycle(structural, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+  - `structural`: use the structural engine instead of the ranked one (see
+    [Two algorithms](#two-algorithms)). It cannot be combined with `recurse_level` or
+    `support_infinite_cycle`.
+  - `recurse_level`: the expansion depth (default 10, at least 1). Ranked engine only.
+  - `support_infinite_cycle`: let recursion go past the floor (default `true`). Ranked engine
+    only.
+  - `decycle`: the path to this crate, if it is not `::decycle`.
+  - `module`: the absolute path of the annotated module, such as `module = crate::path::to::m`
+    (`$crate` and `::` through `extern crate self as ..` work too). A path that is not this
+    module's is an error. Once the cycle is solved, each bare or `self::` name of a type or trait
+    declared directly in the module becomes `path::X` in the items emitted as written (types,
+    traits, fns, consts, statics, and the impls the engines do not take over). So an item in the
+    module can carry [`#[announce]`](https://docs.rs/announce), which needs absolute paths, and
+    still use bare names. Fn bodies, macro invocations, nested modules, imported names and names
+    shadowed by a generic parameter are left as written. The rewrite reads syntax only: a type
+    under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
+  - The module must be inline and must not be empty. The ranked engine also needs a `#[decycle]`
+    trait or `use` in it; the structural engine leaves a module without one unchanged.
+- **Naming cycle participants** (both engines):
+  - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
+    applies to the trait and self type of an impl, and to the trait and types of a bound. A trait
+    or type written as another path (`impl crate::m::Eval for X`, `impl super::Eval for X`,
+    `where crate::m::Term: Eval`) is the **opt-out**. It is left as written, so a cycle through it
+    fails with `E0275`, which may name internal `…Ranked` traits. For bounds on wrapper types, see
+    *Bounds on wrapper types* above.
+  - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
+    that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
+    `C`'s impl leads back to the impl with the bound through impls without generics:
 
     ```text
     error: decycle: `crate::m::C` names `C` of this module by its path, so this bound is left as
@@ -583,23 +557,19 @@ resolve in one pass.
              = help: write `C` to make the bound part of the cycle decycle breaks
     ```
 
-    Every such bound is reported, and nothing else: the module is emitted without the bounds that
-    would overflow on their own. A chain through a generic impl (`impl<T> Eval for Wrap<T>`),
-    a type with arguments, an impl under `#[cfg]` or another trait is left to rustc, as is a chain
-    of more bare bounds than `recurse_level`, which reaches the rank floor first and compiles.
-  - `recurse_level`: expansion depth (default 10, must be at least 1)
-  - `support_infinite_cycle`: enables/disable infinite cycle handling (default true)
-  - `decycle`: override the path used to refer to this crate
+    Other chains (through a generic impl, a type with arguments, an impl under `#[cfg]` or another
+    trait) are left to rustc. A chain with more bare bounds than `recurse_level` reaches the floor
+    first and compiles.
 - **Trait** (outside a module):
-  - `#[decycle::decycle(decycle = path)]`: announces the trait with [`#[announce]`](https://docs.rs/announce)
-    (`#[announce(announce = path::announce, allow_std_prelude = true)]`), so that `#[decycle] use` can
-    bring it into a module from any crate. Paths in the trait must be absolute (`crate::..`,
+  - `#[decycle::decycle(decycle = path)]` announces the trait with
+    [`#[announce]`](https://docs.rs/announce)
+    (`#[announce(announce = path::announce, allow_std_prelude = true)]`), so that `#[decycle] use`
+    can bring it into a module from any crate. Paths in the trait must be absolute (`crate::..`,
     `::krate::..`), except std prelude names (`Vec`, `Option`, `Clone`). For announce's own
     options, write `#[decycle::announce::announce(announce = ::decycle::announce, ..)]` instead.
-  - `decycle::check` (optional, on `#[announce]`): rejects at the definition what a module cannot
-    receive (`async fn`, return-position `impl Trait`, defaulted generics); `decycle::check(structural)`
-    allows defaulted generics.
-  - `marker`, `allowed_paths` and `alter_macro_name` were removed in 0.6.
+  - `decycle::check` (optional, an option of `#[announce]`) rejects at the trait definition what a
+    module cannot accept: `async fn`, return-position `impl Trait`, and defaulted generics.
+    `decycle::check(structural)` allows defaulted generics.
 
 ## Contributing
 

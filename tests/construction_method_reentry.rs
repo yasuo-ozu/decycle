@@ -1,13 +1,9 @@
-//! Ported from cycling:main tests/d2_construction.rs — a *construction*-style
-//! participating trait method with NO `self` receiver, driven UNBOUNDED past the
-//! floor through associated-fn call paths (`A::build(..)` / `<A as Build>::build(..)`).
+//! A trait method with no `self` receiver, driven unbounded past the floor through associated-fn
+//! paths (`A::build(..)` / `<A as Build>::build(..)`).
 //!
-//! decycle's `advanced_cycles.rs` exercises receiver-less methods (`build`,
-//! `create`, `make`) but only SHALLOWLY (called once, never past the floor). The
-//! interesting case is a receiver-less method whose re-entry fn has no `self`
-//! first parameter yet must still register-before-descend and re-enter at full
-//! height. Here `build` recurses across a two-type cycle with no receiver, adding
-//! a constant each hop, so a correct unbounded descent returns `n`.
+//! `advanced_cycles.rs` calls receiver-less methods only once, never past the floor. Here the
+//! re-entry fn has no `self` param but must still register before it descends, and re-enter.
+//! `build` adds 1 on each hop of a two-type cycle, so a correct descent returns `n`.
 
 use decycle::decycle;
 

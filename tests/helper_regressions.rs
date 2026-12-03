@@ -3,11 +3,9 @@
 
 use decycle::decycle;
 
-// The rank argument's slot is computed from the trait DECLARATION (lifetimes first), but a use
-// site may elide its lifetime arguments — and in expression position it almost always does.
-// Inserting at the declaration index then either panicked the macro outright
-// ("Punctuated::insert: index out of range", no span, on legal code) or, with some args present,
-// silently put the user's type in the rank slot.
+// The rank argument's slot comes from the trait declaration (lifetimes first), but a use site may
+// elide its lifetime arguments, as expression paths almost always do. Inserting at the
+// declaration index would panic the macro or put the user's type in the rank slot.
 #[decycle]
 mod lifetime_trait {
     #[decycle]
@@ -50,8 +48,8 @@ fn elided_lifetime_bare_and_qself_calls() {
     );
 }
 
-// A destructured parameter is rebound to a generated ident. Unsuffixed, it collided with a user
-// parameter of that literal name (E0415, "bound more than once").
+// A destructured param is rebound to a generated ident, which must not clash with a user param
+// of that name (E0415).
 #[decycle]
 mod arg_name_collision {
     #[decycle]

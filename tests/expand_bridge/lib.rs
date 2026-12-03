@@ -10,12 +10,11 @@ use proc_macro::TokenStream;
 use proc_macro_error::proc_macro_error;
 use syn::{parse_macro_input, parse_quote, ItemMod};
 
-/// Expand the module with the ranked engine several times over, in this one process, and assert
-/// that every expansion is the same token stream; the output is the first one.
+/// Expands the module with the ranked engine several times in this one process, and asserts that
+/// every expansion is the same token stream. The output is the first one.
 ///
-/// Each `HashMap` a run builds hashes with keys of its own, so iterating one where tokens are
-/// emitted shows up here as two runs that differ (and, across compilations, as a module whose
-/// expansion changes from one build to the next).
+/// Each `HashMap` hashes with its own keys, so emitting tokens while iterating one shows up here
+/// as two runs that differ (and across builds, as an expansion that changes between builds).
 #[proc_macro_attribute]
 #[proc_macro_error]
 pub fn expand_repeatedly(_attr: TokenStream, input: TokenStream) -> TokenStream {

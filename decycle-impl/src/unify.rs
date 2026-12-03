@@ -1,18 +1,15 @@
-//! One first-order matcher of an impl header against what an impl is asked to prove, and the
-//! substitution of the impl's parameters it yields — shared by both readers of a cycle's impls:
-//! [`crate::premise_flow`], which carries premises along a cycle's bounds (both engines), and the
-//! ranked engine's re-entry registration check (`ranked::finalize::reachable_side_bounds_ok`).
+//! A first-order matcher of an impl header against what an impl is asked to prove, and the
+//! substitution of the impl's parameters it yields. Two readers share it: `crate::premise_flow`,
+//! which carries premises along a cycle's bounds, and the ranked engine's re-entry registration
+//! check (`ranked::finalize::reachable_side_bounds_ok`).
 //!
-//! The pattern is the header (its impl's generic parameters the variables, [`Params`]); the target
-//! is a bound, or an obligation, written in another impl's terms. A match is the mapping
-//! ([`Subst`]) that makes the pattern the target; [`Apply`] then says the reached impl's premises
-//! in those terms.
+//! The pattern is the header, with its impl's generic parameters as variables. The target is a
+//! bound or an obligation in another impl's terms. A match (`Subst`) makes the pattern the target.
+//! `Apply` then spells the reached impl's premises in those terms.
 //!
-//! The two readers do not read a header alike, and must not ([`Reading`]): the premises carried
-//! along a bound are spelled into a `where`-clause, so lifetimes and const parameters are mapped
-//! like types, and a node is only matched when it is understood; the registration check compares
-//! what it derives with the registering impl's own bounds by spelling, through a registry that
-//! erases lifetimes, so it ignores them and compares what it does not take apart by spelling.
+//! The two readers must read a header differently (`Reading`). Carried premises go into a `where`
+//! clause, so lifetimes and const parameters are mapped like types. The registration check
+//! compares by spelling through a registry that erases lifetimes, so it ignores lifetimes.
 
 use std::collections::HashSet;
 use syn::punctuated::Punctuated;
@@ -30,27 +27,26 @@ pub(crate) fn spelling(p: &impl ToTokens) -> String {
     p.to_token_stream().to_string()
 }
 
-/// How [`Matcher`] reads a header against a target, and how [`Apply`] substitutes the match.
+/// How `Matcher` reads a header against a target, and how `Apply` substitutes the match.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reading {
-    /// [`crate::premise_flow`]'s: every generic parameter is a variable (a lifetime spelled `'a`);
-    /// `(T)`, invisible groups and a no-op `self::` are seen through; a target that elides its
-    /// arguments fixes none of the pattern's; references, pointers, slices, arrays and tuples are
-    /// taken apart, and any other node matches only spelled alike and naming no parameter of
-    /// either side. A parameter of the receiving impl spelled like a concrete item of the pattern
-    /// is that parameter, not the item. The substitution parenthesizes a type that could not
-    /// stand where the parameter stood, and maps `T::Out` through a plain name.
+    /// For `premise_flow`. Every generic parameter is a variable. `(T)`, invisible groups and a
+    /// no-op `self::` are seen through. A target that elides its arguments fixes none of the
+    /// pattern's. References, pointers, slices, arrays and tuples are taken apart. Any other node
+    /// matches only when spelled alike and naming no parameter of either side. A receiver's
+    /// parameter spelled like a concrete item of the pattern is the parameter, not the item. The
+    /// substitution parenthesizes a type where needed, and maps `T::Out` through a plain name.
     Premises,
-    /// The ranked engine's registration check's: only type parameters are variables; lifetimes
-    /// are ignored (the re-entry registry erases them); a path is compared as written, argument
-    /// for argument (a const argument by spelling); references, tuples, parentheses and qualified
-    /// paths `<T as Tr>::X` are taken apart, and any other node matches spelled alike, whatever it
-    /// names. The substitution replaces a parameter only where it is the whole type, as written.
+    /// For the ranked registration check. Only type parameters are variables. Lifetimes are
+    /// ignored (the re-entry registry erases them). A path is compared argument for argument (a
+    /// const argument by spelling). References, tuples, parentheses and `<T as Tr>::X` are taken
+    /// apart. Any other node matches when spelled alike. The substitution replaces a parameter
+    /// only where it is the whole type.
     Registration,
 }
 
-/// An impl's generic parameters: `names` its type and const parameters, `lifetimes` its lifetime
-/// parameters (spelled `'a`).
+/// An impl's generic parameters: `names` its type and const parameters, `consts` the const ones,
+/// `lifetimes` its lifetime parameters (spelled `'a`).
 pub(crate) struct Params {
     pub(crate) names: HashSet<String>,
     pub(crate) consts: HashSet<String>,
@@ -85,14 +81,14 @@ impl Params {
         }
     }
 
-    /// The type parameters `idents`, as the only variables ([`Reading::Registration`]).
+    /// The type parameters `idents` as the only variables (for `Reading::Registration`).
     fn types(idents: &HashSet<Ident>) -> Self {
         let mut p = Params::none();
         p.names = idents.iter().map(|i| i.to_string()).collect();
         p
     }
 
-    /// The parameter a type spelled as one bare name is, if it is one.
+    /// The parameter `ty` names, when `ty` is just one bare parameter name.
     fn type_var(&self, ty: &Type) -> Option<String> {
         let Type::Path(TypePath { qself: None, path }) = ty else {
             return None;
@@ -212,18 +208,17 @@ impl Visit<'_> for Names {
 
 // ----- the registration check's entry points ----------------------------------------------------
 
-/// The match of `pattern` (with the type parameters `vars` free) against `concrete`, as the
-/// registration check reads it ([`Reading::Registration`]).
+/// Match `pattern` (type parameters `vars` free) against `concrete`, as the registration check
+/// reads it.
 pub(crate) fn unify_type(vars: &HashSet<Ident>, pattern: &Type, concrete: &Type) -> Option<Subst> {
     let (vars, receiver) = (Params::types(vars), Params::none());
     let mut m = Matcher::new(&vars, &receiver, Reading::Registration);
     m.ty(pattern, concrete).then_some(m.subst)
 }
 
-/// [`unify_type`] of a candidate impl against an obligation, matching BOTH its self type and its
-/// trait arguments (`impl<T> Cast<T> for A` against `A: Cast<i64>` binds `T = i64`). A trait's own
-/// type parameter is determined by the trait argument, not the self type, so unifying the self
-/// type alone left such a `T` forever unbound and wrongly rejected the whole registration.
+/// `unify_type` of a candidate impl against an obligation, on both its self type and its trait
+/// arguments. A parameter may be fixed only by a trait argument: `impl<T> Cast<T> for A` against
+/// `A: Cast<i64>` binds `T = i64`.
 pub(crate) fn unify_obligation(
     vars: &HashSet<Ident>,
     cand_self: &Type,
@@ -238,8 +233,8 @@ pub(crate) fn unify_obligation(
     (m.ty(cand_self, obl_self) && m.positional(&cand_targs, &obl_targs)).then_some(m.subst)
 }
 
-/// `ty` with the match `subst` applied as the registration check reads it: every parameter that is
-/// a whole type, as written, replaced by what it stands for.
+/// `ty` with `subst` applied as the registration check reads it: each parameter that is a whole
+/// type is replaced.
 pub(crate) fn substitute(ty: &Type, subst: &Subst) -> Type {
     let vars = Params::none();
     let mut apply = Apply::new(subst, &vars, Reading::Registration);
@@ -250,9 +245,9 @@ pub(crate) fn substitute(ty: &Type, subst: &Subst) -> Type {
 
 // ----- matching ---------------------------------------------------------------------------------
 
-/// First-order matching of a pattern (an impl's header, its parameters `vars` the variables)
-/// against a target written in the receiving impl's terms (its parameters `receiver`). Fails on
-/// anything it cannot establish syntactically, which then reads as "this impl is not reached".
+/// First-order matching of a pattern (an impl's header, with parameters `vars` as variables)
+/// against a target in the receiving impl's terms (parameters `receiver`). It fails on anything it
+/// cannot prove syntactically, which reads as "this impl is not reached".
 pub(crate) struct Matcher<'a> {
     vars: &'a Params,
     receiver: &'a Params,
@@ -349,8 +344,8 @@ impl<'a> Matcher<'a> {
         {
             return false;
         }
-        // The pattern names a concrete item here; a target that is a parameter of the receiving impl
-        // spelled the same is something else.
+        // The pattern names a concrete item here. A receiver parameter spelled the same is
+        // something else.
         if t.get_ident()
             .is_some_and(|i| self.receiver.names.contains(&i.to_string()))
         {
@@ -401,9 +396,9 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// Arguments by kind: lifetimes pairwise (unless the target elides them all), and the type and
-    /// const arguments pairwise. An associated-item constraint of the target (`Tr<T, Out = u8>`)
-    /// selects no impl and is ignored; one in the pattern is not understood.
+    /// Arguments by kind: lifetimes pairwise (unless the target elides them all), then type and
+    /// const arguments pairwise. An associated-item constraint in the target (`Tr<T, Out = u8>`)
+    /// selects no impl and is ignored. One in the pattern is not understood.
     fn arg_list(
         &mut self,
         p: &Punctuated<GenericArgument, Token![,]>,
@@ -498,15 +493,15 @@ impl<'a> Matcher<'a> {
         match (p, t) {
             (Some(p), Some(t)) => self.lifetime(p, t),
             (None, _) => true,
-            // The target elides it: nothing to bind, but a named lifetime of the pattern's own
-            // (`'static`) cannot be told to match.
+            // The target elides it: nothing to bind. A named lifetime of the pattern (`'static`)
+            // cannot be shown to match.
             (Some(p), None) => self.vars.lifetimes.contains(&p.to_string()) || p.ident == "_",
         }
     }
 
-    /// Two nodes this matcher does not take apart: they match when they are spelled the same and
-    /// neither names a parameter (of the pattern's impl, which would need binding, or of the
-    /// receiving impl, which the same spelling in the pattern does not mean).
+    /// Two nodes this matcher does not take apart. They match when spelled the same and neither
+    /// names a parameter: the pattern's would need binding, and the receiver's means something
+    /// else.
     fn opaque(&self, p: &Names, t: &Names, same: bool) -> bool {
         same && !p.opaque
             && !t.opaque
@@ -517,8 +512,8 @@ impl<'a> Matcher<'a> {
 
 // ----- substituting -----------------------------------------------------------------------------
 
-/// Replace the reached impl's parameters (`vars`) by what `subst` maps them to; `failed` when one
-/// cannot be said ([`Reading::Premises`] only).
+/// Replace the reached impl's parameters (`vars`) by what `subst` maps them to. `failed` is set
+/// when one cannot be spelled (`Reading::Premises` only).
 pub(crate) struct Apply<'a> {
     subst: &'a Subst,
     vars: &'a Params,
@@ -604,8 +599,8 @@ impl VisitMut for Apply<'_> {
                                 return;
                             }
                         },
-                        // A const parameter in a type position is a generic argument, handled by
-                        // `visit_generic_argument_mut`; anything else cannot be spelled here.
+                        // A const parameter here is a generic argument, which
+                        // `visit_generic_argument_mut` handles. Nothing else can be spelled here.
                         Some(_) => {
                             self.failed = true;
                             return;

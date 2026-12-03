@@ -4,16 +4,13 @@ use syn::punctuated::Punctuated;
 use syn::*;
 use template_quote::quote;
 
-/// Rejection for a `#[decycle]` trait named with `Fn(...)`-sugar (`where B: Cb(usize) -> usize`):
-/// the ranked-trait rewrite must splice a `Rank` argument, which parenthesized args can't carry.
+/// Error for a `#[decycle]` trait named with `Fn(...)` sugar (`where B: Cb(usize) -> usize`): the
+/// ranked rewrite must add a `Rank` argument, which parenthesized arguments cannot carry.
 const PARENTHESIZED_ARGS_MSG: &str =
     "unsupported parenthesized generic arguments on a #[decycle] trait";
 
 /// The head (outermost path) ident of a type: `Box` for `Box<Stmt>`, `Stmt` for `Stmt<S>`.
 /// `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
-///
-/// Used to decide whether a bound's *target* is something the ranked chain actually descends
-/// through — see `finalize::remove_cyclic_bounds` and `process_module`'s rank-lowerability check.
 pub fn type_head_ident(ty: &Type) -> Option<Ident> {
     match ty {
         Type::Path(TypePath { qself: None, path }) => path.segments.last().map(|s| s.ident.clone()),
@@ -21,21 +18,17 @@ pub fn type_head_ident(ty: &Type) -> Option<Ident> {
     }
 }
 
-/// `ident`'s spelling with any raw-identifier prefix removed: `r#loop` → `loop`.
+/// `ident`'s spelling without a raw prefix: `r#loop` → `loop`.
 ///
-/// Every generated name in this crate is built by interpolating user idents into a `format!` and
-/// handing the result to `Ident::new`, which **panics** on a `#` — so a raw identifier anywhere in
-/// the input (`struct r#loop`, `mod r#match`) turned into a bare, span-less proc-macro panic
-/// (`"__DecycleNat_r#loop_m" is not a valid identifier`) on perfectly legal code. The generated
-/// names only need to be unique and deterministic, and dropping the two-character prefix keeps
-/// both: `r#loop` and `loop` cannot co-exist as one module's items in the first place.
+/// Generated names are built with `format!` and `Ident::new`, which panics on a `#`. Dropping the
+/// prefix keeps names unique and deterministic: `r#loop` and `loop` cannot both be items of one
+/// module.
 pub fn unraw(ident: &Ident) -> String {
     syn::ext::IdentExt::unraw(ident).to_string()
 }
 
-/// Is `path` **depth-fragile** — i.e. does its meaning change when the item carrying it is re-emitted
-/// inside a deeper module? Only `super::`/`self::`-rooted paths are: an absolute (`::a::b`) or
-/// `crate::`-rooted path denotes the same item at any depth.
+/// Whether `path` changes meaning when its item is re-emitted in a deeper module. Only `super::`
+/// and `self::` paths do. `::a::b` and `crate::` paths mean the same item at any depth.
 pub fn path_is_depth_fragile(path: &Path) -> bool {
     path.leading_colon.is_none()
         && path
@@ -44,30 +37,20 @@ pub fn path_is_depth_fragile(path: &Path) -> bool {
             .is_some_and(|seg| seg.ident == "super" || seg.ident == "self")
 }
 
-/// The fresh binding `reduce_pat` mints for a destructured parameter at position `ix`.
-///
-/// Delegates to the shared minter so both engines produce the same shape; the suffix keeps it from
-/// colliding with a user parameter and is deterministic across compilations.
+/// The fresh binding `reduce_pat` makes for a destructured parameter at position `ix`. The shared
+/// minter gives both engines the same shape. The suffix avoids user names and is deterministic.
 fn arg_ident(ix: usize) -> Ident {
     crate::arg_ident(ix, crate::get_random())
 }
 
-/// Inserts a `Type` as a `GenericArgument::Type` at the given position
-/// in the last segment's arguments of `path`.
+/// Insert `ty` as a type argument at `index` in the last segment of `path`.
 ///
-/// `index` is the rank parameter's slot in the trait's *declaration* — i.e. the number of
-/// lifetime params, since a declaration must list lifetimes first. The arguments actually written
-/// at a use site need not match that: path lifetime arguments are elided all-or-nothing (a partial
-/// list is E0107), and in expression position (`Tr::f(..)`, `<B as Tr>::f(..)`) they almost always
-/// are. So the correct slot is `index` clamped to the number of leading lifetime arguments PRESENT
-/// — 0 when they are elided.
-///
-/// Without the clamp, a trait with one lifetime param produced `args.insert(1, ..)` on an empty
-/// list, which panics (`Punctuated::insert: index out of range`) — a bare proc-macro panic, with no
-/// span, on legal code. When some args were present it was worse than a panic: `Tr::<u32>::f` on
-/// `trait Tr<'a, T>` inserted at 1 and silently emitted `TrRanked<u32, Rank>`, putting the user's
-/// type in the rank slot. Clamping also keeps the argument ahead of any associated-type binding,
-/// which must follow all generic arguments.
+/// `index` is the rank parameter's slot in the trait's declaration: the number of lifetime params.
+/// A use site may elide its lifetime arguments (all or nothing), and in expression position it
+/// almost always does. So the slot is `index` clamped to the leading lifetime arguments present
+/// (0 when elided). Otherwise an elided list would panic, and `Tr::<u32>::f` on `trait Tr<'a, T>`
+/// would put `u32` in the rank slot. The clamp also keeps the argument ahead of any
+/// associated-type binding.
 pub fn path_insert_type_arg(path: &mut Path, index: usize, ty: Type) {
     let last_seg = path.segments.last_mut().unwrap();
     let arg = GenericArgument::Type(ty);
@@ -84,8 +67,7 @@ pub fn path_insert_type_arg(path: &mut Path, index: usize, ty: Type) {
             });
         }
         PathArguments::AngleBracketed(ref mut angle_args) => {
-            // Clamp to the lifetime arguments actually spelled here (see the doc comment): the
-            // rank slot is declaration-relative, the written list may have elided its lifetimes.
+            // Clamp to the lifetime arguments written here.
             let leading_lifetimes = angle_args
                 .args
                 .iter()
@@ -93,16 +75,9 @@ pub fn path_insert_type_arg(path: &mut Path, index: usize, ty: Type) {
                 .count();
             angle_args.args.insert(index.min(leading_lifetimes), arg);
         }
-        // A #[decycle] trait referenced with `Fn(...)`-sugar (`where B: Cb(usize) -> usize`)
-        // reaches here through `TraitReplacer` (the where-clause/body rewriter): it steals
-        // the ORIGINAL `Parenthesized` arguments onto the ranked-trait replacement path
-        // before this call is meant to insert the Rank argument. Silently doing nothing
-        // (the old behavior) left the Rank argument out entirely, producing a ranked-trait
-        // reference desugared as `CbRanked<(usize,), Output = usize>` — missing its Rank
-        // parameter — which cascades into confusing, seemingly unrelated errors downstream
-        // (E0658/E0220/E0277) instead of naming the actual problem. Abort here instead,
-        // matching `PathArgumentsScheme::insert`'s identical rejection for an impl's own
-        // (syntactically distinct, but equally unsupported) parenthesized trait reference.
+        // A `#[decycle]` trait used with `Fn(...)` sugar (`where B: Cb(usize) -> usize`) gets
+        // here through `TraitReplacer`. There is no place for the `Rank` argument, so abort
+        // with a clear error rather than emit a ranked path without it.
         PathArguments::Parenthesized(pa) => {
             abort!(pa, PARENTHESIZED_ARGS_MSG)
         }
@@ -118,20 +93,15 @@ impl FnArgScheme for FnArg {
     fn reduce_pat(&mut self, ix: usize) {
         if let FnArg::Typed(PatType { pat, .. }) = self {
             match pat.as_mut() {
-                // Keep the ident (and its `mut`, which is signature-only and doesn't
-                // affect the caller), but drop `by_ref`/subpatterns — those bind
-                // additional names that only make sense in the original body, not at
-                // the call-argument position `variable()` quotes this pat into.
+                // Keep the ident and its `mut`, but drop `by_ref` and subpatterns: they bind
+                // names that only make sense in the original body.
                 Pat::Ident(pat_ident) => {
                     pat_ident.by_ref = None;
                     pat_ident.subpat = None;
                 }
                 _ => {
-                    // Nonce-suffixed: `__arg_{ix}_` alone is call-site hygiene, so a user
-                    // parameter literally named that collided with it (E0415, "bound more than
-                    // once"). Same mechanism the rest of the crate's generated idents use — a
-                    // pure function of the crate identity, so it stays deterministic across
-                    // compilations (reproducible builds, stable trybuild snapshots).
+                    // Nonce-suffixed, so it cannot clash with a user parameter (E0415). The
+                    // nonce is deterministic across compilations.
                     **pat = Pat::Ident(PatIdent {
                         ident: arg_ident(ix),
                         attrs: vec![],
@@ -150,8 +120,7 @@ impl FnArgScheme for FnArg {
                 let Pat::Ident(pat_ident) = pat.as_ref() else {
                     unreachable!("reduce_pat always leaves a bare Pat::Ident");
                 };
-                // Emit only the ident: `mut`/`by_ref`/subpatterns are signature
-                // decorations, not valid in a call-argument expression position.
+                // Emit only the ident: `mut`, `by_ref` and subpatterns are not valid in a call.
                 let ident = &pat_ident.ident;
                 quote!(#ident)
             }
@@ -183,9 +152,8 @@ impl PathArgumentsScheme for PathArguments {
                 angle_args.args.insert(index, GenericArgument::Type(ty));
                 PathArguments::AngleBracketed(angle_args)
             }
-            // Only reachable when a #[decycle] trait is named with `Fn(...)`-sugar syntax
-            // (`impl FnLike(A) -> B for X`), which isn't a supported form of a decycle
-            // trait bound — a clean compile error instead of an internal panic.
+            // Only a `#[decycle]` trait named with `Fn(...)` sugar (`impl FnLike(A) -> B for X`)
+            // gets here. Report a compile error, not a panic.
             PathArguments::Parenthesized(pa) => {
                 abort!(pa, PARENTHESIZED_ARGS_MSG)
             }

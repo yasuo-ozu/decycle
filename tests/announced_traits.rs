@@ -68,9 +68,9 @@ fn announced_trait_is_an_ordinary_trait() {
     assert_eq!(3u8.name(vec![1, 2]), "3:2");
 }
 
-// `decycle::check(structural)` checks the rules of the structural engine, which accepts a default on
-// a generic parameter (the ranked engine does not; see `tests/ui/check_default_param.rs`). A use site
-// may leave the defaulted argument out.
+// `decycle::check(structural)` checks the structural engine's rules, which allow a default on a
+// generic param (the ranked engine does not; see `tests/ui/check_default_param.rs`). A use site
+// may leave out the defaulted argument.
 #[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
 pub trait Weigh<T = u8> {
     fn weigh(&self, t: T, depth: usize) -> usize;
@@ -117,9 +117,9 @@ fn structural_check_accepts_a_defaulted_parameter() {
     assert_eq!(a.weigh(5, 0), 108);
 }
 
-// A trampoline reached under a name other than its trait's (`WalkMac` for `Walk`), given the trait's
-// name by the `as` of the `#[decycle] use`: the module's impls spell `Walk`, and the trait itself is
-// a plain `use` beside it (the two live in different namespaces).
+// A trampoline reached under another name than its trait's (`WalkMac` for `Walk`), given the
+// trait's name by the `as` of `#[decycle] use`. The module's impls spell `Walk`, and the trait
+// itself is a plain `use` beside it (they live in different namespaces).
 mod renamed_trampoline {
     #[decycle::announce::announce(announce = ::decycle::announce, macro_name = WalkMac)]
     pub trait Walk {
@@ -166,7 +166,7 @@ fn trampoline_renamed_with_macro_name() {
 }
 
 // `#[decycle]` on a trait outside a module announces it, as `#[announce]` would. The std prelude
-// names in its signature (`String`, `Option`) are accepted, as they were before it announced.
+// names in its signature (`String`, `Option`) are accepted.
 mod decycle_on_trait {
     #[decycle::decycle]
     pub trait Count {

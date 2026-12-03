@@ -1,16 +1,15 @@
 //! The impls of one cycle share their leaf premises, in both engines.
 //!
-//! A member's generated impl reaches a sibling through the public trait, which the sibling's own
-//! impl discharges — with the sibling's leaf premises. A member need not state them (here `Stmt`
-//! reaches `Group`, whose impl alone needs `A: Clone` and `for<'x> &'x A: Debug`): plain Rust proves
-//! them through the cyclic bound, which the engines strip or rank. So each engine gives the members
-//! of a cycle the union of each other's premises; an impl outside the cycle, and a second cycle of
-//! the same trait, gain nothing.
+//! A member's generated impl reaches a sibling through the public trait, and the sibling's impl
+//! needs its own leaf premises. Here `Stmt` reaches `Group`, and only `Group`'s impl needs
+//! `A: Clone` and `for<'x> &'x A: Debug`. Plain Rust proves them through the cyclic bound, which
+//! the engines strip or rank. So each member of a cycle gets the union of the others' premises.
+//! An impl outside the cycle, and a second cycle of the same trait, get nothing.
 //!
-//! The module is shaped as a generator such as syan writes it: the trait comes in through
-//! `#[decycle] use`, impl headers name it bare, a bound is bare when its type names a type of the
-//! module and fully qualified otherwise (`crate::lexer::Integer: crate::parse::Parse<A>`), and the
-//! cycle runs through `Box`/`Vec` and a private substruct.
+//! The module looks like syan's generated code: the trait comes in through `#[decycle] use`, impl
+//! headers name it bare, a bound is bare when its type is a module type and fully qualified
+//! otherwise (`crate::lexer::Integer: crate::parse::Parse<A>`), and the cycle runs through
+//! `Box`/`Vec` and a private substruct.
 
 #![allow(dead_code)]
 

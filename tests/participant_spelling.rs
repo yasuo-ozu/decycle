@@ -261,8 +261,7 @@ pub mod ranked_parts {
             if n == 0 {
                 0
             } else {
-                // The premises are reached through the trait's path: the engine re-emits this body
-                // where the bare name of a `#[decycle]` trait reaches only its cycle members.
+                // The premises are reached through the trait's path, as in `foreign_wrapper`.
                 B.step(n - 1)
                     + crate::ranked_parts::Loop::step(&crate::other::Leaf, n)
                     + crate::ranked_parts::Loop::step(

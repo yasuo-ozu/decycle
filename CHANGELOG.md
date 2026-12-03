@@ -5,223 +5,131 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
-The changes below break existing code (see **Changed** and **Removed**), so they are to be released
-as **0.9.0**, not as a 0.8 patch.
+This release breaks existing code (see **Changed** and **Removed**), so it will be released as
+**0.9.0**, not as a 0.8 patch.
 
 ### Added
 
-- **`module = path` on a `#[decycle]` module** (`#[decycle::decycle(module = crate::m)] mod m { .. }`,
-  combinable with `structural`, `recurse_level`, ..): the module's own absolute path. It must start
-  with `crate` (or `$crate`, as a `macro_rules!` passes it, or a leading `::`), carry no generic
-  arguments and end in the module's name (a leading `::` needs `extern crate self as ..`); anything
-  else is an error with a help line, reported after the module is expanded without it (an
-  `#[announce]`d item in it then reports its relative paths as well). On a trait it is rejected like
-  the other module options. The cycle is still solved on the module as written, where only a bare
-  (or `self::`) name is the module's (a type or trait named by a path, `crate::m::Term: Eval`, stays
-  the opt-out). Once it is solved:
-  - the items emitted as written — structs, enums, unions, type aliases, traits, fns, consts,
-    statics, and every impl the engine does not take over (inherent impls, impls of other traits,
-    path-spelled opt-outs) — have each bare or `self::` name of a type or trait declared directly in
-    the module spelled `path::X`, in type and bound positions (fields, the types of consts and
-    statics, generics, where clauses, supertraits, signatures, impl headers, associated types). This
-    happens before the attributes on those items expand, so a struct or enum inside the module can
-    be `#[announce]`d (announce requires absolute paths) with bare fields such as `Box<Term>` or
-    `Box<self::Term>`. Bare names shadowed by a generic parameter, `Self`, other multi-segment
-    paths, fn bodies and other expressions, macro invocations, nested modules and imported names
-    are left as written. The impls of the `#[decycle]` traits are generated anew by the engines and
-    keep the bare spelling. The rewrite is syntactic: a type declared under an inactive `#[cfg]`
-    still counts as declared (so its name is qualified), and a type a macro invocation declares
-    does not.
-  - the path is checked against the module: a hidden marker item is declared in the module and named
-    through the path, so a path that is well-formed but not this module's (`crate::m` on
-    `crate::outer::m`, which would otherwise quietly retarget a name to another module's item of
-    the same name) fails with an error at the `module` argument (``cannot find type
-    `__DecycleModule_..` in module `crate::m` ``), as does a path that names no module at all.
+- **New module option `module = path`, the module's own absolute path**, as in
+  `#[decycle::decycle(module = crate::m)] mod m { .. }`. In the items emitted as written, each bare
+  or `self::` name of a type or trait declared in the module becomes `path::X` in type and bound
+  positions. So a struct or enum of the module can be `#[announce]`d with bare fields (`Box<Term>`).
+  Names in fn bodies, macro calls and nested modules, imported names, other paths, `Self` and names
+  shadowed by a generic parameter are left alone. A type under an inactive `#[cfg]` counts as
+  declared; one declared by a macro does not. The cycle is still read from the module as written,
+  so `crate::m::Term` stays the opt-out.
+  - The path starts with `crate`, `$crate` or `::` (with `extern crate self as ..`), has no
+    generic arguments and ends in the module's name. Otherwise it is an error with a help line.
+  - A path that is not this module's (`crate::m` for `crate::outer::m`) is an error at the
+    `module` argument: ``cannot find type `__DecycleModule_..` in module `crate::m` ``.
+  - The option is rejected on a trait. The programmatic forms are `ranked::process_module_at` and
+    `structural::process_module_at`.
 
-  Without `module` nothing changes, except for the spelling rules below. The programmatic forms are
-  `ranked::process_module_at` and `structural::process_module_at`.
-
-- **With `module = path`, the ranked engine reports an opt-out bound on a cycle itself**, in the
-  module's terms, where rustc would report `E0275` on the engine's internals (``overflow evaluating
-  the requirement `A: ranked_traits…::LoopRanked…<((((((_,),),),),),)>` ``). A bound that names one
-  of the module's own structs, enums or unions by its path, `<module>::C` or a `super::m::C` that is
-  the same path once `super` is resolved against the module path (`where crate::m::C: Loop`), is
-  checked as if it were bare. When `C`'s impl leads back to the impl carrying the bound, the error
-  is at the bound, with the cycle:
+- **With `module = path`, the ranked engine reports an opt-out bound that closes a cycle.** This is
+  a bound that names one of the module's structs, enums or unions by its path
+  (`where crate::m::C: Loop`, or a `super::` path to it). rustc used to report `E0275` on the
+  engine's internals (`A: …::LoopRanked…`). Now the error is at the bound, and rustc adds no
+  overflow errors of its own:
 
   ```text
   error: decycle: `crate::m::C` names `C` of this module by its path, so this bound is left as written, but `C`'s impl of `Loop` leads back to this impl (`A` → `C` → `A`): rustc cannot prove that cycle (E0275)
            = help: write `C` to make the bound part of the cycle decycle breaks
   ```
 
-  Every such bound of the module is reported, and nothing else: the module emitted after the errors
-  drops the bounds of the `#[decycle]` traits that name no generic parameter, which rustc would
-  otherwise report as overflowing on their own. Only a certain overflow is reported, and only one
-  that the module states: the chain must run through impls without generic parameters, for types
-  declared in the module and named without arguments, each the only impl of the trait for its type
-  and carrying no attribute but lint levels and docs (no `#[cfg]`, no attribute macro), along
-  bounds that name the same trait bare. Anything else on the way (a generic impl such as
-  `impl<T> Loop for Wrap<T> where T: Loop`, whose answer depends on `T`, a type with arguments,
-  another trait, an associated-type constraint, a `for<..>` binder), a module under an attribute
-  that is not inert, and every module without `module` are left to rustc as before. The rank chain
-  is taken into account: a chain back with more bare bounds than `recurse_level` reaches the rank
-  floor first and compiles, so it is not reported (a call that reaches the floor on it fails
-  closed at run time, "re-entry fn not registered"). The structural engine is unchanged: its
-  `E0275` already names the module's types (`A: m::Loop`), and it does not peel a wrapped bound
-  into parts.
+  decycle reports only overflows it is sure of: chains along bare bounds of the same trait, through
+  the single, non-generic impls of the module's own types, with no attributes except lint levels
+  and docs. Other cases are left to rustc as before. A chain with more bare bounds than
+  `recurse_level` reaches the rank floor and compiles, so it is not reported (a call that reaches
+  the floor then panics). The structural engine is unchanged.
 
-- **A `#[decycle]` trait may have another `#[decycle]` trait of the module as a supertrait**
-  (`trait Eval: Base`, or `self::Base`) with the ranked engine, which used to reject it ("a
-  #[decycle] trait cannot be a supertrait of another #[decycle] trait"; a path-spelled supertrait
-  slipped past the check). The ranked twin of the trait takes the supertrait's ranked twin at the
-  same rank (`EvalRanked<Rank>: BaseRanked<Rank>`), so a subtrait impl's body can call the
-  supertrait's methods on `Self` and on cycle members at any depth, chains (`A: B`, `B: C`) and
-  several supertraits (`Eval: Base + Other`) included, and generic impls (`impl<T> Eval for Wrap<T>
-  where T: Eval`) get the `T: Base` they need from `T: Eval`. The supertrait also pins
-  `self.base()` in an `Eval` impl, as a `Self: Base` bound does; with neither, the call is `E0283`
-  (see **Fixed**). The supertrait's re-entry fns are registered for `Self` in the subtrait's
-  frames, so a recursion past the floor that enters the
-  supertrait's chain finds them. A supertrait implemented outside the module for some type of the
-  subtrait, and one named by a path (`crate::m::Base`, the opt-out), stay the real trait as written:
-  the impls work, but a subtrait impl's body can call that supertrait's methods only through its
-  path (by method syntax the call does not compile: `E0283`/`E0275` on `BaseRanked…`). One case
-  still fails closed past the
-  floor with the documented "re-entry fn not registered" panic: a generic supertrait method called
-  from a subtrait impl's body on a type whose supertrait impl is generic over its cyclic parameter
-  (`impl<T: Base> Base for Wrap<T>`), as any generic method first reached from a non-generic
-  caller does. The structural engine is unchanged: its terminators implement only the pairs of
-  their own cycle, so a supertrait outside the cycle (acyclic, implemented elsewhere, or reached
-  through a cross-trait bound only) is `E0277` on the terminator.
+- **Ranked engine: a `#[decycle]` trait can have another `#[decycle]` trait of the module as a
+  supertrait** (`trait Eval: Base`). This used to be an error ("a #[decycle] trait cannot be a
+  supertrait of another #[decycle] trait"). A subtrait impl can call the supertrait's methods on
+  `Self` and on cycle members at any depth. The supertrait also pins `self.base()` in an `Eval`
+  impl, as a `Self: Base` bound does; with neither, the call is `E0283` (see **Fixed**). Chains,
+  several supertraits and generic impls work. A supertrait implemented outside the module for
+  some type, or named by a path, stays the real trait: a subtrait impl can call its methods only
+  by path (method syntax gives `E0283`/`E0275`). One case still panics past the floor: a generic
+  supertrait method called on a type whose supertrait impl is generic over its cyclic parameter
+  (`impl<T: Base> Base for Wrap<T>`). The structural engine is unchanged.
 
 ### Changed
 
-- **Breaking: both engines read a cycle participant only by the name the module gives it**, bare
-  or `self::`-qualified: the trait of an impl, the trait and the types of a bound, and the self type
-  of an impl. Anything the module writes as another path (`crate::m::X`, `super::X`,
-  `crate::other::X`, `::krate::m::X`) names the item itself, the opt-out: it is left as written, so
-  a cycle through it fails to compile, not at run time (but for a ranked chain back longer than
-  `recurse_level`, see **Added**). With the structural engine that is rustc's own overflow
-  (`E0275`) on the impls as written; with the ranked engine it is `E0275` too, which can name the
-  engine's `…Ranked` traits (and, in a module with several `#[decycle]` traits, an `E0277` on
-  internal names), unless `module = path` lets decycle report it first (see **Added**). In detail:
-  - **structural**: the trait of an impl (`impl crate::m::Eval for X`, `impl super::Eval for X`),
-    the trait and the types of a bound (`where Y: super::Eval`, `where crate::m::Term: Eval`) and
-    the self type of an impl (`impl Eval for crate::m::Term`) used to be matched by their last
-    segment. They are now the opt-out and are emitted as written; `impl Loop for crate::other::B`
-    beside a cycle member `B`, or `impl Eval for <Q as P>::Out` beside a member `Out`, is no longer
-    `E0119`, and a bound on a foreign wrapper sharing a
-    member's name (`where crate::other::B<B>: Loop`) is a wrapper around the member (forwarded,
-    with its assertion), no longer `E0107`. Reading bound types through `syn`'s visitor also
-    changes two classifications: a member inside an associated-type binding is seen
-    (`P<dyn Kind<Out = Term>>: Eval` is now forwarded as a wrapped bound), and a projection is no
-    longer misread as the ADT that shares its name (`<U as Tr>::Term` is not `Term`).
-  - **ranked**: an impl whose self type is spelled by a path (`impl Eval for crate::m::Term`) is no
-    longer taken over — it used to be, and then missed by the rest of the engine (an `E0275` wall
-    naming `EvalRanked…`). It is the opt-out now, emitted as written.
-  - **`self::`**: a `self::` self type (`impl Eval for self::Term`) or bound type
-    (`where self::Term: Eval`) is the bare member in both engines. The ranked engine used to drop it
-    out of the cycle (an `E0275` wall naming `EvalRanked…`).
-  - **ranked, wrapped bounds** (unchanged): a bound on a wrapper (`Vec<Box<Term>>: Loop`,
-    `(B, u8): Loop`) is still re-targeted at the bare members inside it (`Term: Loop`, `B: Loop`),
-    and the wrapper's other type arguments get no bound, since which of them the wrapper's impl
-    constrains is up to that impl, which decycle does not see (`impl<X: Loop> Loop for (X, u8)`
-    needs nothing of `u8`). A member spelled by a path inside a wrapper (`(B, crate::m::C): Loop`)
-    is neither an edge nor a bound, and a body that calls `C` itself makes a call that no bound of
-    the impl pins: `E0283`, through the floor's decoy twin (see **Fixed**;
-    `tests/ui/module_absolute_bound_peeled.rs`).
-- **The structural engine shares premises among the members of each cycle, always**, as the
-  ranked engine does: each impl of a trait in a cycle gets the `where`-predicates of the cycle's
-  other impls of that trait that are no edge of the cycle (its leaf premises). A member's generated
-  impl reaches a sibling through the public trait, and the sibling's impl demands its own leaf
-  premises, which the member need not state (`Stmt` reaching a `#[group]`-like `Group` whose impl
-  alone needs `A: Clone`): that used to be `E0277` on the member, unless a graph was supplied
-  (`process_module_with_graph`, which shared across every impl of the trait). The premises land on
-  the member's generated impls, the natural type's impl included (`impl<T> Tr<T> for A where T:
-  Clone`), which changes nothing it effectively requires: the stripped cyclic bound required them
-  already. Impls outside every cycle, and the impls of another cycle, are left alone. The premises
-  travel along the cycle's bounds, whatever their trait (see **Fixed**): an impl receives those of
-  every impl its cyclic bounds reach, transitively, with the reached impl's generic parameters
-  mapped through the bound, so `impl<U> Size<U> for Term where U: Clone` gives `impl<T> Eval<T> for
-  Expr where Term: Size<T>` the bound `T: Clone`, and through `Term: Size<u8>` only `u8: Clone`.
-  Inline parameter bounds and the non-cyclic co-bounds of a cyclic bound (`Clone` in
-  `Term: Size<T> + Clone`) count as premises, and a premise naming `Self` is given with `Self`
-  spelled as the reached impl's self type (`Self: Debug` on `Term<R>` reaches `Expr<S>` as
-  `Term<S>: Debug`). A premise that cannot be said in the receiving impl's terms is skipped,
-  without a diagnostic (if it was needed, the error is the `E0277` there would have been without
-  it): one naming a lifetime of the reached impl that no argument of the bound fixes
-  (`impl<'u, T> .. where T: 'u`), one naming an item the receiving impl shadows with a parameter of
-  the same name, a projection `T::Out` whose `T` maps to a type that is no plain name, and one
-  behind a macro. Beside that, the impls of one trait in a cycle still take the union of each
-  other's premises by name, as in the ranked engine: a predicate is only given to an impl that
-  declares every generic parameter it names, and a `Self`-mentioning one is not.
-- **Breaking (ranked): a leading `::` on a one-segment trait path is a path, the opt-out**, as it
-  already was in the structural engine and for types in both: `impl ::Tr for X`, `where Y: ::Tr`
-  and `<Y as ::Tr>::f` name the item `::Tr` itself, not the module's `Tr`, and are left as written.
-  The ranked engine read them as the bare `Tr` and rewrote them into the cycle, so a spelling that
-  names nothing in edition 2018 on (`::Tr` is a crate there) compiled and ran; rustc now reports it
-  (``E0405: cannot find crate `Tr` in the list of imported crates``). Write `Tr` (or `self::Tr`).
-- **Breaking (structural): a `#[decycle(structural)]` module rejects three forms the ranked engine
-  already rejects, with the same errors:**
-  - a glob `#[decycle] use path::*;`, which compiled and routed no trait (`glob is not supported in
-    #[decycle] use`; name the traits, `use path::{Tr, Other};`);
-  - a `#[decycle]` anywhere inside a nested module, which compiled: a nested `#[decycle] mod` was
-    expanded on its own, and a marked item of a plain nested module as if outside any `#[decycle]`
-    module (`#[decycle] is not supported in nested modules`; move the module out of the
-    `#[decycle]` module);
-  - `#[decycle]` on a trait alias (`#[decycle] is not supported on a trait alias`). The marker used
-    to be left on the alias, where it failed as an unknown attribute.
-- **In a module with a cycle, the markers are checked only where the engine takes them**, item by
-  item in source order, so the first faulty item is the one reported. The value-generic growth
-  pre-pass, which runs first, used to check the markers of the module's traits and `use`s on its
-  way, and reported a marker with arguments (`#[decycle] takes no arguments on an item inside a
-  #[decycle] module`) ahead of everything: ahead of a glob `#[decycle] use` or a marked trait alias
-  earlier in the module (`tests/ui/marker_args_after_glob_use.rs`), ahead of a second marker with
-  arguments on an earlier item, and ahead of the growth itself, which the structural engine now
-  reports first (`tests/ui/value_generic_growth_before_marker_args_structural.rs`).
-- **Structural engine: `Self` is found wherever a signature spells it**, by one visitor over the
-  whole signature: also in the expression of an array length or a const argument
-  (`[u8; Self::N]`, `Wrap<{ Self::N }>`), in the generics of an associated-type binding
-  (`Fam<Assoc<Self> = u8>`) and in an attribute of a fn pointer's parameter, and an `impl Trait` or
-  a `dyn` mentioning `Self` anywhere in a type. A parameter or return type mentioning `Self` only
-  there is now cast to the terminator's type (`decycle-impl/src/structural/tests.rs`), and these signatures,
-  which used to fail on generated code, are rejected up front with the engine's own errors:
-  - a method-level bound mentioning `Self` in one of those positions (`F: Fam<Assoc<Self> = u8>`,
-    `tests/ui/structural_method_gat_binding_self_bound.rs`; it was a wall of `E0271` naming
-    `__ATerm_..`);
-  - an argument-position `impl Trait` mentioning `Self` inside a generic argument
-    (`Option<impl Fn(&Self)>`, `tests/ui/structural_nested_impl_trait_self_arg.rs`; it was
-    `E0562` on the generated cast);
-  - a parameter whose type holds a `dyn` mentioning `Self` only in such an expression, and a
-    qualified projection whose base mentions `Self` only there (`<[u8; Self::N] as Tr>::Out`).
-
-  With a `#[decycle] use`d trait, whose declaration the engine cannot read, a signature naming the
-  concrete self type by the last segment of a path in one of those positions (`Box<dyn
-  Iterator<Item = A>>`, `[u8; size_of::<A>()]`) is rejected as a concrete `Self` spelling, like
-  `&A`; and a wrapped bound's forwarding assertion is no longer emitted when its container names an
-  impl parameter there (`Box<dyn Iterator<Item = T>>`), where it named a parameter out of scope.
+- **Breaking: both engines read a cycle participant only by the name the module gives it, bare or
+  `self::`.** This covers the trait of an impl, the trait and types of a bound, and the self type
+  of an impl. Any other path (`crate::m::X`, `super::X`, `::krate::m::X`) is the opt-out: it names
+  the item itself and is left as written. So a cycle through it fails to compile, not at run time,
+  except a ranked chain longer than `recurse_level`. The error is `E0275`. With the ranked engine
+  it can name internal `…Ranked` traits, or be an `E0277` when the module has several `#[decycle]`
+  traits; `module = path` lets decycle report some of these first (see **Added**). Write the bare
+  name to keep the item in the cycle.
+  - **structural** used to match these paths by their last segment. Now
+    `impl Loop for crate::other::B` beside a member `B`, or `impl Eval for <Q as P>::Out` beside a
+    member `Out`, is no longer `E0119`, and `where crate::other::B<B>: Loop` is a wrapper around
+    `B`, not `E0107`. A member inside an associated-type binding is now seen, and
+    `<U as Tr>::Term` is no longer read as `Term`.
+  - **ranked** used to take over `impl Eval for crate::m::Term` and then fail with an `E0275`
+    wall. It also dropped `self::Term` from the cycle. Now `self::Term` names the member in both
+    engines.
+  - **Wrapped bounds, ranked:** a bound on a wrapper (`Vec<Box<Term>>: Loop`) still targets the
+    bare members inside it. A member spelled by a path inside a wrapper (`(B, crate::m::C): Loop`)
+    is neither an edge nor a bound, so a body that calls `C` gets `E0283`.
+- **The structural engine now always shares premises among the members of each cycle**, as the
+  ranked engine does. Before, a member that reached a sibling whose impl alone needed `A: Clone`
+  got `E0277`, unless a graph was supplied. Each impl in a cycle now gets the leaf premises of
+  every impl its cyclic bounds reach, whatever the trait. Leaf premises are the `where`-predicates
+  that are not cycle edges, inline parameter bounds and non-cyclic co-bounds. Generic parameters
+  and `Self` are mapped through the bound: `impl<U> Size<U> for Term where U: Clone` gives
+  `impl<T> Eval<T> for Expr where Term: Size<T>` the bound `T: Clone`. A premise that cannot be
+  written in the receiving impl (for example, one with a lifetime the bound does not fix) is
+  skipped silently. If it was needed, you get the `E0277` you got before. Impls outside the cycle
+  are left alone.
+- **Breaking (ranked): a leading `::` on a one-segment trait path is the opt-out**, as it already
+  was in the structural engine and for types. `impl ::Tr for X`, `where Y: ::Tr` and
+  `<Y as ::Tr>::f` used to mean the module's `Tr`. Now they name `::Tr` itself, a crate in edition
+  2018 and later, and rustc reports ``E0405: cannot find crate `Tr` in the list of imported
+  crates``. Write `Tr` or `self::Tr`.
+- **Breaking (structural): three forms are now rejected, with the ranked engine's errors.**
+  - A glob `#[decycle] use path::*;` compiled and routed no trait. Now it is `glob is not supported
+    in #[decycle] use`. Name the traits instead: `use path::{Tr, Other};`.
+  - `#[decycle]` inside a nested module compiled, but was expanded on its own or as if outside the
+    module. Now it is `#[decycle] is not supported in nested modules`. Move the module out.
+  - `#[decycle]` on a trait alias failed as an unknown attribute. Now it is `#[decycle] is not
+    supported on a trait alias`.
+- **In a module with a cycle, the first faulty marker in source order is reported.** A marker with
+  arguments (`#[decycle] takes no arguments on an item inside a #[decycle] module`) used to be
+  reported first, ahead of earlier faulty items and of the value-generic growth error. The
+  structural engine now reports the growth error first.
+- **Structural engine: `Self` is found anywhere in a signature**, including array lengths and
+  const arguments (`[u8; Self::N]`), associated-type bindings (`Fam<Assoc<Self> = u8>`), attributes
+  of fn pointer parameters, and `impl Trait` and `dyn` types. A parameter or return type that
+  mentions `Self` only there is now cast to the terminator's type. Some such signatures used to
+  fail on generated code (`E0271`, `E0562`). They are now rejected up front with the engine's own
+  errors: a method-level bound mentioning `Self` there, an argument-position `impl Trait` with
+  `Self` in a generic argument (`Option<impl Fn(&Self)>`), and a `dyn` parameter type or qualified
+  projection that mentions `Self` only in an expression. With a `#[decycle] use`d trait, naming the
+  concrete self type there (`Box<dyn Iterator<Item = A>>`) is rejected like `&A`. A wrapped bound
+  whose container names an impl parameter there no longer gets a forwarding assertion that names
+  the parameter out of scope.
 
 ### Removed
 
-- **Breaking: the obligation-graph API**, without a deprecation period: `ranked::
-  process_module_with_graph`, `ranked::finalize::finalize_with_graph` (and their `emit_contracts`
-  re-spelling), `structural::process_module_with_graph`, the `decycle::analysis` module
+- **Breaking: the obligation-graph API is removed**, with no deprecation period:
+  `ranked::process_module_with_graph`, `ranked::finalize::finalize_with_graph` (and its
+  `emit_contracts` form), `structural::process_module_with_graph`, the `decycle::analysis` module
   (`analyze_module`, `analyze_items`, `cyclic_subgraph`, `with_nodes`, `EdgeKind`) and the
-  `decycle::safegraph` re-export. The engines take their participants from the module's own
-  spelling only. The plain programmatic entry points stay: `ranked::process_module`,
-  `ranked::process_module_at`, `ranked::finalize::finalize` (with its `AlsoRank` hook) and
-  `structural::process_module`/`process_module_at`, behind the `api` feature as before.
+  `decycle::safegraph` re-export. The engines now read the cycle from the module's spelling only,
+  and share leaf premises themselves (see **Changed**). The plain entry points stay, behind the
+  `api` feature: `process_module` and `process_module_at` of both engines, and
+  `ranked::finalize::finalize` with its `AlsoRank` hook.
 
-  **Migrating a macro that generates the impls it hands an engine** (the graph's use case): spell
-  the module for the engine instead of stating its cycle — bring each routed trait in with
-  `#[decycle] use path::to::Trait;` and call the plain `process_module`, with
-  - every impl header naming the routed trait bare (`impl<S, A> Parse<A> for Expr<S>`);
-  - a where-bound naming it bare only when its bounded type names a type the module declares,
-    generated helper types (`#[group]` substructs) included: `Vec<Box<Stmt<S>>>: Parse<A>`;
-  - every other bound naming it fully qualified (`crate::lexer::Integer: ::syan::Parse<A>`), which
-    makes it a premise rather than an edge.
-
-  The leaf premises the graph path used to share across a trait's impls are now shared among each
-  cycle's members by both engines (see **Changed**).
+  **Migrating a macro that generates impls for an engine:** bring in each routed trait with
+  `#[decycle] use path::to::Trait;` and call the plain `process_module`. Then:
+  - name the routed trait bare in every impl header (`impl<S, A> Parse<A> for Expr<S>`);
+  - name it bare in a where-bound only when the bounded type names a type the module declares,
+    generated helper types included (`Vec<Box<Stmt<S>>>: Parse<A>`);
+  - name it by full path in every other bound (`crate::lexer::Integer: ::syan::Parse<A>`), so the
+    bound is a premise, not an edge.
 
 ### Fixed
 
@@ -230,24 +138,16 @@ as **0.9.0**, not as a 0.8 patch.
   marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute
   `decycle` in this scope``) on a trait, or with "place it inside module annotated with
   #[decycle]" on a `use`. Arguments on the second marker now give the same error as on the first.
-- **A cycle that alternates between traits shares its premises**, in both engines (`Expr: Eval`
-  needing `Term: Size`, which needs `Expr: Eval`; three traits or more alike). Premises were shared
-  among the impls of one trait only, so `Expr`, the cycle's only `Eval` impl, never received
-  `Term`'s `T: Clone`. With `structural` that was `E0277` on the generated impl (``the trait bound
-  `T: Clone` is not satisfied``); the ranked engine compiled it, but skipped the re-entry
-  registrations that need the premise, and a recursion past the floor panicked ("re-entry fn not
-  registered before the floor was reached"). That was the documented heterogeneous side-bound
-  limitation (`impl<T: Clone> Ca for A<T> where B<T>: Cb` beside `impl<T: Default> Cb for B<T>
-  where A<T>: Ca`), which now runs unbounded. Each impl now receives the premises of the impls its
-  cyclic bounds reach, whatever their trait, with the generic parameters mapped through the bound
-  (not matched by name), as described for the structural engine under **Changed**. The ranked
-  engine only carries a premise its registration check reads the same way, so it leaves out a
-  premise naming `Self`, and a premise with a trait bound that names a lifetime other than
-  `'static`, has a `for<..>` binder, names a const parameter or projects from a parameter
-  (`T::Out`), or has a parameter in `Fn(..)` sugar or an associated-item constraint of the bound;
-  a side bound of that kind still fails closed past the floor. A premise given to a parameter that
-  has inline bounds joins them (`impl<T: Clone + Default>`), so the generated impl does not trip
-  `clippy::multiple_bound_locations` on the user's impl header.
+- **A cycle that alternates between traits now shares its premises, in both engines**
+  (`Expr: Eval` needs `Term: Size`, which needs `Expr: Eval`). Premises used to be shared only
+  among impls of one trait. With `structural` this was `E0277` (``the trait bound `T: Clone` is
+  not satisfied``). With the ranked engine, a recursion past the floor panicked ("re-entry fn not
+  registered before the floor was reached"). This lifts the documented heterogeneous side-bound
+  limitation. The ranked engine still leaves out some premises, and such a side bound still panics
+  past the floor: one that names `Self`, or whose bound has a non-`'static` lifetime, a `for<..>`
+  binder, a const parameter, a projection like `T::Out`, `Fn(..)` sugar or an associated-item
+  constraint. A premise on a parameter with inline bounds joins them, so
+  `clippy::multiple_bound_locations` stays quiet.
 - **Ranked engine: a call whose rank nothing pins is now a compile error (`E0283`), not a run-time
   panic.** Examples: `self.base()` in an impl of another trait with no `Self: Base`, or
   `(B, Foreign).step(n)` through `impl<X: Loop, Y: Loop> Loop for (X, Y)` when `Foreign`'s impl is
@@ -276,22 +176,17 @@ as **0.9.0**, not as a 0.8 patch.
   as an edge of the cycle, found no impl to descend into and gave up, and the premise was not
   shared with the member's siblings. It is now a premise like any other, and it is shared, also
   when that type has the name of a member (`crate::other::Stmt` beside a member `Stmt`).
-- **Structural engine: a body sees another member's associated types.** The engine keeps a bare
-  cyclic bound (`Stmt<S>: Tr<A>`) as a where-clause on the impl that runs the body, to pin the
-  body's generics, and a where-clause hides the member's impl: `<Stmt<S> as Tr<A>>::Error` stayed an
-  opaque projection there. A body that needed it to be `Stmt`'s own error failed to compile
-  (`E0277`, "`?` couldn't convert the error", or `E0308` for a value of that type), however the
-  call was spelled. The kept bound now states the associated types of the member's impl
-  (`Stmt<S>: Tr<A, Error = <Leaf as crate::Tr<A>>::Error>`), with the impl's parameters mapped
-  through the bound, which is the binding callers had to write by hand. A binding is added only
-  when exactly one impl of the module matches the bound and the type mentions neither `Self` nor
-  a cycle member; a generic associated type, a `#[cfg]`-gated one, and one the bound already
-  binds are left as written.
-  - The ranked engine is unchanged. There, a body sees the member's type when it calls by the
-    trait's path (`<Stmt<S> as crate::Tr<A>>::run`), and not by the bare name. The binding is not
-    added to its rank-lowered bounds: once both bounds of a two-member cycle carry one, a method
-    call whose rank the trait solver infers overflows (`E0275`) in a module that compiles without
-    them (`type Out = i64` on both members is enough). Bindings written by hand do the same.
+- **Structural engine: a body now sees another member's associated types.** The engine keeps a
+  bare cyclic bound (`Stmt<S>: Tr<A>`) as a where-clause on the impl that runs the body, to pin its
+  generics. That where-clause hid `Stmt`'s impl, so `<Stmt<S> as Tr<A>>::Error` was opaque in the
+  body, and a body that needed it to be `Stmt`'s own error failed to compile (`E0277` on `?`, or
+  `E0308`). The kept bound now states the associated types of the member's impl
+  (`Stmt<S>: Tr<A, Error = X>`), as you would write by hand. This is done only when exactly one
+  impl of the module matches the bound and the type names neither `Self` nor a cycle member. A
+  generic or `#[cfg]`-gated associated type, or one the bound already binds, is left as written.
+  The ranked engine is unchanged: there, a body sees the type only when it calls by the trait's
+  path (`<Stmt<S> as crate::Tr<A>>::run`). Adding the binding to its bounds would make a call whose
+  rank is inferred overflow (`E0275`).
 
 ## [0.8.1] — 2026-11-30
 

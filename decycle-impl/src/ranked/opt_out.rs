@@ -1,55 +1,48 @@
 //! Report an opt-out bound that is on a cycle, in the user's terms, before rustc overflows on it.
 //!
 //! A bound that names one of the module's own types by a path (`where crate::m::C: Loop`) is the
-//! opt-out: the engine leaves it as written, an ordinary premise on the original trait. When `C`'s
-//! impl leads back to the impl that carries the bound, the premise is a plain trait cycle again,
-//! and rustc overflows on it (`E0275`) — reporting an obligation on the engine's generated
-//! `…Ranked` trait, which names nothing the user wrote. This pass predicts that overflow and
-//! reports it at the bound instead.
+//! opt-out. The engine leaves it as written, a plain premise on the original trait. When `C`'s impl
+//! leads back to the impl carrying the bound, rustc overflows (E0275) on an obligation of the
+//! generated `…Ranked` trait, which names nothing the user wrote. This pass predicts that overflow
+//! and reports it at the bound instead.
 //!
 //! # When it reports
 //!
-//! Only with `module = path`, which is what proves that `crate::m::C` is this module's `C`
-//! ([`ModuleScope::own_type_by_path`]); without it nothing is reported. And only when the overflow
-//! is certain, because an error here must never reject a program that compiles. The pass therefore
-//! reads a deliberately small graph, one per `#[decycle]` trait:
+//! Only with `module = path`, which proves `crate::m::C` is this module's `C`. And only when the
+//! overflow is certain, because an error here must never reject a program that compiles. So the
+//! pass reads a small graph per `#[decycle]` trait:
 //!
-//! - **nodes** are the impls the engine takes over (trait and self type bare, or `self::`) that are
-//!   concrete: no generic parameters at all, a self type that is a struct, enum or union declared in
-//!   the module, named without arguments, and the only impl of the trait for that type. An impl with
-//!   any attribute other than a lint or a doc comment (a `#[cfg]`, an attribute macro) is no node,
-//!   since it may not exist, or not as written, once it expands.
-//! - **edges** are the bounds of a node's `where` clause that name the same trait, bare, on another
-//!   node: a bare type (`B: Loop`) is a cycle edge, which the engine ranks; a path to an own type
-//!   (`crate::m::C: Loop`) is an opt-out edge, which it leaves as written.
+//! - **nodes** are the concrete impls the engine takes over: no generic parameters, a self type
+//!   that is a struct, enum or union declared in the module and named without arguments, and the
+//!   only impl of the trait for that type. An impl with any attribute but a lint or a doc comment
+//!   is no node, since it may change once it expands.
+//! - **edges** are a node's `where` bounds naming the same trait, bare, on another node. A bare
+//!   type (`B: Loop`) is a cycle edge, which the engine ranks. A path to an own type
+//!   (`crate::m::C: Loop`) is an opt-out edge, left as written.
 //!
-//! A bound on anything else (a generic impl such as `impl<T> Loop for Wrap<T> where T: Loop`, a type
-//! with arguments, another trait, an associated-type constraint, a `for<'a>` binder) is no edge, so
-//! a chain through it is never judged: whether it leads back can depend on the instantiation, and
-//! the pass leaves it to rustc.
+//! A bound on anything else (a generic impl, a type with arguments, another trait, an
+//! associated-type constraint, a `for<'a>` binder) is no edge. Whether such a chain leads back can
+//! depend on the instantiation, so the pass leaves it to rustc.
 //!
-//! Every predicate on a concrete chain is *global* (it names no generic parameter), and rustc proves
-//! a global `where` predicate where it is written, from no assumptions. So an opt-out edge from `A`
-//! to `C` overflows exactly when proving `C: Loop` from `C`'s impl reaches `A`'s impl again, which
-//! carries the same premise. On the engine's rank chain that is a reachability question with a
-//! depth: the original trait enters `C`'s rank chain at the top rank, `recurse_level`; each cycle
-//! edge descends one rank, and the floor (rank 0) has none; an opt-out edge, a premise, is kept at
-//! every rank, the floor included, and re-enters its target at the top. A chain of more cycle
-//! edges than `recurse_level` reaches the floor before it reaches `A`, and then the program
-//! compiles, so nothing is reported (a call that reaches the floor on such a chain fails closed at
-//! run time, "re-entry fn not registered"; this pass does not change that). The search runs over
-//! `(node, rank)` pairs to tell the two apart.
+//! Every predicate on a concrete chain is global, and rustc proves a global predicate where it is
+//! written, from no assumptions. So an opt-out edge from `A` to `C` overflows exactly when proving
+//! `C: Loop` reaches `A`'s impl again. On the rank chain this is reachability with a depth. The
+//! original trait enters `C`'s chain at the top rank, `recurse_level`. Each cycle edge descends
+//! one rank, and the floor (rank 0) has none. An opt-out edge is kept at every rank and re-enters
+//! its target at the top. A chain with more cycle edges than `recurse_level` reaches the floor
+//! first. Then the program compiles, so nothing is reported (a call that reaches the floor still
+//! fails at run time). The search runs over `(node, rank)` pairs to tell these apart.
 //!
-//! The module's own attributes must be inert too (a lint level, a doc comment): a module under a
-//! `#[cfg]` that is off compiles whatever it contains.
+//! The module's own attributes must be inert too: a module under an off `#[cfg]` compiles
+//! whatever it contains.
 //!
 //! # What the user then sees
 //!
 //! One error per such bound, at the type as written, naming the cycle by the module's types
 //! (`A` → `C` → `A`), with the bare spelling as the fix. The module is then emitted without the
-//! engine (the abort's fallback), where the impls would overflow on their own cycles, so the
-//! fallback drops the global bounds of the `#[decycle]` traits ([`quiet`]): the impls hold
-//! unconditionally, the bodies still type-check, and the new errors stand alone.
+//! engine. Its impls would overflow on their own cycles, so `quiet` drops the global bounds of the
+//! `#[decycle]` traits: the impls hold unconditionally, the bodies still type-check, and the new
+//! errors stand alone.
 
 use crate::module_path::ModuleScope;
 use crate::names::bare_ident;
@@ -60,7 +53,7 @@ use syn::{
     TypePath, WherePredicate,
 };
 
-/// An opt-out bound on a cycle, as [`opt_out_cycles`] reports it.
+/// An opt-out bound on a cycle, as `opt_out_cycles` reports it.
 pub(crate) struct OptOutCycle {
     /// The type the bound names, as written (`crate::m::C`): the span of the error.
     pub(crate) at: Type,
@@ -68,10 +61,10 @@ pub(crate) struct OptOutCycle {
     pub(crate) help: String,
 }
 
-/// Every opt-out bound of `contents` that is certain to overflow; see the module docs.
+/// Every opt-out bound of `contents` that is certain to overflow, in source order.
 ///
-/// `contents` are the module's items after peeling, `routed` the `#[decycle]` traits, and
-/// `recurse_level` the engine's top rank. The result is in source order.
+/// `contents` are the module's items after peeling. `routed` are the `#[decycle]` traits, and
+/// `recurse_level` the top rank.
 pub(crate) fn opt_out_cycles(
     contents: &[Item],
     scope: &ModuleScope,
@@ -85,8 +78,8 @@ pub(crate) fn opt_out_cycles(
             _ => None,
         })
         .collect();
-    // (trait, self type) of every impl the engine takes over, with whether it is a concrete node.
-    // A pair with more than one impl (only possible when `#[cfg]` picks one) is no node.
+    // (trait, self type) of each impl the engine takes over, with whether it is a concrete node.
+    // A pair with more than one impl (possible only with `#[cfg]`) is no node.
     let mut candidates: BTreeMap<(String, String), Vec<(bool, &ItemImpl)>> = BTreeMap::new();
     for im in &impls {
         let Some(trait_name) = adopted_trait(im, routed) else {
@@ -154,8 +147,8 @@ enum Edge {
 }
 
 impl<'a> Graph<'a> {
-    /// The bounds of `im` (a node) naming `trait_name` on another node, with their kind: the
-    /// target's name, the bounded type and its path as written.
+    /// The bounds of `im` (a node) naming `trait_name` on another node: the kind, the target's
+    /// name, and the bounded type and its path as written.
     fn edges<'i>(
         &self,
         im: &'i ItemImpl,
@@ -197,14 +190,11 @@ impl<'a> Graph<'a> {
             .collect()
     }
 
-    /// The shortest chain of types from `from` (entered through the original trait, at the top
-    /// rank) to `to`'s impl, at any rank: `[from, .., to]`, or `None` when the rank chain never
-    /// reaches it.
+    /// The shortest chain of types from `from` (entered through the original trait at the top
+    /// rank) to `to`'s impl at any rank: `[from, .., to]`, or `None` when it is never reached.
     ///
-    /// Searched over `(node, ranks left)` with the crate's graph machinery (`crate::graph`, as for
-    /// the obligation graph in `crate::analysis` and `sharing_sources`). The top rank is capped at
-    /// the number of nodes: a chain never needs a longer run of cycle edges than that, so the
-    /// answer is the same, and the search stays small for a large `recurse_level`.
+    /// Searched over `(node, ranks left)`. The top rank is capped at the number of nodes: no chain
+    /// needs a longer run of cycle edges, so the answer is the same and the search stays small.
     fn chain_back(
         &self,
         from: &str,
@@ -264,15 +254,15 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// The routed trait an impl the engine takes over implements, by name: a bare (or `self::`) trait
-/// path of one segment without arguments, not negative.
+/// The routed trait an impl the engine takes over implements, by name: a bare or `self::` trait
+/// path without arguments, not negative.
 fn adopted_trait(im: &ItemImpl, routed: &HashSet<Ident>) -> Option<String> {
     let (bang, path, _) = im.trait_.as_ref()?;
     let ident = bare_plain_ident(path).filter(|i| bang.is_none() && routed.contains(*i))?;
     Some(crate::helper::unraw(ident))
 }
 
-/// Is `im` (an impl of a routed trait for the bare `head`) a concrete node? See the module docs.
+/// Whether `im` (an impl of a routed trait for the bare `head`) is a concrete node.
 fn is_concrete(im: &ItemImpl, head: &Ident, scope: &ModuleScope) -> bool {
     let Type::Path(TypePath { qself: None, path }) = &*im.self_ty else {
         return false;
@@ -284,16 +274,17 @@ fn is_concrete(im: &ItemImpl, head: &Ident, scope: &ModuleScope) -> bool {
         && im.attrs.iter().all(is_inert)
 }
 
-/// An attribute that changes nothing about which items exist, or how: a lint level or a doc
-/// comment. Anything else (`#[cfg]`, `#[cfg_attr]`, an attribute macro) may remove or rewrite the
-/// item once it expands, after this pass has read it.
+/// An attribute that does not change which items exist, or how: a lint level or a doc comment.
+/// Anything else (`#[cfg]`, an attribute macro) may remove or rewrite the item after this pass
+/// reads it.
 pub(crate) fn is_inert(attr: &Attribute) -> bool {
     ["allow", "warn", "deny", "forbid", "expect", "doc"]
         .iter()
         .any(|name| attr.path().is_ident(name))
 }
 
-/// Is `bound` the plain bound `trait_name` (bare or `self::`, no arguments, no modifier, no binder)?
+/// Whether `bound` is the plain bound `trait_name` (bare or `self::`, no arguments, modifier or
+/// binder).
 fn names_trait(bound: &TypeParamBound, trait_name: &str) -> bool {
     let TypeParamBound::Trait(TraitBound {
         paren_token: None,
@@ -307,14 +298,13 @@ fn names_trait(bound: &TypeParamBound, trait_name: &str) -> bool {
     bare_name(path).is_some_and(|name| name == trait_name)
 }
 
-/// The ident a bare (or `self::`) path of one segment without arguments spells
-/// ([`bare_ident`], whose named segment is the last).
+/// The ident a bare or `self::` path without arguments spells.
 fn bare_plain_ident(path: &Path) -> Option<&Ident> {
     let ident = bare_ident(path)?;
     path.segments.last()?.arguments.is_none().then_some(ident)
 }
 
-/// The name a bare (or `self::`) path of one segment without arguments spells.
+/// The name a bare or `self::` path without arguments spells.
 fn bare_name(path: &Path) -> Option<String> {
     bare_plain_ident(path).map(crate::helper::unraw)
 }
@@ -355,13 +345,12 @@ fn report(
     }
 }
 
-/// `item`, for the fallback emitted after the errors: an impl's `where` predicates that name no
-/// generic parameter of the impl (nor `Self`) lose their bounds on the traits in `routed`.
+/// `item` for the fallback emitted after the errors: each `where` predicate that names no generic
+/// parameter of the impl (nor `Self`) loses its bounds on the traits in `routed`.
 ///
-/// rustc proves such a global predicate where it is written, so on a cycle (the reported one, or
-/// the cycles the engine would have broken) each one is an `E0275` of its own. Without them the
-/// impls hold unconditionally, which is all the bodies need; the bounds on generic parameters,
-/// which bodies do rely on, stay.
+/// rustc proves such a global predicate where it is written, so on a cycle each one is an E0275
+/// of its own. Without them the impls hold unconditionally, which is all the bodies need. Bounds
+/// on generic parameters, which bodies rely on, stay.
 pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
     let Item::Impl(im) = &mut item else {
         return item;
@@ -395,8 +384,8 @@ pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
     item
 }
 
-/// Does a bound name a routed trait, by its last segment (any spelling: the fallback drops the
-/// path-spelled opt-out of a trait, `crate::m::Loop`, as well)?
+/// Whether a bound names a routed trait by its last segment, in any spelling. The fallback drops
+/// a path-spelled opt-out (`crate::m::Loop`) too.
 fn names_routed(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
     matches!(bound, TypeParamBound::Trait(TraitBound { path, .. })
         if path.segments.last().is_some_and(|seg| routed.contains(&seg.ident)))

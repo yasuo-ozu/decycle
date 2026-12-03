@@ -6,10 +6,8 @@ fn expand(module: syn::ItemMod) -> String {
     crate::structural::process_module(module, &parse_quote!(::decycle)).to_string()
 }
 
-/// The impls of a cycle (here `A`, `B`, both of trait `Tr`) share their leaf premises: each one's
-/// generated impls — the terminator's and the natural type's — carry the other's, so `A`'s
-/// terminator, which reaches `B` through `B`'s natural impl, can prove `T: Clone`. An impl outside
-/// the cycle (`C`) and a disjoint cycle (`D`, `E`) are re-emitted, or generated, without them.
+/// Cycle members `A` and `B` share leaf premises, so `A`'s impls also carry `B`'s `T: Clone`.
+/// `C` (outside the cycle) and the disjoint cycle `D`, `E` do not get it.
 #[test]
 fn cycle_members_share_their_leaf_premises() {
     let out = expand(parse_quote! {
@@ -56,10 +54,8 @@ fn cycle_members_share_their_leaf_premises() {
     }
 }
 
-/// A cycle that alternates between traits shares its premises too, with the parameters mapped
-/// through the cycle's bounds: `Term`'s `U: Clone` reaches `Expr` (the cycle's only `Eval` impl)
-/// as `T: Clone`, through `Term: Size<T>`. `Term`'s `U: 'u` names a lifetime no bound fixes on
-/// `Expr`'s side and stays where it is; a same-trait cycle beside it (`L`, `R`) keeps its own.
+/// A cross-trait cycle shares premises through its bounds: `Term`'s `U: Clone` reaches `Expr` as
+/// `T: Clone`. `U: 'u` has no mapping and stays on `Term`. The `L`, `R` cycle keeps its own.
 #[test]
 fn cross_trait_cycle_members_share_their_mapped_premises() {
     let out = expand(parse_quote! {
@@ -105,11 +101,8 @@ fn cross_trait_cycle_members_share_their_mapped_premises() {
     }
 }
 
-/// `Self` is found wherever a signature can spell it — the expression of an array length or of a
-/// const argument, and an attribute of a fn pointer's parameter, included — so a parameter that
-/// mentions it there is cast into the terminator's space like any other `Self`-mentioning one
-/// (`unsafe { cast::<..>(xa) }`). Those positions used to be skipped, and the parameter forwarded
-/// as written.
+/// `Self` in an array length, a const argument, or a fn-pointer parameter attribute still makes
+/// the parameter cast, like any other `Self`-mentioning parameter.
 #[test]
 fn self_in_an_array_length_a_const_argument_or_an_attribute_is_cast() {
     let out = expand(parse_quote! {

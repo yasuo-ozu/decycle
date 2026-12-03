@@ -1,7 +1,6 @@
-//! Equivalence tests: each scenario is instantiated under BOTH algorithms — the existing ranked engine
-//! (`#[decycle]`) and the structural unroll (`#[decycle(structural)]`) — and the same assertions are
-//! run against both, proving the structural algorithm is a behavioural drop-in for the common case
-//! (method-based recursion, no growing type arguments).
+//! Equivalence tests: each scenario runs under both engines, ranked (`#[decycle]`) and structural
+//! (`#[decycle(structural)]`), with the same assertions. So the structural engine is a drop-in
+//! for the common case (method-based recursion, no growing type arguments).
 
 /// Emit the module body twice (ranked + structural) and run `$body` against each.
 macro_rules! both {

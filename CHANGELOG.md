@@ -109,7 +109,8 @@ as **0.9.0**, not as a 0.8 patch.
     the trait and the types of a bound (`where Y: super::Eval`, `where crate::m::Term: Eval`) and
     the self type of an impl (`impl Eval for crate::m::Term`) used to be matched by their last
     segment. They are now the opt-out and are emitted as written; `impl Loop for crate::other::B`
-    beside a cycle member `B` is no longer `E0119`, and a bound on a foreign wrapper sharing a
+    beside a cycle member `B`, or `impl Eval for <Q as P>::Out` beside a member `Out`, is no longer
+    `E0119`, and a bound on a foreign wrapper sharing a
     member's name (`where crate::other::B<B>: Loop`) is a wrapper around the member (forwarded,
     with its assertion), no longer `E0107`. Reading bound types through `syn`'s visitor also
     changes two classifications: a member inside an associated-type binding is seen
@@ -172,6 +173,14 @@ as **0.9.0**, not as a 0.8 patch.
     `#[decycle]` module);
   - `#[decycle]` on a trait alias (`#[decycle] is not supported on a trait alias`). The marker used
     to be left on the alias, where it failed as an unknown attribute.
+- **In a module with a cycle, the markers are checked only where the engine takes them**, item by
+  item in source order, so the first faulty item is the one reported. The value-generic growth
+  pre-pass, which runs first, used to check the markers of the module's traits and `use`s on its
+  way, and reported a marker with arguments (`#[decycle] takes no arguments on an item inside a
+  #[decycle] module`) ahead of everything: ahead of a glob `#[decycle] use` or a marked trait alias
+  earlier in the module (`tests/ui/marker_args_after_glob_use.rs`), ahead of a second marker with
+  arguments on an earlier item, and ahead of the growth itself, which the structural engine now
+  reports first (`tests/ui/value_generic_growth_before_marker_args_structural.rs`).
 
 ### Removed
 

@@ -387,7 +387,7 @@ is a compile error, `E0283` ("type annotations needed", on `…BaseRanked…<_>`
 
 The same holds for a call through an impl of the module whose ranked step cannot apply: a pair impl
 `impl<X: Loop, Y: Loop> Loop for (X, Y)` called as `(B, crate::other::Leaf).step(n)`, with `Leaf`'s
-impl outside the module (a bound `(B, crate::other::Leaf): Loop` is read as the bounds of its parts,
+impl outside the module (a bound `(B, crate::other::Leaf): Loop` is re-targeted at the member `B`,
 so it pins nothing). Call the pair by path, `<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`,
 which needs `Leaf`'s impl in the module too, or the pair impl moved out of it. (Earlier versions
 compiled both shapes, the first only on the next-generation trait solver, and the call then panicked
@@ -566,15 +566,15 @@ resolve in one pass.
     `impl super::Eval for X` for a `#[decycle] use super::Eval`, `impl Eval for crate::m::Term`,
     `where crate::m::Term: Eval`) is the opt-out and is left as written, with or without `module`,
     so a cycle through it fails to compile: with `structural`, rustc's own overflow (`E0275`); with
-    the ranked engine an `E0275` too, which may name its internal `…Ranked` traits. A wrapped
-    bound is read as the obligations of its parts (a wrapper implements the trait when its type
-    arguments do): `(B, crate::m::C): Eval` is the edge `B: Eval` plus the premise
-    `crate::m::C: Eval`, as written.
+    the ranked engine an `E0275` too, which may name its internal `…Ranked` traits. A wrapped bound
+    with the ranked engine is re-targeted at the bare members inside it, and its other type
+    arguments get no bound (which of them the wrapper's impl constrains is up to that impl), so
+    `(B, crate::m::C): Eval` is the edge `B: Eval` alone, and a body that then calls `C` itself
+    fails to compile (`E0283`: nothing pins the call's rank).
   - With `module`, the ranked engine reports such a cycle itself, in the module's terms, when it
-    is certain: a bound (or a peeled part of one) that names one of the module's own structs,
-    enums or unions by its path (`crate::m::C`, or `super::m::C` resolved against the module
-    path), where `C`'s impl leads back to the impl carrying the bound through impls without
-    generics:
+    is certain: a bound that names one of the module's own structs, enums or unions by its path
+    (`crate::m::C`, or `super::m::C` resolved against the module path), where `C`'s impl leads back
+    to the impl carrying the bound through impls without generics:
 
     ```text
     error: decycle: `crate::m::C` names `C` of this module by its path, so this bound is left as

@@ -223,13 +223,11 @@ fn foreign_wrapper_sharing_a_members_name() {
     assert_eq!(structural_foreign_wrapper::A.step(500), 500);
 }
 
-// ---- a wrapped bound is replaced by the obligations of ALL its parts ----
+// ---- a wrapped bound is re-targeted at its members only ----
 
-// The ranked engine peels a wrapped bound on the contract that a wrapper implements the trait when
-// its type arguments do: a member is an edge, and a part that contains no member stays a premise
-// on the original trait. Those parts used to be dropped, so the body's call through them had no
-// obligation behind it (a run-time "re-entry fn not registered" panic, or a bound that could never
-// hold accepted silently).
+// The ranked engine peels a wrapped bound to the cycle members inside it. A part that contains no
+// member gets no bound: what the wrapper's impl asks of it is up to that impl. The body reaches
+// such a part through the trait's path, on an impl of its own, past the floor too.
 #[decycle::decycle]
 pub mod ranked_parts {
     #[decycle]
@@ -252,8 +250,8 @@ pub mod ranked_parts {
         }
     }
 
-    // ⇒ `B: Loop` (an edge), `crate::other::Leaf: Loop` and `Box<crate::other::Leaf>: Loop`
-    // (premises, which the impls above discharge).
+    // ⇒ `B: Loop` (an edge), and nothing of `crate::other::Leaf` or `Box<crate::other::Leaf>`,
+    // which the body reaches through the impls above.
     impl Loop for A
     where
         (B, crate::other::Leaf): Loop,
@@ -290,7 +288,7 @@ pub mod ranked_parts {
 }
 
 #[test]
-fn ranked_peel_keeps_the_member_free_parts() {
+fn ranked_peel_reaches_member_free_parts_through_their_impls() {
     use ranked_parts::{Loop, A};
     // Every A level adds 200 (the two leaves), every B level 1.
     assert_eq!(A.step(4), 402);
@@ -363,8 +361,7 @@ fn wrapped_bound_with_a_member_free_part() {
     use crate::structural_forwarded_parts::Loop as _;
     assert_eq!(ranked_forwarded_parts::A.step(5), 302);
     assert_eq!(structural_forwarded_parts::A.step(5), 302);
-    // Past the ranked engine's floor: every impl's re-entry fn is registered, the premise
-    // `crate::other::Leaf: Loop` notwithstanding.
+    // Past the ranked engine's floor: every impl's re-entry fn is registered.
     assert_eq!(ranked_forwarded_parts::A.step(61), 3130);
     assert_eq!(structural_forwarded_parts::A.step(61), 3130);
 }

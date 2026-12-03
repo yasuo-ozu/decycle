@@ -12,27 +12,24 @@
 //! surviving cyclic bound has a rankable head, because by that point the ones that *could* be made
 //! rankable already are.
 //!
-//! The contract a peel relies on is that **a wrapper implements the trait when its type arguments
-//! do**. So a wrapper is replaced by the obligations of its parts, and nothing is dropped: a part
-//! that is a cycle member becomes an edge, and a part that contains no member at all stays an
-//! ordinary premise on the original trait, as written — `(B, crate::m::C): Tr` peels to `B: Tr` and
-//! `crate::m::C: Tr`, and `(B, u8): Tr` to `B: Tr` and `u8: Tr`. Dropping those parts (as this pass
-//! once did) left a call the body still makes with no obligation behind it, which the ranked engine
-//! could only discover at run time.
+//! A peel re-targets the bound at the cycle members inside it and claims nothing about the rest of
+//! the wrapper. In particular its other type arguments get no bound: which of them the wrapper's
+//! impl constrains, and by what, is up to that impl, which decycle cannot see (it lives in `std`,
+//! another crate, or wherever the user wrote it). `impl<X: Tr> Tr for (X, u8)` needs nothing of
+//! `u8`, `impl<K, V: Tr> Tr for Map<K, V>` nothing of `K`, `impl<T> Tr for PhantomData<T>` nothing
+//! at all — so `(B, u8): Tr` peels to `B: Tr` alone, never to `B: Tr` and `u8: Tr`. Reading the
+//! other arguments as premises on the trait (a wrapper implements the trait when all its type
+//! arguments do) rejected those wrappers, and narrowed
+//! `impl<T> Tr for A<T> where (B, PhantomData<T>): Tr` to the `T`s with `PhantomData<T>: Tr`.
 //!
 //! Bounds that are not cyclic, and cyclic bounds that already name a rankable head (or target `Self`
 //! or one of the impl's own type parameters), are left as written — but for the spelling of a cycle
 //! member's head, which is made bare (`self::Term` → `Term`): the impls are re-emitted two modules
 //! deeper, where only the bare spelling still names the member.
 
-use crate::names::BareNamed;
 use std::collections::HashSet;
 use syn::punctuated::Punctuated;
-use syn::visit::Visit;
-use syn::{
-    GenericArgument, Ident, ItemImpl, PathArguments, Token, TraitBound, Type, TypeParamBound,
-    TypePath, WherePredicate,
-};
+use syn::{Ident, ItemImpl, Token, TraitBound, Type, TypeParamBound, TypePath, WherePredicate};
 use template_quote::quote;
 
 /// Rewrite every peelable cyclic bound of `item_impl` in place.
@@ -101,9 +98,8 @@ pub(crate) fn peel_cyclic_bounds(
             push(pred.clone(), &mut out);
             continue;
         }
-        let mut parts = Parts::default();
-        parts.decompose(&pt.bounded_ty, cycle_self_heads);
-        if parts.members.is_empty() {
+        let targets = cycle_types_within(&pt.bounded_ty, cycle_self_heads);
+        if targets.is_empty() {
             // Nothing to peel to. Left as written so `validate_impl_where_bounds` can report it
             // against the bound the caller actually wrote.
             push(pred.clone(), &mut out);
@@ -113,10 +109,8 @@ pub(crate) fn peel_cyclic_bounds(
         // lifetime (`for<'a> Wrapper<Sub<'a>>: Tr` ⇒ `for<'a> Sub<'a>: Tr`), which would otherwise be
         // undeclared (E0261).
         let binder = &pt.lifetimes;
-        // A member is an edge; a member-free part is a premise on the original trait, spelled as
-        // written. Both carry the trait bare: a bare bound on a type that is no cycle member is
-        // exactly how a premise reaches `finalize` (it keeps it, un-lowered).
-        for target in parts.members.iter().chain(&parts.premises) {
+        // Each member is an edge. The rest of the wrapper gets no bound: see the module docs.
+        for target in targets {
             push(syn::parse_quote!(#binder #target: #(#cyclic)+*), &mut out);
         }
         // An unrelated extra bound (`T: Tr + Clone`) stays on the ORIGINAL type — peeling it too
@@ -129,102 +123,8 @@ pub(crate) fn peel_cyclic_bounds(
     where_clause.predicates = out;
 }
 
-/// The obligations a wrapped bound stands for, by the peel contract: a wrapper implements the trait
-/// when its type arguments do.
-#[derive(Default)]
-struct Parts {
-    /// The cycle members reached, in their bare spelling, outermost first: the edges.
-    members: Vec<Type>,
-    /// The parts that contain no member, as written: premises on the original trait.
-    premises: Vec<Type>,
-    seen: HashSet<String>,
-}
-
-impl Parts {
-    fn member(&mut self, ty: Type) {
-        if self.seen.insert(quote!(#ty).to_string()) {
-            self.members.push(ty);
-        }
-    }
-
-    fn premise(&mut self, ty: &Type) {
-        if self.seen.insert(quote!(#ty).to_string()) {
-            self.premises.push(ty.clone());
-        }
-    }
-
-    /// Split `ty` into the obligations of its parts.
-    ///
-    /// - A cycle member (bare or `self::`) is an edge. Members inside its own arguments are edges
-    ///   too, as they always were (`Vec<Stmt<Expr>>: Tr` ⇒ `Stmt<Expr>: Tr`, `Expr: Tr`), but the
-    ///   rest of its arguments are the member's business, not parts of a wrapper.
-    /// - A type that contains no member is a premise, as written: `crate::m::C`, `u8`.
-    /// - A wrapper that contains a member is replaced by the obligations of its parts: the type
-    ///   arguments of a path, the elements of a tuple, the referent of a reference or pointer, the
-    ///   element of an array or slice.
-    /// - Anything else that contains a member (`dyn Fn(Stmt)`, `<Stmt as Tr>::Out`, a member inside
-    ///   an associated-type binding) is not a wrapper this contract covers: its members are edges,
-    ///   as before, and nothing else is read from it.
-    fn decompose(&mut self, ty: &Type, heads: &HashSet<Ident>) {
-        let within = cycle_types_within(ty, heads);
-        if within.is_empty() {
-            self.premise(ty);
-            return;
-        }
-        let is_member = matches!(ty, Type::Path(TypePath { qself: None, path })
-            if crate::names::path_names_local_ident(path, heads));
-        if is_member {
-            within.into_iter().for_each(|t| self.member(t));
-            return;
-        }
-        match ty {
-            Type::Path(TypePath { qself: None, path }) => {
-                for seg in &path.segments {
-                    match &seg.arguments {
-                        PathArguments::AngleBracketed(args) => {
-                            for arg in &args.args {
-                                match arg {
-                                    GenericArgument::Type(t) => self.decompose(t, heads),
-                                    // A lifetime or a const names no type; a binding or a
-                                    // constraint is no part of the wrapper.
-                                    other => {
-                                        self.members_in(heads, |v| v.visit_generic_argument(other))
-                                    }
-                                }
-                            }
-                        }
-                        PathArguments::Parenthesized(args) => self
-                            .members_in(heads, |v| v.visit_parenthesized_generic_arguments(args)),
-                        PathArguments::None => {}
-                    }
-                }
-            }
-            Type::Tuple(t) => t.elems.iter().for_each(|e| self.decompose(e, heads)),
-            Type::Reference(r) => self.decompose(&r.elem, heads),
-            Type::Ptr(p) => self.decompose(&p.elem, heads),
-            Type::Array(a) => self.decompose(&a.elem, heads),
-            Type::Slice(s) => self.decompose(&s.elem, heads),
-            Type::Paren(p) => self.decompose(&p.elem, heads),
-            Type::Group(g) => self.decompose(&g.elem, heads),
-            _ => within.into_iter().for_each(|t| self.member(t)),
-        }
-    }
-
-    /// The members `visit` finds in a node that is no part of a wrapper, as edges.
-    fn members_in<'ast>(
-        &mut self,
-        heads: &HashSet<Ident>,
-        visit: impl FnOnce(&mut BareNamed<'_, 'ast>),
-    ) {
-        let is_member = |i: &Ident| heads.contains(i);
-        let mut v = BareNamed::new(&is_member);
-        visit(&mut v);
-        bare_spelled(v.found).for_each(|t| self.member(t));
-    }
-}
-
 /// Every cycle-member type appearing anywhere inside `ty`, outermost first (a member found twice is
-/// listed twice; [`Parts::member`] keeps the first).
+/// listed twice; the peel's `push` keeps the first predicate).
 ///
 /// A member is recognised only by a **bare** (or `self::`-qualified) ident — the same rule
 /// [`crate::names::is_routed_bound`] applies to the trait side. A multi-segment path is an outer

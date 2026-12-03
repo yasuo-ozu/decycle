@@ -45,8 +45,7 @@ as **0.9.0**, not as a 0.8 patch.
   module's terms, where rustc would report `E0275` on the engine's internals (``overflow evaluating
   the requirement `A: ranked_traits…::LoopRanked…<((((((_,),),),),),)>` ``). A bound that names one
   of the module's own structs, enums or unions by its path, `<module>::C` or a `super::m::C` that is
-  the same path once `super` is resolved against the module path, directly
-  (`where crate::m::C: Loop`) or as a part a peeled wrapper keeps (`(B, crate::m::C): Loop`), is
+  the same path once `super` is resolved against the module path (`where crate::m::C: Loop`), is
   checked as if it were bare. When `C`'s impl leads back to the impl carrying the bound, the error
   is at the bound, with the cycle:
 
@@ -122,16 +121,14 @@ as **0.9.0**, not as a 0.8 patch.
   - **`self::`**: a `self::` self type (`impl Eval for self::Term`) or bound type
     (`where self::Term: Eval`) is the bare member in both engines. The ranked engine used to drop it
     out of the cycle (an `E0275` wall naming `EvalRanked…`).
-  - **ranked, wrapped bounds**: a cyclic bound on a wrapper is replaced by the obligations of all
-    its parts, on the contract that a wrapper implements the trait when its type arguments do. A
-    cycle member is an edge, as before, and a part that contains no member is now kept as a premise
-    on the original trait, as written: `(B, crate::m::C): Loop` is `B: Loop` and
-    `crate::m::C: Loop`, `(B, u8): Loop` is `B: Loop` and `u8: Loop`. Those parts used to be
-    dropped, so a path-spelled cycle type inside a wrapper (`(B, crate::m::C)`, `Vec<(B,
-    crate::m::C)>`, `Box<(B, Box<crate::m::C>)>`) panicked at run time ("re-entry fn not registered
-    before the floor was reached") where it now fails to compile, and a bound that cannot hold
-    (`(B, u8): Loop` with no `u8` impl) was accepted where it is now `E0277`. The `for<..>` binder
-    and the extra non-cyclic bounds of the predicate are kept as before.
+  - **ranked, wrapped bounds** (unchanged): a bound on a wrapper (`Vec<Box<Term>>: Loop`,
+    `(B, u8): Loop`) is still re-targeted at the bare members inside it (`Term: Loop`, `B: Loop`),
+    and the wrapper's other type arguments get no bound, since which of them the wrapper's impl
+    constrains is up to that impl, which decycle does not see (`impl<X: Loop> Loop for (X, u8)`
+    needs nothing of `u8`). A member spelled by a path inside a wrapper (`(B, crate::m::C): Loop`)
+    is neither an edge nor a bound, and a body that calls `C` itself makes a call that no bound of
+    the impl pins: `E0283`, through the floor's decoy twin (see **Fixed**;
+    `tests/ui/module_absolute_bound_peeled.rs`).
 - **The structural engine shares premises among the members of each cycle, always**, as the
   ranked engine does: each impl of a trait in a cycle gets the `where`-predicates of the cycle's
   other impls of that trait that are no edge of the cycle (its leaf premises). A member's generated

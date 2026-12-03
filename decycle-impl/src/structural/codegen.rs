@@ -1691,17 +1691,60 @@ fn reduce_generics(
         } else {
             // bare cyclic bound: dropped from `reduced` (breaks the cycle) but the FULL (Self-resolved)
             // predicate is kept in `local` so the bare bound still pins generics on-sight through the
-            // natural impl.
+            // natural impl. Kept as a where-clause, it would hide the member's impl from the body, so
+            // it states the member's associated types too.
             if let Some(s) = survivor {
                 reduced_preds.push(s);
             }
-            local_preds.push(WherePredicate::Type(pt.clone()));
+            let kept = with_member_bindings(pt, &refs, scc, model, &member_set, generics);
+            local_preds.push(WherePredicate::Type(kept));
         }
     }
 
     finish_where(&mut reduced, reduced_preds);
     finish_where(&mut local, local_preds);
     (reduced, local, wrapped)
+}
+
+/// The bare-member predicate kept in `local`, with each cyclic bound stating the associated types
+/// of the member's impl (`Stmt<S>: Tr<A>` → `Stmt<S>: Tr<A, Error = X>`). As a where-clause, the
+/// bound takes precedence over that impl, so without the binding `<Stmt<S> as Tr<A>>::Error` is
+/// opaque in the body. See [`super::member_bindings`] for when a binding is added.
+fn with_member_bindings(
+    pt: &syn::PredicateType,
+    refs: &[String],
+    scc: &Scc,
+    model: &Model,
+    member_set: &HashSet<String>,
+    receiving: &syn::Generics,
+) -> syn::PredicateType {
+    let mut out = pt.clone();
+    for b in out.bounds.iter_mut() {
+        let syn::TypeParamBound::Trait(tb) = b else {
+            continue;
+        };
+        let Some(seg) = tb.path.segments.last() else {
+            continue;
+        };
+        let key = seg.ident.to_string();
+        if !refs.iter().any(|r| scc.contains(r, &key)) {
+            continue;
+        }
+        let impls = model
+            .impls
+            .iter()
+            .filter(|ib| ib.trait_key == key)
+            .map(|ib| &ib.item);
+        let bindings = super::member_bindings::member_bindings(
+            &pt.bounded_ty,
+            seg,
+            impls,
+            member_set,
+            receiving,
+        );
+        super::member_bindings::add_bindings(&mut tb.path, bindings);
+    }
+    out
 }
 
 fn finish_where(

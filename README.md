@@ -205,6 +205,7 @@ mod cycle {
 | Arg mentioning `Self`: **`fn(&Self)`** / **`&dyn Fn(&Self)`** | ✗ | **✓** |
 | Non-`#[decycle]` **supertrait** on the trait | **✓** | ✗ |
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
+| Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | only through the trait's path (`<Stmt as crate::m::Tr>::run(..)`); by the bare name it is an opaque projection | **✓** |
 
 > **Note on closures (ranked engine, unbounded mode only).** With
 > `support_infinite_cycle = true` (the default), instantiating a cyclic method with a closure or

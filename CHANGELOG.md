@@ -3,6 +3,27 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Structural engine: a body sees another member's associated types.** The engine keeps a bare
+  cyclic bound (`Stmt<S>: Tr<A>`) as a where-clause on the impl that runs the body, to pin the
+  body's generics, and a where-clause hides the member's impl: `<Stmt<S> as Tr<A>>::Error` stayed an
+  opaque projection there. A body that needed it to be `Stmt`'s own error failed to compile
+  (`E0277`, "`?` couldn't convert the error", or `E0308` for a value of that type), however the
+  call was spelled. The kept bound now states the associated types of the member's impl
+  (`Stmt<S>: Tr<A, Error = <Leaf as crate::Tr<A>>::Error>`), with the impl's parameters mapped
+  through the bound, which is the binding callers had to write by hand. A binding is added only
+  when exactly one impl of the module matches the bound and the type mentions neither `Self` nor
+  a cycle member; a generic associated type, a `#[cfg]`-gated one, and one the bound already
+  binds are left as written.
+  - The ranked engine is unchanged. There, a body sees the member's type when it calls by the
+    trait's path (`<Stmt<S> as crate::Tr<A>>::run`), and not by the bare name. The binding is not
+    added to its rank-lowered bounds: once both bounds of a two-member cycle carry one, a method
+    call whose rank the trait solver infers overflows (`E0275`) in a module that compiles without
+    them (`type Out = i64` on both members is enough). Bindings written by hand do the same.
+
 ## [0.8.1] — 2026-11-30
 
 ### Fixed

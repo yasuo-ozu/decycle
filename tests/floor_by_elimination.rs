@@ -5,9 +5,8 @@
 //! impl cannot apply. Each floor has a decoy twin, so such a call is E0283
 //! (`tests/ui/ranked_floor_by_elimination*.rs`), not a run-time panic. The spellings below fix the
 //! rank and must compile and run past the floor on every solver: a `Self: Base` bound, a
-//! supertrait (`trait Eval: Base`), and a call by path through the public trait. For a pair, the
-//! call by path needs every part implemented in the module, or the pair impl outside it. With the
-//! pair impl in the module and a part implemented outside, the call by path is E0277.
+//! supertrait (`trait Eval: Base`), and a call by path through the public trait. A pair impl with
+//! a part outside the module can also be called by method (`tests/wrapper_bridge.rs`).
 
 #![allow(dead_code)]
 

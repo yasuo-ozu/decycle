@@ -197,6 +197,52 @@ pub mod path_member_through_wrapper {
     }
 }
 
+/// The module implements the wrapper itself, bounding its first element only. The wrapper is kept
+/// whole, so a call through it is ranked, and the premises beside it are what the module's impl
+/// demands of its parts: nothing of `u8`.
+#[decycle::decycle]
+pub mod own_wrapper_bounding_one_element {
+    #[decycle]
+    pub trait Loop {
+        fn step(&self, n: u32) -> u32;
+    }
+
+    pub struct A;
+    pub struct B;
+
+    impl<X: Loop, Y> Loop for (X, Y) {
+        fn step(&self, n: u32) -> u32 {
+            self.0.step(n)
+        }
+    }
+
+    impl Loop for A
+    where
+        (B, u8): Loop,
+    {
+        fn step(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                (B, 7u8).step(n - 1) + 1
+            }
+        }
+    }
+
+    impl Loop for B
+    where
+        A: Loop,
+    {
+        fn step(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                A.step(n - 1) + 1
+            }
+        }
+    }
+}
+
 impl<X: path_member_through_wrapper::Loop, Y: path_member_through_wrapper::Loop>
     path_member_through_wrapper::Loop for (X, Y)
 {
@@ -232,4 +278,12 @@ fn path_spelled_member_reached_through_the_wrapper() {
     use path_member_through_wrapper::Loop;
     assert_eq!(path_member_through_wrapper::A.step(5), 5);
     assert_eq!(path_member_through_wrapper::A.step(30), 30);
+}
+
+#[test]
+fn own_wrapper_bounding_one_element() {
+    use own_wrapper_bounding_one_element::Loop;
+    // A and B each add 1 per level; past the floor too.
+    assert_eq!(own_wrapper_bounding_one_element::A.step(5), 5);
+    assert_eq!(own_wrapper_bounding_one_element::A.step(200), 200);
 }

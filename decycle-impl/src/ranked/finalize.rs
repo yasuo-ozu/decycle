@@ -26,6 +26,10 @@ fn name(s: &str) -> Ident {
     crate::suffixed_ident(s, crate::get_random())
 }
 
+// Declared after the macros above, so that their textual scope covers it.
+#[path = "wrapper.rs"]
+pub(crate) mod wrapper;
+
 /// The `#[decycle]` traits of the module by ident: each trait, the position of its rank parameter,
 /// and the impls of it the module takes over.
 type Table = HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>;
@@ -200,9 +204,12 @@ fn remove_cyclic_bounds(
         // A bare param counts even though it is often a leaf premise. From the impls alone,
         // `impl<T: Cb> Ca for Wrap<T>` (a real edge through `T`) and a leaf `T: Parse<A>` look the
         // same; telling them apart needs the field graph, which decycle never reads.
+        // A wrapper peel kept whole that names a member by its bare name
+        // (`(B, crate::other::Leaf)`) is an edge too.
         let target_is_participant = is_self_target
             || is_bareparam_target
-            || crate::helper::type_head_ident(ty).is_some_and(|h| self_heads.contains(&h));
+            || crate::helper::type_head_ident(ty).is_some_and(|h| self_heads.contains(&h))
+            || crate::names::names_bare(ty, &self_heads);
         // A crate-rooted or absolute path is never cyclic. That opt-out is the only way a leaf
         // premise on a bare type parameter survives.
         let is_cyclic_bound = names_cyclic_trait || (bare_names_cyclic && target_is_participant);
@@ -286,7 +293,8 @@ fn requalify_foreign_premises(generics: &mut Generics, replacing_table: &Table) 
                 if path.is_ident("Self")
                     || (path.segments.len() == 1 && param_idents.contains(&path.segments[0].ident)))
             || crate::helper::type_head_ident(&pt.bounded_ty)
-                .is_some_and(|h| self_heads.contains(&h));
+                .is_some_and(|h| self_heads.contains(&h))
+            || crate::names::names_bare(&pt.bounded_ty, &self_heads);
         if target_is_participant || !pt.bounds.iter().any(is_bare_routed) {
             continue;
         }
@@ -825,6 +833,7 @@ fn generics_mention_self(generics: &Generics) -> bool {
 /// ident, and its non-lifetime args. `binder` holds the fresh-renamed HRTB lifetimes of
 /// `for<'a> B<'a>: Cb` or `B: for<'a> Cb<'a>`, and is empty for an ordinary bound. The
 /// register-once fn declares them as generics, so `target`'s lifetimes are in scope.
+#[derive(Clone)]
 struct CyclicBound {
     binder: Vec<GenericParam>,
     target: Type,
@@ -894,8 +903,10 @@ fn cyclic_where_bounds(impl_: &ItemImpl, replacing_table: &Table) -> Vec<CyclicB
                 &mut hr_counter,
             );
             let mut target = subst_bare_self_in_type(&pt.bounded_ty, &impl_.self_ty);
-            // A premise, not an edge.
-            if !crate::helper::type_head_ident(&target).is_some_and(|h| self_heads.contains(&h)) {
+            // A premise, not an edge. A wrapper peel kept whole is an edge.
+            if !crate::helper::type_head_ident(&target).is_some_and(|h| self_heads.contains(&h))
+                && !crate::names::names_bare(&target, &self_heads)
+            {
                 continue;
             }
             if !rename.is_empty() {
@@ -1857,6 +1868,86 @@ fn build_self_registrations(
     )
 }
 
+/// The targets rule 2 registers for `impl_`, each past its gate. That is every cyclic bound whose
+/// side bounds are reachable. For a bound whose ranked chain goes through a wrapper, it is also
+/// the wrapper and each type of that chain an impl taken over implements, when `impl_` may name
+/// it (`wrapper::registration_ok`).
+///
+/// A chain through a wrapper reaches floors no other frame registers: the wrapper's own (its
+/// frames are bare-param ones, which register nothing) and a member's that `impl_` reaches only
+/// through it. Registered in the frame that names the wrapper, they stay live for the whole
+/// descent below it.
+fn rule2_targets(
+    impl_: &ItemImpl,
+    replacing_table: &Table,
+    settled: &wrapper::Settled,
+) -> Vec<CyclicBound> {
+    let heads = cycle_self_heads(replacing_table);
+    let key = |tr: &Ident, ty: &Type, targs: &[GenericArgument]| {
+        format!("{}|{}|{}", tr, quote!(#ty), quote!(#(#targs),*))
+    };
+    let cbs = cyclic_where_bounds(impl_, replacing_table);
+    let mut seen: HashSet<String> = cbs
+        .iter()
+        .map(|cb| key(&cb.trait_ident, &cb.target, &cb.targs))
+        .collect();
+    let mut out = Vec::new();
+    for cb in cbs {
+        let headed = crate::helper::type_head_ident(&cb.target).is_some_and(|h| heads.contains(&h));
+        let is_wrapper = !headed && crate::names::names_bare(&cb.target, &heads);
+        let plan = cb
+            .binder
+            .is_empty()
+            .then(|| {
+                wrapper::Planner::plan(
+                    replacing_table,
+                    impl_,
+                    &cb.target,
+                    &cb.trait_ident,
+                    &cb.targs,
+                )
+            })
+            .flatten()
+            .filter(|p| settled.admits(p));
+        let ok = if is_wrapper {
+            plan.as_ref()
+                .is_some_and(|p| wrapper::registration_ok(impl_, p, 0, replacing_table))
+        } else {
+            reachable_side_bounds_ok(
+                impl_,
+                &cb.target,
+                &cb.trait_ident,
+                &cb.targs,
+                replacing_table,
+            )
+        };
+        if ok {
+            out.push(cb);
+        }
+        let Some(plan) = plan else {
+            continue;
+        };
+        for ix in wrapper::reached(&plan) {
+            let e = &plan.entries[ix];
+            if !matches!(e.kind, wrapper::Kind::Node { .. }) {
+                continue;
+            }
+            if !seen.insert(key(&e.trait_ident, &e.ty, &e.targs)) {
+                continue;
+            }
+            if wrapper::registration_ok(impl_, &plan, ix, replacing_table) {
+                out.push(CyclicBound {
+                    binder: Vec::new(),
+                    target: e.ty.clone(),
+                    trait_ident: e.trait_ident.clone(),
+                    targs: e.targs.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Rule 2's registrations for one impl: `X: T'` at a cross-edge call, gated per
 /// `(target, trait)` pair. Another cyclic bound on the same impl may be provable on its own, so
 /// the gate is per bound, not per impl. The set does not depend on the method, so it is emitted
@@ -1869,24 +1960,17 @@ fn build_shared_registrations(
     impl_: &ItemImpl,
     replacing_table: &Table,
     decycle: &Path,
+    settled: &wrapper::Settled,
 ) -> (TokenStream, Vec<GenericParam>) {
     let rt = quote!(#{name!("ranked_traits")});
     let mut out = TokenStream::new();
     let mut binders: Vec<GenericParam> = Vec::new();
-    for cb in cyclic_where_bounds(impl_, replacing_table) {
+    // Each target is past its gate. A skipped bound does not declare its binder, so the fn gets
+    // no stray param.
+    for cb in rule2_targets(impl_, replacing_table, settled) {
         let Some((sibling_trait, _, _)) = replacing_table.get(&cb.trait_ident) else {
             continue;
         };
-        // A skipped bound does not declare its binder, so the fn gets no stray param.
-        if !reachable_side_bounds_ok(
-            impl_,
-            &cb.target,
-            &cb.trait_ident,
-            &cb.targs,
-            replacing_table,
-        ) {
-            continue;
-        }
         binders.extend(cb.binder.iter().cloned());
         let target_unsized =
             bound_target_floor_is_unsized(&cb.target, &cb.trait_ident, &cb.targs, replacing_table);
@@ -1924,25 +2008,18 @@ fn build_cross_edge_generic_registrations(
     replacing_table: &Table,
     current_sig: &Signature,
     decycle: &Path,
+    settled: &wrapper::Settled,
 ) -> TokenStream {
     let mut out = TokenStream::new();
     if !method_is_generic(current_sig) {
         return out; // nothing in scope names a callee's method generics
     }
     let rt = quote!(#{name!("ranked_traits")});
-    for cb in cyclic_where_bounds(impl_, replacing_table) {
+    for cb in rule2_targets(impl_, replacing_table, settled) {
         let Some((sibling_trait, _, _)) = replacing_table.get(&cb.trait_ident) else {
             continue;
         };
-        if !cb.binder.is_empty()
-            || !reachable_side_bounds_ok(
-                impl_,
-                &cb.target,
-                &cb.trait_ident,
-                &cb.targs,
-                replacing_table,
-            )
-        {
+        if !cb.binder.is_empty() {
             continue;
         }
         let target_unsized =
@@ -2716,6 +2793,10 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         }
     }
 
+    // Calls through a wrapper with parts outside the cycle: plan each edge's ranked chain, decide
+    // the bridges, and drop each wrapper bound `peel` kept whose chain cannot be ranked.
+    let settled = wrapper::settle(&traits, &mut replacing_table);
+
     // A renamed trait's original name (`#[decycle] use super::T as R;`) still reaches
     // `shadowing_module` through `use super::super::*;`. A bare cross-edge call in the inductive
     // body would then see both the ranked trait (via `R`) and `T` (E0034). So shadow each
@@ -2804,9 +2885,13 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                         #{emit_reentry_items(trait_, *rank_loc)}
                     }
 
-                    #(for impl_ in impls) {
+                    #(for (impl_ix, impl_) in impls.iter().enumerate()) {
 
-                        #(let g = remove_cyclic_bounds(&impl_.generics, &replacing_table, false)) {
+                        #(let g = wrapper::floor_generics(
+                            impl_,
+                            &replacing_table,
+                            settled.ranked_floor(&trait_.ident, impl_ix),
+                        )) {
                             // Leaf: impl<'a, T> MyTraitRanked<'a, (), T> for ImplSelfTy
                             // Emitted twice: the floor at `()`, then its decoy twin, identical but
                             // for the rank and the method bodies. Copy the impl's `#[cfg]`s so a
@@ -2818,7 +2903,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                             ]) {
                                 #(for a in &crate::extract_cfg_attrs(&impl_.attrs)) { #a }
                                 #[allow(unused_variables, unused_mut)]
-                                impl #{impl_.generics.impl_generics()}
+                                impl #{g.impl_generics()}
                                 #{name!("{}Ranked", &trait_.ident)}
                                 #{impl_.trait_.as_ref().unwrap().1.segments.last().unwrap().arguments.insert(*rank_loc, rank)}
                                 for #{&impl_.self_ty} #{&g.where_clause} {
@@ -2827,6 +2912,12 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                             }
                         }
 
+                    }
+
+                    // Bridges: the types outside the cycle that a wrapper's ranked chain reaches
+                    // (`wrapper::emit_bridge`). Generic over the rank, the decoy's included.
+                    #(for b in settled.bridges.iter().filter(|b| b.trait_ident == trait_.ident)) {
+                        #{wrapper::emit_bridge(trait_, *rank_loc, b)}
                     }
                 }
             }
@@ -2920,7 +3011,12 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                         if args.support_infinite_cycle {
                             let rule1_ok = rule1_registration_ok(trait_, impl_, &replacing_table);
                             let (shared_regs, binder_lts) =
-                                build_shared_registrations(impl_, &replacing_table, &decycle_path);
+                                build_shared_registrations(
+                                    impl_,
+                                    &replacing_table,
+                                    &decycle_path,
+                                    &settled,
+                                );
                             let register_once_fn =
                                 name!("__dcl_register_once_{}_{}", &trait_.ident, impl_ix);
                             // A kept bound may mention bare `Self` (`where Self: Debug`). This fn
@@ -2994,6 +3090,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                                             &replacing_table,
                                             sig,
                                             &decycle_path,
+                                            &settled,
                                         );
                                     // Open a registration scope first and hold it for the rest
                                     // of the body. Everything registered below is rolled back

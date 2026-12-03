@@ -1,10 +1,11 @@
 //! Report an opt-out bound that is on a cycle, in the user's terms, before rustc overflows on it.
 //!
 //! A bound that names one of the module's own types by a path (`where crate::m::C: Loop`) is the
-//! opt-out. The engine leaves it as written, a plain premise on the original trait. When `C`'s impl
-//! leads back to the impl carrying the bound, rustc overflows (E0275) on an obligation of the
-//! generated `…Ranked` trait, which names nothing the user wrote. This pass predicts that overflow
-//! and reports it at the bound instead.
+//! opt-out. The peel may also keep such a premise for a part of `(B, crate::m::C): Loop` when the
+//! module implements the pair. The engine leaves it as written, a plain premise on the original
+//! trait. When `C`'s impl leads back to the impl carrying the bound, rustc overflows (E0275) on an
+//! obligation of the generated `…Ranked` trait, which names nothing the user wrote. This pass
+//! predicts that overflow and reports it at the bound instead.
 //!
 //! # When it reports
 //!
@@ -63,8 +64,9 @@ pub(crate) struct OptOutCycle {
 
 /// Every opt-out bound of `contents` that is certain to overflow, in source order.
 ///
-/// `contents` are the module's items after peeling. `routed` are the `#[decycle]` traits, and
-/// `recurse_level` the top rank.
+/// `contents` are the module's items after peeling, so a premise the peel keeps for a wrapper part
+/// is a predicate of its own. `routed` are the `#[decycle]` traits, and `recurse_level` the top
+/// rank.
 pub(crate) fn opt_out_cycles(
     contents: &[Item],
     scope: &ModuleScope,

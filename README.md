@@ -374,11 +374,14 @@ bound fails with `E0283` ("type annotations needed", on `…BaseRanked…<_>`). 
 a bound on the bare cycle members inside it (`B: Loop`). The other parts get no bound, so a body
 that calls `Leaf` itself fails with `E0283`.
 
-A call through the wrapper is not pinned either. With a pair impl in the module
-(`impl<X: Loop, Y: Loop> Loop for (X, Y)`) and `Leaf`'s impl outside it,
-`(B, crate::other::Leaf).step(n)` fails with `E0283`. Call the pair by path instead:
-`<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`. This needs `Leaf`'s impl in the module too,
-or the pair impl outside the module.
+If the module implements the wrapper itself (`impl<X: Loop, Y: Loop> Loop for (X, Y)`), the engine
+keeps the whole bound, and adds what that impl needs of the other parts as premises
+(`crate::other::Leaf: Loop`). Then `(B, crate::other::Leaf).step(n)` works at any depth. For this,
+each part outside the cycle gets a ranked impl, which must not overlap another impl. So name each
+part by its path, once. A part named through a `use .. as` rename, a type alias or a relative path,
+a part named in two ways, or a part that the module's impls may implement fails with `E0283` (by
+path: `E0277`). A wrapper implemented outside the module can be called by path only:
+`<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`.
 
 </details>
 

@@ -380,7 +380,9 @@ keeps the whole bound, and adds what that impl needs of the other parts as premi
 each part outside the cycle gets a ranked impl, which must not overlap another impl. So name each
 part by its path, once. A part named through a `use .. as` rename, a type alias or a relative path,
 a part named in two ways, or a part that the module's impls may implement fails with `E0283` (by
-path: `E0277`). A wrapper implemented outside the module can be called by path only:
+path: `E0277`). decycle cannot see a type alias declared outside the module: if it names the same
+type as another path in the module, the build fails with `E0119`. A wrapper implemented outside the
+module can be called by path only:
 `<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`.
 
 </details>

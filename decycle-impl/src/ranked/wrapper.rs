@@ -21,7 +21,10 @@
 //! prove fails the plan, and a failed plan changes nothing: `settle` drops the kept wrapper bound.
 //! A bridge is only emitted when no impl of the ranked trait could overlap it, since an overlap is
 //! E0119. So there is no bridge for a type an impl taken over might implement, for a type spelled
-//! by a relative path, or for two spellings that may name one type.
+//! by a relative path, or for two spellings that may name one type as far as the paths show (the
+//! same last segment). A type alias declared outside the module is not visible here: if it and
+//! another path name one type, both get a bridge, and the build fails with E0119
+//! (`tests/ui/wrapper_bridge_outside_alias.rs`).
 
 use super::*;
 use syn::visit_mut::VisitMut;
@@ -346,8 +349,9 @@ fn may_unify(a: &Type, avars: &HashSet<Ident>, b: &Type, bvars: &HashSet<Ident>)
     }
 }
 
-/// Whether two last path segments might name one type. Equal idents may. `nesting` also re-spells
-/// a member `C` as `__DecycleNat_C_<module>`, which another path may name as `C`
+/// Whether two last path segments might name one type. Equal idents may. Different idents are taken
+/// to differ, though an alias outside the module can join them (see the module docs). `nesting`
+/// also re-spells a member `C` as `__DecycleNat_C_<module>`, which another path may name as `C`
 /// (`crate::m::C`), so that prefix matches too.
 fn ident_may_equal(a: &Ident, b: &Ident) -> bool {
     if a == b {
@@ -712,8 +716,8 @@ fn plannable_edges(
 /// Plan every edge of every impl, decide which bridges to emit, and drop each kept wrapper bound
 /// whose plan fails.
 ///
-/// A bridge survives unless another bridge of the same trait may overlap it (two spellings that
-/// may name one type, or a generic and a concrete one), or the impls needing it disagree on
+/// A bridge survives unless another bridge of the same trait may overlap it (two spellings with the
+/// same last segment, or a generic and a concrete one), or the impls needing it disagree on
 /// `#[cfg]`s. A plan survives when it succeeded and all its bridges survive. A wrapper bound whose
 /// plan fails is removed. A bound headed by a participant is never removed, since it is the impl's
 /// own edge. Its plan only decides whether its bridges are emitted.

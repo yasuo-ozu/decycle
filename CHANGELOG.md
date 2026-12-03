@@ -176,9 +176,11 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
   (`Wrap<Stmt>: Tr` with `impl<T: Tr> Tr for Wrap<T>`) also no longer overflows. Where a
   forwarding impl could overlap another ranked impl, the call stays `E0283`. This is the case for
   a part named by a `use .. as` rename, a type alias, a relative path or a path to a member; a
-  part the module spells two ways; and a part an impl of the module may implement
-  (`::std::vec::Vec<u8>` beside `impl<T: Loop> Loop for Vec<T>`; write `Vec<u8>`). A wrapper whose
-  impl is outside the module is still reached by path only.
+  part the module spells two ways with the same last segment; and a part an impl of the module may
+  implement (`::std::vec::Vec<u8>` beside `impl<T: Loop> Loop for Vec<T>`; write `Vec<u8>`). A type
+  alias declared outside the module is not seen: if it and another path name one type, both get a
+  forwarding impl, and the build fails with `E0119`. A wrapper whose impl is outside the module is
+  still reached by path only.
 - **Ranked engine: a doc comment or string that names a wrapper's parameter no longer blocks the
   call through the wrapper.** A wrapper whose associated item uses a parameter
   (`type Out = X::Out;`) is not planned through, so a call through it is `E0283`. Text such as

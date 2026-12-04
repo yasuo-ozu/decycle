@@ -170,8 +170,9 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
 - **Ranked engine: a call through a wrapper whose parts are partly outside the cycle now works.**
   Example: `impl Loop for A where (B, crate::other::Leaf): Loop`, with
   `impl<X: Loop, Y: Loop> Loop for (X, Y)` in the module and `Leaf: Loop` outside it. The call
-  `(B, crate::other::Leaf).step(n)` used to panic ("re-entry fn not registered"). The engine now
-  keeps the wrapper as an edge, and each type outside the cycle that the chain reaches gets a
+  `(B, crate::other::Leaf).step(n)` panicked in 0.8.1 ("re-entry fn not registered"), and the
+  decoy twin above made it `E0283`. Now it runs: the engine keeps the wrapper as an edge, and
+  each type outside the cycle that the chain reaches gets a
   ranked impl that forwards to the original trait. A cycle through a participating container
   (`Wrap<Stmt>: Tr` with `impl<T: Tr> Tr for Wrap<T>`) also no longer overflows. Where a
   forwarding impl could overlap another ranked impl, the call stays `E0283`. This is the case for

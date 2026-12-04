@@ -41,6 +41,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **The ranked engine's expansion is now deterministic.** In a module with several `#[decycle]`
   traits, the generated items came out in a different order on each compilation, and so did the
   error an up-front check reported first. The items now follow the traits' declaration order.
+- **The value-generic growth check no longer rejects an impl for a qualified-self type**
+  (`impl Eval for <Q as P>::Out`) whose last segment is a member's name. As in the ranked engine,
+  such a type is not a cycle member, so the module now compiles with that engine. The structural
+  engine still reads the type as the member, so there the impl now fails with `E0119`
+  (conflicting implementations) instead of the growth error.
 
 ## [0.8.1] — 2026-11-30
 

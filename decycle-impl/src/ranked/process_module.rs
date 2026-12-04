@@ -507,17 +507,12 @@ fn process_module_inner(
                 Item::Trait(ItemTrait { attrs, .. })
                 | Item::TraitAlias(ItemTraitAlias { attrs, .. })
                 | Item::Use(ItemUse { attrs, .. }) => {
-                    // detect and remove #[decycle] attribute
-                    let mut old_attrs = std::mem::take(attrs).into_iter();
-                    let mut flag = false;
-                    attrs.extend((&mut old_attrs).take_while(|attr| {
-                        if crate::is_decycle_attribute(attr, decycle_crate) {
-                            flag = true;
-                        }
-                        !flag
-                    }));
-                    attrs.extend(old_attrs);
-                    if flag {
+                    // Take every #[decycle] marker off, and check each for an argument list. A
+                    // marker is a flag, so a second one (which a macro that marks the items it
+                    // emits can add to an item the user marked) says nothing more.
+                    let before = attrs.len();
+                    attrs.retain(|attr| !crate::is_decycle_attribute(attr, decycle_crate));
+                    if attrs.len() != before {
                         if let Item::Trait(item_trait) = item {
                             traits.push(item_trait.clone());
                         } else {

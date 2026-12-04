@@ -33,6 +33,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   (rust-lang/rust#160619) did not, so such a call that used to run may now fail on nightly. Pin
   the call with a bound (`Self: Base`) or a call by path (`crate::m::Base::base(self)`). See the
   README for the pair.
+- **Ranked engine: an item marked twice (`#[decycle] #[decycle] trait Tr`) is now marked once**, as
+  in the structural engine. A macro that marks the items it emits can produce this. The second
+  marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute
+  `decycle` in this scope``) on a trait, or with "place it inside module annotated with
+  #[decycle]" on a `use`. Arguments on the second marker now give the same error as on the first.
 
 ## [0.8.1] — 2026-11-30
 

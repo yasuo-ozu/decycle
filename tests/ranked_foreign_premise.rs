@@ -17,6 +17,7 @@ use decycle::decycle;
 
 pub mod other {
     pub struct Stmt;
+    pub struct Pair<T>(pub T);
 }
 
 // Default mode (`support_infinite_cycle` on): exercises the premise on the leaf and inductive
@@ -209,4 +210,111 @@ fn foreign_premise_shared_with_the_sibling_that_reaches_the_floor_first() {
     assert_eq!(shallow::B.k(1), 1);
     assert_eq!(shallow::B.k(50), 50);
     assert_eq!(shallow::A.k(51), 51);
+}
+
+// The same, with the outside type named like a member (`crate::other::Stmt` beside the member
+// `Stmt`). The sharing used to read the bound before the module's own types were renamed, so it
+// matched the member by its last segment and kept the bound as an edge, while `finalize` reads it
+// as a premise. The premise was not shared, and the recursion past the floor panicked again.
+#[decycle(recurse_level = 1)]
+mod same_name {
+    #[decycle]
+    pub trait Tn {
+        fn k(&self, n: u32) -> u32;
+    }
+
+    pub struct Stmt;
+    pub struct B;
+
+    impl Tn for Stmt
+    where
+        B: Tn,
+        crate::other::Stmt: Tn,
+    {
+        fn k(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                B.k(n - 1) + 1
+            }
+        }
+    }
+
+    impl Tn for B
+    where
+        Stmt: Tn,
+    {
+        fn k(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                Stmt.k(n - 1) + 1
+            }
+        }
+    }
+}
+
+impl same_name::Tn for other::Stmt {
+    fn k(&self, _n: u32) -> u32 {
+        0
+    }
+}
+
+#[test]
+fn foreign_premise_on_a_type_named_like_a_member_is_shared() {
+    use same_name::Tn;
+    assert_eq!(same_name::B.k(50), 50);
+    assert_eq!(same_name::Stmt.k(51), 51);
+}
+
+// The same with generic members: `crate::other::Pair<T>` beside the member `Pair<T>`.
+#[decycle(recurse_level = 1)]
+mod same_name_generic {
+    #[decycle]
+    pub trait Tg {
+        fn k(&self, n: u32) -> u32;
+    }
+
+    pub struct Pair<T>(pub T);
+    pub struct B<T>(pub T);
+
+    impl<T: Copy> Tg for Pair<T>
+    where
+        B<T>: Tg,
+        crate::other::Pair<T>: Tg,
+    {
+        fn k(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                B(self.0).k(n - 1) + 1
+            }
+        }
+    }
+
+    impl<T: Copy> Tg for B<T>
+    where
+        Pair<T>: Tg,
+    {
+        fn k(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                Pair(self.0).k(n - 1) + 1
+            }
+        }
+    }
+}
+
+impl<T> same_name_generic::Tg for other::Pair<T> {
+    fn k(&self, _n: u32) -> u32 {
+        0
+    }
+}
+
+#[test]
+fn foreign_premise_on_a_generic_type_named_like_a_member_is_shared() {
+    use same_name_generic::Tg;
+    assert_eq!(same_name_generic::B(1u8).k(50), 50);
+    assert_eq!(same_name_generic::Pair(1u8).k(51), 51);
 }

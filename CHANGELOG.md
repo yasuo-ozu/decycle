@@ -53,7 +53,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   several impls has a premise on the original trait**, such as `crate::other::Stmt: Tr`, and the
   recursion passes the floor. The walk behind the re-entry registrations followed such a bound
   as an edge of the cycle, found no impl to descend into and gave up, and the premise was not
-  shared with the member's siblings. It is now a premise like any other, and it is shared.
+  shared with the member's siblings. It is now a premise like any other, and it is shared, also
+  when that type has the name of a member (`crate::other::Stmt` beside a member `Stmt`).
 
 ## [0.8.1] — 2026-11-30
 

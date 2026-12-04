@@ -250,6 +250,10 @@ fn freshen_binder_lifetimes(mut pred: WherePredicate, taken: &HashSet<String>) -
 /// like any other premise. (Not sharing it left a sibling unable to prove what the rank chain
 /// reaching this impl demands, so its re-entry fn was never registered, and a recursion past the
 /// floor panicked.)
+///
+/// `im`, `pred` and `participants` must be taken from the impls as `finalize` gets them, after
+/// `nesting::defuse_nesting` renamed the module's own cycle types: before that, the member `Stmt`
+/// and `crate::other::Stmt` have the same head.
 pub(crate) fn is_ranked_edge(
     im: &ItemImpl,
     pred: &WherePredicate,

@@ -3441,16 +3441,36 @@ fn type_contains_self(ty: &Type) -> bool {
     finder.0
 }
 
+/// The entries of `replacing_table` in the order the traits are declared (`traits`, the module's
+/// own order, then the `#[decycle] use`s'). Every iteration that emits tokens, or picks which of
+/// several errors is reported, goes through this rather than through the `HashMap`, whose order is
+/// randomized per process: iterating the map made the expansion of one module differ between
+/// compilations (the items of `ranked_traits` and `shadowing_module`, and the Final impls, in
+/// another order each time), which defeats reproducible builds and incremental compilation, and
+/// made two expansions of the same module within one process differ too.
+fn in_declaration_order<'a>(
+    traits: &[ItemTrait],
+    replacing_table: &'a HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
+) -> Vec<&'a (ItemTrait, usize, Vec<ItemImpl>)> {
+    let mut seen = std::collections::HashSet::new();
+    traits
+        .iter()
+        .filter(|trait_| seen.insert(trait_.ident.clone()))
+        .filter_map(|trait_| replacing_table.get(&trait_.ident))
+        .collect()
+}
+
 /// Check for `type Assoc = Self;` in impl blocks where the trait's associated type
 /// has a bound referencing a `#[decycle]` trait. This creates an infinite recursive
 /// definition because the ranked trait's associated type bound refers to the original
 /// trait, causing a cycle through the Final impl.
-fn check_assoc_type_self(
-    replacing_table: &HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
-) {
-    let decycle_idents: std::collections::HashSet<&Ident> = replacing_table.keys().collect();
+fn check_assoc_type_self(in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)]) {
+    let decycle_idents: std::collections::HashSet<&Ident> = in_order
+        .iter()
+        .map(|(trait_, _, _)| &trait_.ident)
+        .collect();
 
-    for (trait_, _, impls) in replacing_table.values() {
+    for (trait_, _, impls) in in_order.iter().copied() {
         for trait_item in &trait_.items {
             let TraitItem::Type(TraitItemType {
                 ident: assoc_ident,
@@ -3526,10 +3546,8 @@ fn check_assoc_type_self(
 /// (impl headers, where-predicates, `impl Trait` bounds, supertraits, and paths inside user
 /// bodies) — the last of which decycle deliberately never reads. Rejecting the declaration is the
 /// honest boundary; the workaround is one line (drop the default, spell the argument).
-fn check_no_defaulted_trait_generics(
-    replacing_table: &HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
-) {
-    for (trait_, _, _) in replacing_table.values() {
+fn check_no_defaulted_trait_generics(in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)]) {
+    for (trait_, _, _) in in_order.iter().copied() {
         check_no_defaulted_generics_of(trait_);
     }
 }
@@ -3614,12 +3632,13 @@ pub fn check_trait_structural(trait_: &ItemTrait) {
 /// supertrait bound resolves to the shadowed dummy trait, not the ranked one). Short-term:
 /// reject it outright rather than emit something that fails downstream with a confusing
 /// error.
-fn check_no_decycle_supertraits(
-    replacing_table: &HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
-) {
-    let decycle_idents: std::collections::HashSet<&Ident> = replacing_table.keys().collect();
+fn check_no_decycle_supertraits(in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)]) {
+    let decycle_idents: std::collections::HashSet<&Ident> = in_order
+        .iter()
+        .map(|(trait_, _, _)| &trait_.ident)
+        .collect();
 
-    for (trait_, _, _) in replacing_table.values() {
+    for (trait_, _, _) in in_order.iter().copied() {
         for bound in &trait_.supertraits {
             let TypeParamBound::Trait(TraitBound { path, .. }) = bound else {
                 continue;
@@ -3785,9 +3804,9 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         })
         .collect();
 
-    check_assoc_type_self(&replacing_table);
-    check_no_decycle_supertraits(&replacing_table);
-    check_no_defaulted_trait_generics(&replacing_table);
+    check_assoc_type_self(&in_declaration_order(&traits, &replacing_table));
+    check_no_decycle_supertraits(&in_declaration_order(&traits, &replacing_table));
+    check_no_defaulted_trait_generics(&in_declaration_order(&traits, &replacing_table));
 
     // C2: enroll each foreign-typed but in-module-impl'd concrete impl (e.g.
     // `impl __UnparseDyn for Group<Substruct,O,C>`) into its trait's ranked set. The
@@ -3863,6 +3882,9 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         LeafBody::Limit
     };
 
+    // Every iteration below that emits tokens goes through `in_order`, never the `HashMap`.
+    let in_order = in_declaration_order(&traits, &replacing_table);
+
     // Build the TraitReplacer table: maps trait ident → (rank_loc, ranked_path)
     let trait_replacer_table: HashMap<Ident, (usize, Path)> = replacing_table
         .iter()
@@ -3893,7 +3915,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                 #[doc(hidden)]
                 pub enum #{decoy_rank_name()} {}
 
-                #(for (trait_, rank_loc, impls) in replacing_table.values()) {
+                #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
 
                     // pub trait MyTraitRanked<'a, Rank, T>
                     //
@@ -3959,9 +3981,9 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
             // This prevents method calls in the inductive step body from resolving
             // to the Final impls (which would reset rank to InitialRank).
             // Local definitions shadow glob imports in Rust.
-            #(for trait_ in replacing_table.keys()) {
+            #(for (trait_, _, _) in in_order.iter().copied()) {
                 #[allow(non_camel_case_types)]
-                trait #trait_ {}
+                trait #{&trait_.ident} {}
             }
 
             // F2: also shadow a renamed trait's ORIGINAL name (see `renamed_original_dummies`
@@ -3977,7 +3999,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
             #[allow(unused)]
             use #{name!("ranked_traits")}::*;
 
-            #(for (trait_, rank_loc, impls) in replacing_table.values()) {
+            #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
                 #(for (impl_ix, impl_) in impls.iter().enumerate()) {
 
                     #[allow(unused)]
@@ -4203,7 +4225,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
 
         // Final impls: implement original traits by delegating to ranked traits.
         // These are outside shadowing_module so original trait names are visible.
-        #(for (trait_, rank_loc, impls) in replacing_table.values()) {
+        #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
             #(for impl_ in impls) {
                 // C4: the Final header PRESERVES a bare-param cyclic bound (`impl<T: Cb> …`)
                 // instead of stripping it — the real, un-ranked `T: Cb` is what lets C4's

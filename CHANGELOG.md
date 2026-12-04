@@ -38,6 +38,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute
   `decycle` in this scope``) on a trait, or with "place it inside module annotated with
   #[decycle]" on a `use`. Arguments on the second marker now give the same error as on the first.
+- **The ranked engine's expansion is now deterministic.** In a module with several `#[decycle]`
+  traits, the generated items came out in a different order on each compilation, and so did the
+  error an up-front check reported first. The items now follow the traits' declaration order.
 
 ## [0.8.1] — 2026-11-30
 

@@ -46,6 +46,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   such a type is not a cycle member, so the module now compiles with that engine. The structural
   engine still reads the type as the member, so there the impl now fails with `E0119`
   (conflicting implementations) instead of the growth error.
+- **Ranked engine: an error on a `Self` copied from a signature now points at your `Self`.** It
+  used to point at `#[decycle]`, and rustc suggested `&#[decycle]` (for example, an impl for `str`
+  taking `other: Self`). Now it merges with the same error on your impl.
 
 ## [0.8.1] — 2026-11-30
 

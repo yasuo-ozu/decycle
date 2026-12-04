@@ -1140,7 +1140,12 @@ impl syn::visit_mut::VisitMut for RenameLifetimes<'_> {
 /// The impl's cyclic `where`-predicates for every single-segment decycle-trait bound whose
 /// target is not a bare type parameter of the impl (a bare-param target's *original*-trait
 /// obligation is not provable inside the rank-rewritten impl, so such bounds are skipped —
-/// their non-generic-method coverage then relies on rule 1 of the callee's own frames). C1: a
+/// their non-generic-method coverage then relies on rule 1 of the callee's own frames). A bound
+/// whose target is no participant at all (`crate::other::Leaf: Cb`, `u8: Cb`: no impl taken over
+/// has that head) is skipped too: it is a premise on the original trait, which
+/// `remove_cyclic_bounds` keeps as a side bound, not an edge. Walked as an edge, it found no impl
+/// to descend into, so `reachable_side_bounds_ok` failed for every impl reaching it, their
+/// re-entry fns went unregistered, and a recursion past the floor panicked at run time. C1: a
 /// `for<'a> B<'a>: Cb` (or `B: for<'a> Cb<'a>`) HRTB binder is fresh-renamed and carried on the
 /// returned `CyclicBound` so `build_shared_registrations` can declare it at the register-once
 /// fn instead of silently dropping it (which previously left `'a` undeclared → E0261).
@@ -1176,6 +1181,7 @@ fn cyclic_where_bounds(
     let Some(wc) = &impl_.generics.where_clause else {
         return out;
     };
+    let self_heads = cycle_self_heads(replacing_table);
     let mut hr_counter = 0usize; // distinct fresh names across all HRTB bounds of this impl
     for pred in &wc.predicates {
         let WherePredicate::Type(pt) = pred else {
@@ -1185,6 +1191,15 @@ fn cyclic_where_bounds(
             if path.segments.len() == 1 && param_idents.contains(&path.segments[0].ident) {
                 continue;
             }
+        }
+        // A premise, not an edge (see the doc comment): the same test as `remove_cyclic_bounds`.
+        let is_self_target = matches!(&pt.bounded_ty, Type::Path(TypePath { qself: None, path })
+            if path.is_ident("Self"));
+        if !is_self_target
+            && !crate::helper::type_head_ident(&pt.bounded_ty)
+                .is_some_and(|h| self_heads.contains(&h))
+        {
+            continue;
         }
         for b in &pt.bounds {
             let TypeParamBound::Trait(tb) = b else {

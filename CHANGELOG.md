@@ -49,6 +49,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **Ranked engine: an error on a `Self` copied from a signature now points at your `Self`.** It
   used to point at `#[decycle]`, and rustc suggested `&#[decycle]` (for example, an impl for `str`
   taking `other: Self`). Now it merges with the same error on your impl.
+- **Ranked engine: no run-time panic ("re-entry fn not registered") when a member of a cycle of
+  several impls has a premise on the original trait**, such as `crate::other::Stmt: Tr`, and the
+  recursion passes the floor. The walk behind the re-entry registrations followed such a bound
+  as an edge of the cycle, found no impl to descend into and gave up, and the premise was not
+  shared with the member's siblings. It is now a premise like any other, and it is shared.
 
 ## [0.8.1] — 2026-11-30
 

@@ -706,6 +706,12 @@ fn process_module_inner(
     // acquiring `T: Clone` rejects code that is valid without the macro), and two disjoint cycles of
     // one trait unioned each other's. Scope each impl's inheritance to the impls its own cyclic
     // bounds (transitively) obligate instead — see `sharing_sources` and `crate::ranked::sharing`.
+    // The heads `finalize` reads a bare bound as an edge on (`remove_cyclic_bounds`): those of the
+    // impls taken over. A bare bound on any other type is a premise, shared like one.
+    let adopted_heads: HashSet<Ident> = contents
+        .iter()
+        .filter_map(|im| type_head_ident(&im.self_ty))
+        .collect();
     for trait_ident in &all_traits {
         let is_member = |im: &ItemImpl| {
             im.trait_.as_ref().is_some_and(|(_, path, _)| {
@@ -718,7 +724,10 @@ fn process_module_inner(
         }
         let sources = sharing_sources(&members, trait_ident);
         let mut group: Vec<&mut ItemImpl> = contents.iter_mut().filter(|im| is_member(im)).collect();
-        crate::ranked::sharing::share_side_predicates_scoped(&mut group, &all_traits, &sources);
+        let is_edge = |im: &ItemImpl, pred: &WherePredicate| {
+            crate::ranked::sharing::is_ranked_edge(im, pred, &all_traits, &adopted_heads)
+        };
+        crate::ranked::sharing::share_side_predicates_scoped(&mut group, &is_edge, &sources);
     }
 
     // Restricted to types this module DEFINES: a foreign self type (`impl Tr for &str`) is reachable

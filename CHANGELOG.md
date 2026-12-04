@@ -30,9 +30,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   ("re-entry fn not registered", or "cycle limit reached" with `support_infinite_cycle = false`).
   Each floor now has a decoy twin, so every trait solver reports the call as ambiguous. A pinned
   rank is unaffected. Stable's solver already rejected `self.base()`, but nightly's new solver
-  (rust-lang/rust#160619) did not, so such a call that used to run may now fail on nightly. Pin
-  the call with a bound (`Self: Base`) or a call by path (`crate::m::Base::base(self)`). See the
-  README for the pair.
+  (rust-lang/rust#160619) did not, so such a call that used to run may now fail on nightly. The
+  pair call compiled on every solver, so it may now fail on stable too; it ran only if the call was
+  never reached at the floor. Pin `self.base()` with a bound (`Self: Base`) or a call by path
+  (`crate::m::Base::base(self)`). See the README for the pair.
 - **Ranked engine: an item marked twice (`#[decycle] #[decycle] trait Tr`) is now marked once**, as
   in the structural engine. A macro that marks the items it emits can produce this. The second
   marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute

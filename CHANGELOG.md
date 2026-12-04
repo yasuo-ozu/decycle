@@ -23,6 +23,16 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     added to its rank-lowered bounds: once both bounds of a two-member cycle carry one, a method
     call whose rank the trait solver infers overflows (`E0275`) in a module that compiles without
     them (`type Out = i64` on both members is enough). Bindings written by hand do the same.
+- **Ranked engine: a call whose rank nothing pins is now a compile error (`E0283`), not a run-time
+  panic.** Examples: `self.base()` in an impl of another trait with no `Self: Base`, or
+  `(B, Foreign).step(n)` through `impl<X: Loop, Y: Loop> Loop for (X, Y)` when `Foreign`'s impl is
+  outside the module. The floor was the only impl left, so it was picked and the call panicked
+  ("re-entry fn not registered", or "cycle limit reached" with `support_infinite_cycle = false`).
+  Each floor now has a decoy twin, so every trait solver reports the call as ambiguous. A pinned
+  rank is unaffected. Stable's solver already rejected `self.base()`, but nightly's new solver
+  (rust-lang/rust#160619) did not, so such a call that used to run may now fail on nightly. Pin
+  the call with a bound (`Self: Base`) or a call by path (`crate::m::Base::base(self)`). See the
+  README for the pair.
 
 ## [0.8.1] — 2026-11-30
 

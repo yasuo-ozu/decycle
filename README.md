@@ -19,7 +19,7 @@ recursive trait bounds, so types and traits with circular dependencies compile.
 
 ```toml
 [dependencies]
-decycle = "0.8.1"
+decycle = "0.9.0"
 ```
 
 ### Cargo features
@@ -37,9 +37,9 @@ All features are on by default. A normal `std` user needs none of these flags.
 
 ```toml
 [dependencies]
-decycle = { version = "0.8.1", default-features = false }
+decycle = { version = "0.9.0", default-features = false }
 # ... or, to use `#[decycle]` on traits outside a module:
-# decycle = { version = "0.8.1", default-features = false, features = ["announce"] }
+# decycle = { version = "0.9.0", default-features = false, features = ["announce"] }
 ```
 
 Turning `api` off does not make a native build smaller: `decycle-macro` always builds

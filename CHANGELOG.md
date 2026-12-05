@@ -3,10 +3,9 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0] — 2026-12-05
 
-This release breaks existing code (see **Changed** and **Removed**), so it will be released as
-**0.9.0**, not as a 0.8 patch.
+This release breaks existing code (see **Changed** and **Removed**).
 
 ### Added
 

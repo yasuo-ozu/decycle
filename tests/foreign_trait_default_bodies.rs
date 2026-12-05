@@ -1,7 +1,6 @@
 //! Foreign `#[decycle]` traits whose default bodies hold `$crate` / `$(..)*` macros, used in a
-//! `#[decycle] mod` of another crate (AUDIT decycle #1, #2), and a `mock = path` stand-in's
-//! trampoline reachable at the item's path in another crate (formerly `alter_macro_name`, AUDIT
-//! decycle #5).
+//! `#[decycle] mod` of another crate, and a `mock = path` stand-in's trampoline reachable at the
+//! item's path in another crate.
 
 #[decycle::decycle]
 mod m {

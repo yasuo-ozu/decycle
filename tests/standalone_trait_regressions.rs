@@ -2,12 +2,12 @@
 //! `decycle::announce`) — the form a macro crate uses to define a trait once and let any
 //! `#[decycle] mod` route it with `#[decycle] use`.
 
-/// **Prelude names must be usable in an announced trait.**
+/// Prelude names can be used in an announced trait.
 ///
-/// announce accepts the bare std prelude names (`Clone`, `Vec<u8>`, `Option<usize>`, ..) only with
-/// `allow_std_prelude = true`; without it a bare `Vec<u8>` is a path relative to the defining
-/// module and is rejected at the definition. Traits with arguments (`Into<usize>`) are spelled
-/// absolutely, as announce requires of every trait path.
+/// announce accepts bare std prelude names (`Clone`, `Vec<u8>`, `Option<usize>`, ..) only with
+/// `allow_std_prelude = true`. Without it, a bare `Vec<u8>` is relative to the defining module and
+/// is rejected. Traits with arguments (`Into<usize>`) are spelled absolutely, as announce requires
+/// of every trait path.
 mod prelude_bounds {
     #[decycle::announce::announce(
         announce = ::decycle::announce,
@@ -67,12 +67,11 @@ mod prelude_bounds {
     }
 }
 
-/// **A type of the trait's own module travels as an absolute path.**
+/// A type of the trait's own module is written as an absolute path.
 ///
-/// The trait is re-quoted into whatever module routes it, where a name relative to its definition
-/// does not exist (`error[E0412]: cannot find type MyTy in this scope`). announce rejects such a
-/// name at the definition; `crate::absolute_types::MyTy` names the same type from anywhere in the
-/// crate, and `$crate::..` from any crate.
+/// The trait is re-quoted into whatever module routes it, where a relative name does not exist
+/// (E0412). announce rejects such a name at the definition. `crate::absolute_types::MyTy` works
+/// anywhere in the crate, and `$crate::..` from any crate.
 mod absolute_types {
     pub struct MyTy(pub usize);
 
@@ -87,8 +86,8 @@ mod absolute_types {
         #[decycle]
         pub use super::Produce;
 
-        // `MyTy` is deliberately NOT imported here: the carried trait definition has to name it
-        // without help from this module's scope.
+        // `MyTy` is not imported here on purpose: the carried trait must name it without this
+        // module's scope.
         pub struct A(pub Box<B>);
         pub struct B(pub Option<Box<A>>);
 
@@ -123,6 +122,11 @@ mod absolute_types {
         let a = m::A(Box::new(m::B(None)));
         assert_eq!(a.produce(0).0, 1);
         assert_eq!(a.produce(1).0, 11);
-        assert_eq!(m::B(Some(Box::new(m::A(Box::new(m::B(None)))))).produce(0).0, 2);
+        assert_eq!(
+            m::B(Some(Box::new(m::A(Box::new(m::B(None))))))
+                .produce(0)
+                .0,
+            2
+        );
     }
 }

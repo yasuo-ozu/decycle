@@ -1,18 +1,15 @@
 //! The same module always expands to the same tokens.
 //!
-//! An expansion that depends on a `HashMap`'s iteration order changes from one build to the next
-//! (`std`'s hasher is seeded per process, and per map within one), which defeats reproducible builds
-//! and incremental compilation. The ranked engine used to emit its per-trait items in the order of
-//! one; every module here has several traits and several types, so that order would show.
-//!
-//! `expand_repeatedly` is in `tests/graph_bridge`.
+//! An expansion that depends on a `HashMap`'s iteration order changes between builds (`std`'s
+//! hasher is seeded per process, and per map), which breaks reproducible builds and incremental
+//! compilation. Each module here has several traits and types, so such an order would show.
 
 use syn::parse_quote;
 
 // The ranked engine reports through `proc_macro_error`, so it can only run inside a proc macro:
 // `expand_repeatedly` expands the module eight times in one process and asserts that every run is
 // the same, then emits it.
-#[graph_bridge::expand_repeatedly]
+#[expand_bridge::expand_repeatedly]
 mod ranked {
     #[decycle]
     pub trait Base {
@@ -20,7 +17,7 @@ mod ranked {
     }
 
     #[decycle]
-    pub trait Eval {
+    pub trait Eval: Base {
         fn eval(&self) -> u32;
     }
 
@@ -68,7 +65,6 @@ mod ranked {
     impl Eval for Expr
     where
         Term: Eval + Size,
-        Self: Base,
     {
         fn eval(&self) -> u32 {
             self.base() + self.0.as_ref().map_or(0, |t| t.eval() + t.size())
@@ -148,7 +144,7 @@ fn module() -> syn::ItemMod {
     parse_quote! {
         mod m {
             #[decycle] pub trait Base { fn base(&self) -> u32; }
-            #[decycle] pub trait Eval { fn eval(&self) -> u32; }
+            #[decycle] pub trait Eval: Base { fn eval(&self) -> u32; }
             #[decycle] pub trait Size { fn size(&self) -> u32; }
             pub struct Expr(pub Option<Box<Term>>);
             pub struct Term(pub Option<Box<Stmt>>);
@@ -169,7 +165,10 @@ fn module() -> syn::ItemMod {
 #[test]
 fn structural_expansion_is_the_same_every_time() {
     let decycle: syn::Path = parse_quote!(::decycle);
+    let module_path: syn::Path = parse_quote!(crate::m);
     let first = decycle::structural::process_module(module(), &decycle).to_string();
+    let first_at =
+        decycle::structural::process_module_at(module(), &module_path, &decycle).to_string();
     assert!(
         first.contains("__DecycleBody"),
         "sanity: the module is unrolled"
@@ -178,6 +177,10 @@ fn structural_expansion_is_the_same_every_time() {
         assert_eq!(
             decycle::structural::process_module(module(), &decycle).to_string(),
             first
+        );
+        assert_eq!(
+            decycle::structural::process_module_at(module(), &module_path, &decycle).to_string(),
+            first_at
         );
     }
 }

@@ -1,10 +1,10 @@
-//! Regression tests for the structural engine (`#[decycle(structural)]`) audit fixes:
-//!  * by-value `Self` returns carrying a `Box` must not be Stacked-Borrows UB (the `__decycle_cast`
-//!    `ManuallyDrop` fix) — run under miri to actually check: `cargo +nightly miri test --test
+//! Regression tests for the structural engine:
+//!  * a by-value `Self` return holding a `Box` is not Stacked-Borrows UB (the `__decycle_cast`
+//!    `ManuallyDrop` fix). Check it under miri: `cargo +nightly miri test --test
 //!    structural_soundness_regressions`;
-//!  * `mut` / `ref` parameter patterns must compile (they used to land in a bodiless trait decl);
-//!  * a mixed cyclic + non-cyclic co-bound (`Expr: Eval + Clone`) must keep the co-bound;
-//!  * generated identifiers must not collide with a user parameter literally named `__decycle_arg1`.
+//!  * `mut` / `ref` parameter patterns compile;
+//!  * a mixed cyclic and non-cyclic co-bound (`Expr: Eval + Clone`) keeps the co-bound;
+//!  * generated idents do not clash with a user param named `__decycle_arg1`.
 
 use decycle::decycle;
 
@@ -13,12 +13,12 @@ use decycle::decycle;
 mod grow_ast {
     #[decycle]
     pub trait Grow {
-        /// returns a fresh, deeper `Self` BY VALUE — a Box-bearing value crossing `__decycle_cast`.
+        /// Returns a deeper `Self` by value, so a value holding a `Box` crosses `__decycle_cast`.
         fn grow(&self) -> Self
         where
             Self: Sized;
         fn depth(&self) -> i64;
-        /// owned receiver carrying a Box, also crosses the by-value cast.
+        /// An owned receiver holding a `Box` also crosses the by-value cast.
         fn into_depth(self) -> i64
         where
             Self: Sized;
@@ -63,7 +63,7 @@ fn box_bearing_self_return_is_sound() {
     assert_eq!(g.depth(), 2);
     let g2 = g.grow().grow();
     assert_eq!(g2.depth(), 4);
-    // owned receiver over a Box-bearing value
+    // owned receiver holding a `Box`
     assert_eq!(Expr::Node(Some(Box::new(Expr::Lit(0)))).into_depth(), 1);
 }
 
@@ -72,8 +72,8 @@ fn box_bearing_self_return_is_sound() {
 mod params {
     #[decycle]
     pub trait Calc {
-        // trait decl carries plain params (patterns aren't allowed in a bodiless decl); the IMPL is
-        // where `mut` / `ref` bindings appear, and decycle must not copy those into its `__run` decl.
+        // The trait decl has plain params. `mut` / `ref` appear only in the impl, and decycle must
+        // not copy them into its `__run` decl.
         fn calc(&self, acc: i64, add: i64) -> i64;
     }
     pub struct N(pub i64);
@@ -103,7 +103,7 @@ mod cobound {
     }
     #[derive(Clone)]
     pub struct W(pub i64);
-    // `W: Eval` is the cyclic bound; `W: Clone` is a co-bound that must survive onto the reduced impls.
+    // `W: Eval` is the cyclic bound. The co-bound `W: Clone` must stay on the reduced impls.
     impl Eval for W
     where
         W: Eval + Clone,
@@ -121,7 +121,7 @@ fn mixed_cobound_survives() {
     assert_eq!(W(7).eval(), 7);
 }
 
-// ---- #4: a user parameter literally named `__decycle_arg1` must not collide with generated idents ----
+// ---- #4: a user param named `__decycle_arg1` must not clash with generated idents ----
 #[decycle(structural)]
 mod hygiene {
     #[decycle]
@@ -145,7 +145,7 @@ fn user_ident_named_like_generated_does_not_collide() {
     assert_eq!(P.pair((1, 2), 3), 6);
 }
 
-// ---- README "Supported" list: receiver shapes, method generics, APIT, assoc items (were untested) ----
+// ---- README "Supported" list: receiver shapes, method generics, APIT, assoc items ----
 #[decycle(structural)]
 mod coverage {
     #[decycle]
@@ -209,10 +209,9 @@ fn receiver_shapes_generics_apit_and_assoc_items() {
     assert_eq!(mk().via(|x| x + 100), 106); // argument impl Trait
 }
 
-// ---- #7: args whose type mentions `Self` inside a fn-pointer / `dyn Fn` — structural casts them into
-// terminator-space (`subst_self` descending into `BareFn`/`TraitObject`; the cast is a same-layout
-// pointer transmute). `impl Fn(&Self)` is NOT castable (unnameable target) and is rejected — see
-// `tests/ui/structural_impl_fn_self_arg.rs`. ----
+// ---- #7: args whose type mentions `Self` inside a fn pointer or `dyn Fn` ----
+// Structural casts them into terminator space. `impl Fn(&Self)` cannot be cast (its target has no
+// name) and is rejected (see `tests/ui/structural_impl_fn_self_arg.rs`).
 #[decycle(structural)]
 mod self_args {
     #[decycle]

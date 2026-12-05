@@ -1,23 +1,14 @@
-//! Structural: the local `__DecycleBody` trait declaration must re-state the reduced impl's
+//! Structural: the local `__DecycleBody` trait declaration restates the reduced impl's
 //! where-predicates.
 //!
-//! `rec_method` renders the body trait's generic params [`Bare`] — every bound dropped — because a
-//! param bound may itself be the cyclic one, and re-stating that would put the cycle back. But
-//! `__run`'s signature is copied from the user's method, so if it **projects through a param**
-//! (`-> <A as HasOut>::Out`, or a type argument `Wrap<<A as HasOut>::Out>`) the declaration was
-//! ill-formed on its own:
+//! The body trait's generic params have no bounds, since a param bound may be the cyclic one. But
+//! `__run`'s signature is copied from the user's method. If it projects through a param
+//! (`-> <A as HasOut>::Out`, or `Wrap<<A as HasOut>::Out>`), the declaration needs `A: HasOut`
+//! (else E0277). The reduced predicates have no cycle and hold at the call site, inside the
+//! terminator impl that carries them.
 //!
-//! ```text
-//! error[E0277]: the trait bound `A: HasOut` is not satisfied
-//! ```
-//!
-//! …even though every impl and the one call site could prove it. The fix re-states the *reduced*
-//! predicates (cycle-free by construction, and provable at the call site, which sits inside the
-//! terminator impl that carries exactly them).
-//!
-//! Both cyclic traits here take their own generic param, since that is the shape that hurt: a bound
-//! written in the impl's `where` clause rather than inline on the param declaration is invisible to
-//! `params_decl` no matter which `DeclBounds` mode it uses.
+//! Both cyclic traits take their own generic param, bounded in the impl's `where` clause rather
+//! than inline on the param.
 #![allow(dead_code)]
 
 use decycle::decycle;
@@ -40,7 +31,7 @@ mod ret {
     pub trait Eval<A: HasOut> {
         /// The return type projects through `A`, whose bound lives in the impl's `where` clause.
         fn eval(&self) -> <A as HasOut>::Out;
-        /// …and again nested inside a type argument, which the old code also failed on.
+        /// And again inside a type argument.
         fn wrapped(&self) -> Wrap<<A as HasOut>::Out>;
     }
 
@@ -102,9 +93,8 @@ fn the_cycle_still_works_through_a_leaf() {
     assert_eq!(<_ as Eval<Tag>>::eval(&ret::Lit(9)), 9);
 }
 
-// An **argument** position projects too, and a where-predicate that is not about a param at all
-// (`Wrap<A>: Clone`) has to survive onto the declaration as well without being mistaken for a cycle
-// edge.
+// An argument position projects too. A where-predicate not about a param (`Wrap<A>: Clone`) must
+// also reach the declaration, and must not be taken for a cycle edge.
 #[decycle(structural)]
 mod arg {
     use super::{HasOut, Wrap};

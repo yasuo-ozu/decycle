@@ -1,4 +1,4 @@
-//! Collection: read the module body into a [`Model`] of local ADTs and their trait impls.
+//! Collection: read the module body into a `Model` of local ADTs and their trait impls.
 
 use super::*;
 
@@ -6,30 +6,11 @@ use super::*;
 pub(crate) struct Adt {
     pub ident: Ident,
     pub generics: syn::Generics,
-    /// The full item, used to clone its shape when building the `Rec` mirror.
-    pub item: Item,
-}
-
-impl Adt {
-    /// The natural type's visibility — the generated `__MTerm` copies it so a private cycle type is
-    /// wrapped by a private terminator (no `pub`-over-private `private_interfaces` mismatch).
-    pub fn vis(&self) -> &syn::Visibility {
-        match &self.item {
-            Item::Struct(s) => &s.vis,
-            Item::Enum(e) => &e.vis,
-            _ => &syn::Visibility::Inherited,
-        }
-    }
-
-    /// The type's own attributes (so its `#[cfg]`s can be replicated onto the generated terminator
-    /// and impls — see [`crate::extract_cfg_attrs`]).
-    pub fn attrs(&self) -> &[syn::Attribute] {
-        match &self.item {
-            Item::Struct(s) => &s.attrs,
-            Item::Enum(e) => &e.attrs,
-            _ => &[],
-        }
-    }
+    /// The terminator copies this, so a private type gets a private terminator and no
+    /// `private_interfaces` warning.
+    pub vis: syn::Visibility,
+    /// Its `#[cfg]`s are copied onto the generated terminator and impls.
+    pub attrs: Vec<syn::Attribute>,
 }
 
 /// One `impl Trait for Type { .. }` block in the module.
@@ -44,26 +25,21 @@ pub(crate) struct ImplBlock {
 pub(crate) struct Model {
     pub adts: BTreeMap<String, Adt>,
     pub impls: Vec<ImplBlock>,
-    /// Traits **declared in this module**, keyed the same way an impl is (`impl_trait_key`).
+    /// Traits declared in this module, keyed like an impl (`impl_trait_key`).
     ///
-    /// A declaration is what makes an impl's signature interpretable: the trait says which positions
-    /// are `Self`, and an impl is free to spell those with the concrete self type instead (legal
-    /// Rust). The terminator impl is of the SAME trait for a different self type, so those positions
-    /// must be re-spelled `Self` before codegen — see [`canonicalize_method_sig`]. Only the
-    /// declaration can drive that rewrite: a trait that genuinely declares a concrete `&A` parameter
-    /// must be left alone.
+    /// An impl may spell a `Self` position with the concrete self type. The terminator impl is of
+    /// the same trait for another self type, so those positions must be re-spelled `Self`
+    /// (`canonicalize_method_sig`). Only the declaration tells which positions are `Self`; a
+    /// declared concrete `&A` parameter must stay as it is.
     pub traits: BTreeMap<String, syn::ItemTrait>,
-    /// Per-expansion nonce suffixed onto every generated identifier for hygiene.
     pub nonce: u64,
 }
 
 impl Model {
-    /// The declaration of `name` in trait `trait_key`, when that trait is declared in this module.
     pub fn trait_method_sig(&self, trait_key: &str, name: &Ident) -> Option<&syn::Signature> {
-        self.traits.get(trait_key)?.items.iter().find_map(|it| match it {
-            syn::TraitItem::Fn(f) if f.sig.ident == *name => Some(&f.sig),
-            _ => None,
-        })
+        crate::names::trait_fns(self.traits.get(trait_key)?)
+            .map(|f| &f.sig)
+            .find(|sig| sig.ident == *name)
     }
 
     /// Is this trait declared in the module (as opposed to `#[decycle] use`-imported)?
@@ -78,26 +54,26 @@ impl Model {
         for it in items {
             match it {
                 Item::Struct(ItemStruct {
-                    ident, generics, ..
+                    attrs,
+                    vis,
+                    ident,
+                    generics,
+                    ..
+                })
+                | Item::Enum(ItemEnum {
+                    attrs,
+                    vis,
+                    ident,
+                    generics,
+                    ..
                 }) => {
                     adts.insert(
                         ident.to_string(),
                         Adt {
                             ident: ident.clone(),
                             generics: generics.clone(),
-                            item: it.clone(),
-                        },
-                    );
-                }
-                Item::Enum(ItemEnum {
-                    ident, generics, ..
-                }) => {
-                    adts.insert(
-                        ident.to_string(),
-                        Adt {
-                            ident: ident.clone(),
-                            generics: generics.clone(),
-                            item: it.clone(),
+                            vis: vis.clone(),
+                            attrs: attrs.clone(),
                         },
                     );
                 }
@@ -126,21 +102,23 @@ impl Model {
     }
 }
 
-/// The trait's last-segment ident, used as the coherence key (`a::Foo` and `b::Foo` collide — same as
-/// the visitor system's last-segment keying).
+/// The trait's ident, used as the key. Only a one-segment path (after an optional `self::`) has
+/// one. A qualified path (`crate::m::Tr`, `super::Tr`) is the opt-out: the impl takes no part in
+/// the cycle and is re-emitted as written.
 pub(crate) fn impl_trait_key(im: &ItemImpl) -> Option<String> {
-    im.trait_
-        .as_ref()
-        .and_then(|(_, path, _)| path.segments.last())
-        .map(|s| s.ident.to_string())
+    let (_, path, _) = im.trait_.as_ref()?;
+    trait_key(path)
 }
 
+/// The key of a bound's trait. A qualified path is the opt-out, so it forms no edge.
+pub(crate) fn trait_key(path: &syn::Path) -> Option<String> {
+    bare_ident(path).map(|ident| ident.to_string())
+}
+
+/// The self type's ident, which keys the impl as a cycle member. Only a bare (or `self::`) path
+/// has one. `impl Tr for crate::other::B` is the opt-out, even beside a local `B`.
 pub(crate) fn impl_self_ident(im: &ItemImpl) -> Option<Ident> {
-    if let Type::Path(tp) = &*im.self_ty {
-        tp.path.segments.last().map(|s| s.ident.clone())
-    } else {
-        None
-    }
+    crate::names::local_type_head_ident(&im.self_ty)
 }
 
 fn impl_self_args(im: &ItemImpl) -> Vec<GenericArgument> {

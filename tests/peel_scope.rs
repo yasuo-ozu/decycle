@@ -1,5 +1,5 @@
-//! A cycle member is recognised only by a BARE ident. A multi-segment path is an outer type in
-//! its entirety, even when its last segment happens to match a member's name.
+//! A cycle member is recognised only by a bare ident. A multi-segment path is an outer type as a
+//! whole, even when its last segment matches a member's name.
 #![allow(dead_code)]
 
 use decycle::decycle;
@@ -9,10 +9,9 @@ pub mod other {
     pub struct Wrap<T>(pub T);
 }
 
-// `crate::other::Stmt` must NOT be peeled as though it were the local `Stmt`: peeling it emitted
-// rank-lowering obligations against the FOREIGN type (a per-rank wall of
-// `other::Stmt: TrRanked<((((..`). A genuine member nested inside a foreign wrapper is still
-// found, because only the head path is rejected, not the recursion into its arguments.
+// `crate::other::Stmt` is not peeled as if it were the local `Stmt` (else the foreign type gets
+// rank-lowering obligations, `other::Stmt: TrRanked<((((..`). A real member inside a foreign
+// wrapper is still found: only the head path is rejected, not its arguments.
 #[decycle]
 mod nested_member {
     #[decycle]
@@ -21,7 +20,7 @@ mod nested_member {
     }
     pub struct Stmt(pub Option<Box<Stmt>>);
 
-    // `crate::other::Wrap<Stmt>` is foreign at the head, but the BARE `Stmt` inside it is a real
+    // `crate::other::Wrap<Stmt>` is foreign at the head, but the bare `Stmt` inside it is a
     // member, so this peels to `Stmt: Tr` and compiles.
     impl Tr for Stmt
     where
@@ -46,8 +45,8 @@ fn member_nested_in_a_foreign_wrapper_is_still_peeled() {
     );
 }
 
-// A `self::`-qualified member is the same item as the bare spelling — the convention
-// `is_bare_cyclic_bound` already applies to the trait side — so it still peels.
+// A `self::`-qualified member is the same item as the bare spelling, as on the trait side, so it
+// still peels.
 #[decycle]
 mod self_qualified_member {
     #[decycle]

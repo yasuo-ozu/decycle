@@ -108,7 +108,7 @@ fn picks_the_impl_whose_trait_arguments_match() {
         ),
         [binding("Out", parse_quote!(u32))]
     );
-    // A parameter of the receiving impl is neither `u8` nor `char`: no impl is known to apply.
+    // A parameter of the receiving impl matches neither `u8` nor `char`, so no impl is known.
     assert!(bindings(
         parse_quote!(Stmt: Tr<A>),
         &impls,
@@ -129,7 +129,7 @@ fn a_receiving_parameter_is_not_the_type_it_shadows() {
         parse_quote!(<Leaf>)
     )
     .is_empty());
-    // And a name in the type the receiving impl's parameter would capture is skipped.
+    // A name in the type that a receiving parameter would capture is skipped.
     let impls: Vec<ItemImpl> = vec![parse_quote! { impl<T> Tr for Stmt<T> { type Out = Leaf; } }];
     assert!(bindings(
         parse_quote!(Stmt<S>: Tr),
@@ -156,7 +156,7 @@ fn accepts_the_self_qualified_spelling() {
 
 #[test]
 fn two_matching_impls_give_nothing() {
-    // `#[cfg]` alternatives: both headers match, and which one is compiled is not known here.
+    // `#[cfg]` alternatives. Both headers match, and which one is compiled is not known here.
     let impls: Vec<ItemImpl> = vec![
         parse_quote! { #[cfg(feature = "a")] impl Tr for Stmt { type Out = u8; } },
         parse_quote! { #[cfg(not(feature = "a"))] impl Tr for Stmt { type Out = u16; } },

@@ -1,68 +1,39 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![doc(html_logo_url = "https://raw.githubusercontent.com/yasuo-ozu/decycle/main/decycle.png")]
-#![doc(
-    html_favicon_url = "https://raw.githubusercontent.com/yasuo-ozu/decycle/main/decycle.png"
-)]
+#![doc(html_favicon_url = "https://raw.githubusercontent.com/yasuo-ozu/decycle/main/decycle.png")]
 #![doc = include_str!("README.md")]
 
 #[doc(hidden)]
 pub use decycle_macro::__finalize;
 
 /// Re-export of the [`announce`](https://docs.rs/announce) crate, which `#[decycle]` on a trait
-/// outside a module expands to.
+/// outside a module uses.
 #[cfg(feature = "announce")]
 pub use announce;
 
-/// The default **ranked** engine's programmatic API — hidden "Ranked" helper traits plus a
-/// thread-local re-entry registry. For macro authors and tooling built on decycle; most users want
-/// the [`macro@decycle`] attribute. See the module for its entry points.
+/// The programmatic API of the default **ranked** engine, for macro authors. Most users want the
+/// [`macro@decycle`] attribute instead.
 #[cfg(feature = "api")]
 pub use decycle_impl::ranked;
-/// The **structural** unroll engine's programmatic API (`#[decycle(structural)]`) — a compile-time
-/// unroll that emits no runtime machinery.
+/// The programmatic API of the **structural** engine (`#[decycle(structural)]`), for macro
+/// authors.
 #[cfg(feature = "api")]
 pub use decycle_impl::structural;
-/// Engine-independent, code-free inspection: the module's obligation graph over type idents, with
-/// each edge labelled `Direct` or `Peeled`.
-///
-/// The analysis itself is the same whichever engine you go on to use — it lives here, and only here.
-/// What differs per engine is how a graph is *consumed*: [`ranked::process_module_with_graph`]
-/// **replaces** its participant set with the graph's nodes, whereas
-/// [`structural::process_module_with_graph`] can only **filter** with them, its model being keyed on
-/// `(type, trait)` pairs rather than on types.
-///
-/// - [`analysis::analyze_module`] reads a module's own classification back out;
-/// - [`analysis::cyclic_subgraph`] restricts a graph to the nodes that lie on a cycle, so a caller
-///   can supply a whole reference relation and let decycle decide what recurses;
-/// - [`analysis::with_nodes`] adds participants discovered after the graph was built.
-///
-/// The result is what [`ranked::process_module_with_graph`] and
-/// [`structural::process_module_with_graph`] take.
-#[cfg(feature = "api")]
-pub use decycle_impl::analysis;
-/// Re-exported so callers can name the [`safegraph::VecGraph`] that
-/// [`analysis::analyze_module`] returns without depending on `safegraph` themselves.
-#[cfg(feature = "api")]
-pub use decycle_impl::safegraph;
-/// Attribute macro that expands a module or trait to break circular trait
-/// obligations within the annotated module. Also see module-level documentation.
+/// Attribute macro that rewrites a module to break circular trait obligations. The crate
+/// documentation is the full guide.
 ///
 /// # Two engines
 ///
-/// On a module, `#[decycle]` selects one of two independent cycle-breaking strategies:
+/// On a module, `#[decycle]` uses one of two engines:
 ///
-/// - the default **ranked** engine (`#[decycle]`) — hidden "Ranked" helper traits plus a
-///   thread-local runtime re-entry registry;
-/// - the **structural** unroll (`#[decycle(structural)]`) — per-type `#[repr(transparent)]`
-///   terminators and layout casts, emitting no runtime machinery.
+/// - the default **ranked** engine (`#[decycle]`): hidden "Ranked" helper traits, plus a
+///   thread-local re-entry registry at run time;
+/// - the **structural** engine (`#[decycle(structural)]`): a `#[repr(transparent)]` twin per type
+///   and layout casts, with nothing at run time.
 ///
-/// They break the same cycles and are interchangeable for ordinary method recursion, but differ
-/// in cost and in what each can't do (structural is zero-cost and fails every unsupported shape at
-/// compile time; ranked can re-enter across several instantiations of a generic method, but a residual
-/// set of shapes fails closed at runtime). See the crate README's *Two algorithms* section for the full
-/// per-engine matrix. Both engines require the whole cycle in one *inline* `#[decycle]` module over
-/// traits **you** annotate — either `#[decycle]` on the trait definition, or a `#[decycle] use` of a
-/// trait defined elsewhere.
+/// The crate documentation compares them under *Two algorithms*. Both need the whole cycle in one
+/// inline `#[decycle]` module. Mark each trait of the cycle, either with `#[decycle]` on its
+/// definition or with a `#[decycle] use` of a trait defined elsewhere.
 ///
 /// ```rust
 /// # use decycle::decycle;
@@ -111,27 +82,85 @@ pub use decycle_impl::safegraph;
 /// ## Attribute Arguments
 ///
 /// - **Module**:
-///   - `#[decycle::decycle(structural, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
-///   - `structural`: select the structural unroll instead of the ranked engine (see *Two engines*
-///     above); incompatible with `recurse_level` / `support_infinite_cycle`
-///   - `recurse_level`: expansion depth (default 10, must be at least 1); ranked engine only
-///   - `support_infinite_cycle`: enable/disable infinite-cycle handling (default true); ranked engine only
-///   - `decycle`: override the path used to refer to this crate
-///
-///   An empty `#[decycle]` module is rejected by both engines. A module with no `#[decycle]`-annotated
-///   cycle is rejected by the ranked engine and treated as a silent no-op by the structural engine.
-/// - **Trait** (defined out of `#[decycle]` module):
+///   - `#[decycle::decycle(structural, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+///   - `structural`: use the structural engine. It cannot be combined with `recurse_level` or
+///     `support_infinite_cycle`.
+///   - `module`: the absolute path of the annotated module (`crate::path::to::m`). See below.
+///   - `recurse_level`: expansion depth (default 10, at least 1). Ranked engine only.
+///   - `support_infinite_cycle`: let recursion go past the floor (default true). Ranked engine
+///     only.
+///   - `decycle`: override the path used to refer to this crate.
+/// - **Trait** (outside a `#[decycle]` module):
 ///   - `#[decycle::decycle(decycle = path)]`: announces the trait with
-///     [`#[announce]`](https://docs.rs/announce) (`announce = path::announce`,
-///     `allow_std_prelude = true`), so that `#[decycle] use` can bring it into a module from any
-///     crate. Paths in the trait must be absolute (`crate::..`, `::krate::..`), except std prelude
-///     names (`Vec`, `Option`, `Clone`). For announce's own options, write
-///     `#[decycle::announce::announce(announce = ::decycle::announce, ..)]`; see also [`check`].
+///     [`#[announce]`](https://docs.rs/announce), so that `#[decycle] use` can bring it into a
+///     module from any crate. Paths in the trait must be absolute, except std prelude names. See
+///     also [`check`].
+///
+/// The crate documentation describes each argument in detail.
+///
+/// ### The module's own path (`module = path`)
+///
+/// The engines read a cycle participant only by its bare (or `self::`) name. A path such as
+/// `crate::m::Term` is the opt-out. But an item that [`#[announce]`](https://docs.rs/announce)
+/// reads elsewhere must spell every path absolutely. `module = path` solves this: write bare names,
+/// and once the cycle is solved, decycle spells the module's own types and traits as `path::X` in
+/// the items it emits as written.
+///
+/// ```rust
+/// #[decycle::decycle(module = crate::ast)]
+/// pub mod ast {
+///     #[decycle]
+///     pub trait Eval {
+///         fn eval(&self) -> i32;
+///     }
+///
+///     // Emitted as `::std::boxed::Box<crate::ast::Term>`, which `#[announce]` accepts.
+///     #[decycle::announce::announce(announce = ::decycle::announce)]
+///     pub enum Expr {
+///         Add(::std::boxed::Box<Term>, ::std::boxed::Box<Term>),
+///         One,
+///     }
+///
+///     pub enum Term {
+///         Paren(Box<Expr>),
+///         Lit(i32),
+///     }
+///
+///     impl Eval for Expr
+///     where
+///         Term: Eval,
+///     {
+///         fn eval(&self) -> i32 {
+///             match self {
+///                 Expr::Add(a, b) => a.eval() + b.eval(),
+///                 Expr::One => 1,
+///             }
+///         }
+///     }
+///
+///     impl Eval for Term
+///     where
+///         Expr: Eval,
+///     {
+///         fn eval(&self) -> i32 {
+///             match self {
+///                 Term::Paren(e) => e.eval(),
+///                 Term::Lit(n) => *n,
+///             }
+///         }
+///     }
+/// }
+/// # fn main() {
+/// #     use ast::{Eval, Expr, Term};
+/// #     let e = Expr::Add(Box::new(Term::Lit(2)), Box::new(Term::Paren(Box::new(Expr::One))));
+/// #     assert_eq!(e.eval(), 3);
+/// # }
+/// ```
 ///
 /// ### Impl where-clause bounds
-/// In `impl` blocks inside a `#[decycle]` module, avoid constraining
-/// `#[decycle]` traits on non-local bounded types with associated constraints.
-/// For example, this is rejected:
+///
+/// In an impl inside a `#[decycle]` module, an associated-type constraint on a `#[decycle]` trait
+/// must bound `Self` or one of the impl's own type parameters. This is rejected:
 ///
 /// ```rust,compile_fail
 /// # use decycle::decycle;
@@ -157,84 +186,39 @@ pub use decycle_impl::safegraph;
 /// # fn main() {}
 /// ```
 ///
-/// Prefer `Self` or one of the `impl`'s own type parameters as the bounded
-/// type in such constraints.
-///
-///
 /// ### Recursion limits
-/// `recurse_level` (must be at least 1) limits how many expansion stages are
-/// used to break the cycle at compile time. What happens once real recursion
-/// runs deeper than that depends on `support_infinite_cycle`:
 ///
-/// - `support_infinite_cycle = true` (the default) does **not** stop at
-///   `recurse_level`: the deepest compile-time stage (the "floor") re-enters
-///   the *original* trait impl at full height through a type-erased fn
-///   pointer held in a **thread-local** registry (keyed by a generated
-///   per-(trait, method, instantiation) marker type plus a layout
-///   fingerprint). A key must name exactly one type, so a cyclic method
-///   instantiated with an **anonymous type** — a closure or `async` block,
-///   e.g. as an `impl Fn(..)` argument — is rejected at runtime with a
-///   panic mentioning "anonymous type", deterministically on the method's
-///   first call (rustc renders every closure in a function as
-///   `{{closure}}`, so two of them in one function would share a key and
-///   the floor would call the wrong one). Pass a named function, coerce a
-///   non-capturing closure to a function pointer (`f as fn(_) -> _`), or
-///   use `support_infinite_cycle = false`, which has no registry and
-///   accepts closures. Every inductive frame idempotently registers the
-///   re-entry fns it and its cyclic-bound siblings need before descending,
-///   so the floor's lookup always finds its target on the thread that needs
-///   it. Recursion depth is then bounded only by the OS stack, like any
-///   ordinary recursive-descent code — which also means a genuinely
-///   non-terminating cycle overflows the stack instead of being cut off.
-///   Three floors intentionally fail closed with an actionable, isolated
-///   panic instead of silently misbehaving: (a) a generic method's floor
-///   reached before any frame of that exact instantiation ran on the
-///   current thread (e.g. a first descent at cycle width greater than
-///   `recurse_level`); (b) any floor of an impl whose cyclic bound targets
-///   a bare type parameter (`impl<T: Cb> Ca for Wrap<T>` — its re-entry
-///   registration is not expressible, so the cycle is unbounded only
-///   through its other impls); and (c) a heterogeneous side-bound cycle
-///   where the registering impl's own bounds don't cover every bound a
-///   reachable sibling impl needs (its registration is skipped rather than
-///   risk naming an unprovable obligation). Such impls simply never
-///   register, compile cleanly, and panic (rather than corrupt memory) if
-///   their floor is ever actually reached.
-/// - `support_infinite_cycle = false` emits no runtime machinery at all
-///   (zero-cost) and instead stops with an `unimplemented!` panic once
-///   `recurse_level` is reached.
+/// `recurse_level` (at least 1) is the number of ranks the ranked engine builds at compile time.
+/// What happens when recursion goes deeper depends on `support_infinite_cycle`:
+///
+/// - `true` (the default): the floor calls the original impl again through a fn pointer kept in a
+///   thread-local registry, so depth is limited only by the stack. A few shapes cannot be
+///   registered and panic at the floor instead; the crate documentation lists them. A cyclic
+///   method instantiated with a closure or `async` block panics on its first call, with a message
+///   that contains "anonymous type". Pass a named function, cast a non-capturing closure to a
+///   function pointer (`f as fn(_) -> _`), or use `support_infinite_cycle = false`.
+/// - `false`: nothing is emitted for run time (zero cost). A call deeper than `recurse_level`
+///   panics with "decycle: cycle limit reached".
 ///
 /// ## Unsupported shapes
-/// Both engines reject these up-front, with an actionable error on the offending item:
 ///
-/// - `async fn` — return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead;
-/// - return-position `impl Trait` — declare an associated type and return it
-///   (`type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type;
+/// Both engines reject these with an error on the item:
+///
+/// - `async fn`: return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead;
+/// - return-position `impl Trait`: declare an associated type and return it
+///   (`type Output; fn m(&self) -> Self::Output`), or return a concrete or boxed type;
 /// - a *wrapped* cyclic bound `Box<Stmt>: Tr` without a blanket `impl<T: Tr> Tr for Box<T>`;
 /// - a cross-module cycle, or a foreign trait implemented for a *foreign* type.
-///
-/// One restriction is enforced at **runtime** instead: in the ranked engine's unbounded mode
-/// (`support_infinite_cycle = true`, the default), a cyclic method instantiated with a closure or
-/// `async` block panics on its first call with a message containing "anonymous type" — such types
-/// cannot be encoded as unique re-entry registry keys. Pass a named function, coerce a
-/// non-capturing closure to a function pointer (`f as fn(_) -> _`), or set
-/// `support_infinite_cycle = false`. See *Recursion limits* above.
-///
-/// An `unsafe trait` **is** supported (the generated impls are emitted as `unsafe impl`). A
-/// third-party trait may participate in the cycle when brought in with `#[decycle] use` and
-/// implemented for your own types. For the complete per-engine matrix — multi-instantiation re-entry,
-/// `#[track_caller]`, `no_std`, higher-order `Self`-mentioning arguments
-/// (`fn(&Self)` / `dyn` / `impl Fn(&Self)`), and more — see the crate README's *Two algorithms*
-/// section.
 pub use decycle_macro::decycle;
 
-/// Checks a trait at its definition: it can take part in a `#[decycle]` cycle.
+/// Checks at its definition that a trait can take part in a `#[decycle]` cycle.
 ///
-/// Without it, a trait is validated when a `#[decycle]` module receives it, and the error appears
-/// there. Listed among the options of `#[announce]`, it rejects at the trait:
+/// Without it, the error appears in the `#[decycle]` module that uses the trait. Write it among the
+/// options of `#[announce]`. It rejects:
 ///
-/// - a return-position `impl Trait` in a method;
-/// - an `async fn` in a method;
-/// - a default on a generic parameter (`trait Tr<T = u8>`), a rule of the ranked engine only:
+/// - a method with return-position `impl Trait`;
+/// - an `async fn` method;
+/// - a default on a generic parameter (`trait Tr<T = u8>`). Only the ranked engine has this rule:
 ///   `decycle::check(structural)` skips it.
 ///
 /// ```compile_fail
@@ -264,71 +248,51 @@ pub mod __reentry {
         (acc ^ w).wrapping_mul(FP_PRIME)
     }
 
-    /// The registry proper. Only this half needs `std`; the fingerprint folds above are
-    /// pure `const fn` and stay available either way.
+    /// The registry. Only this part needs `std`.
     #[cfg(feature = "std")]
     mod imp {
         use std::any::type_name;
         use std::cell::RefCell;
         use std::collections::HashMap;
 
-        // The value is a `*const ()`, never a `usize`: a fn pointer laundered through an integer
-        // loses its provenance, and calling the result of `transmute::<usize, fn(..)>` is undefined
-        // behavior (miri: "pointer not dereferenceable: .. it has no provenance"). Keeping a real
-        // pointer carries provenance end to end. A raw pointer is fine here because the map is
-        // thread-local and never crosses a thread boundary.
+        // The value is a `*const ()`, not a `usize`: a fn pointer cast through an integer loses its
+        // provenance, and calling it is undefined behavior (miri reports it). A raw pointer is fine
+        // here because the map never leaves its thread.
         thread_local! {
             static REG: RefCell<HashMap<(&'static str, u64), *const ()>> = RefCell::new(HashMap::new());
-            /// Undo log for [`Registration`]. Every registration appends what it displaced; a guard
-            /// records only its own index into this log. Keeping the payload here rather than in the
-            /// guard is what keeps the guard 8 bytes: a deep unbounded descent holds one guard set
-            /// per live frame, and fatter guards overflow the stack well before the recursion does
-            /// (20_000 frames is an ordinary depth for this engine).
+            /// Undo log for [`Registration`]. Each registration appends the entry it replaced; a
+            /// guard keeps only its index into this log. This keeps the guard at 8 bytes: a deep
+            /// descent holds one guard per frame, and bigger guards overflow the stack first.
             static UNDO: RefCell<Vec<Undo>> = const { RefCell::new(Vec::new()) };
         }
 
         type Undo = ((&'static str, u64), Option<*const ()>);
 
-
-        /// Puts back the entries that were *displaced* inside one registration scope.
+        /// Restores the entries replaced in one registration scope when it drops, also on unwind.
+        /// [`scope`] returns it, and the generated prologue holds it for the rest of the body.
         ///
-        /// Registration is no longer last-writer-wins. [`scope`] returns this guard, the generated
-        /// prologue binds it for the rest of the method body, and dropping it restores whatever
-        /// occupied those slots before — including on unwind.
+        /// Keys can collide: two same-layout closures in one function share a `type_name`.
+        /// Without the restore, a nested descent could overwrite the slot, and the outer frame's
+        /// floor would call the wrong fn (wrong results, or a segfault).
         ///
-        /// This matters because keys can collide: two closures written in one function share a
-        /// `type_name` exactly, so two same-layout closures map to one slot. Without the restore, a
-        /// nested descent started from the middle of a method body overwrites the slot, and when the
-        /// outer frame reaches its floor it calls the *other* closure's fn — observably wrong
-        /// results, and a segfault when the two closures' captures differ in kind.
-        ///
-        /// A registration that *created* its slot is deliberately left in place when the guard drops.
-        /// Two documented behaviors depend on that persistence: the bare-param `impl<T: Cb> Ca for
-        /// Wrap<T>` case is "unbounded once primed" (an earlier call through the Final delegating
-        /// impl registers the floor a later call needs), and a descent that hit the fail-closed panic
-        /// below leaves its registrations behind so a subsequent good call succeeds. Only *shadowing*
-        /// is scoped; priming is not.
+        /// An entry that *created* its slot stays after the drop, on purpose. A bare-param
+        /// `impl<T: Cb> Ca for Wrap<T>` is unbounded only once an earlier call has registered its
+        /// floor, and a call after a fail-closed panic reuses what that descent registered.
         #[must_use = "displaced entries are only restored when this guard drops; binding it to `_` \
                       drops it immediately and re-opens the wrong-fn window it exists to close"]
         pub struct Registration {
-            /// Length of `UNDO` when this scope opened. Everything logged at or after this index
-            /// belongs to the scope and is rolled back when it closes. One 8-byte guard covers a
-            /// whole frame's registrations, which matters: a deep unbounded descent holds one per
-            /// live frame, and per-registration guards cost enough stack to cut the reachable
-            /// recursion depth by a third.
+            /// Length of `UNDO` when this scope opened. Records from this index on belong to the
+            /// scope. One guard covers all of a frame's registrations, to save stack.
             mark: usize,
         }
 
         impl Drop for Registration {
             fn drop(&mut self) {
                 let mark = self.mark;
-                // Roll back every record at or after this guard's mark. Truncating to a mark rather
-                // than popping exactly one record keeps this correct no matter what order the guards
-                // are dropped in — tuple fields drop front-to-back while locals drop back-to-front,
-                // and both shapes appear in generated code.
+                // Roll back to the mark, not just one record, so any drop order works: tuple fields
+                // drop front to back, locals back to front, and the generated code has both.
                 loop {
-                    // `try_with`: a decycled call can run from a TLS destructor, where the registry
-                    // is already gone. Nothing to restore in that case.
+                    // `try_with`: a call can run from a TLS destructor, after the registry is gone.
                     let rec = match UNDO.try_with(|u| {
                         let mut log = u.borrow_mut();
                         if log.len() > mark {
@@ -340,8 +304,7 @@ pub mod __reentry {
                         Ok(Some(rec)) => rec,
                         _ => return,
                     };
-                    // `None` => that registration created its slot; leave it in place (see the type
-                    // docs: priming and healing depend on it). Only displacement is undone.
+                    // `None`: that registration created its slot. Leave it (see the type docs).
                     if let (key, Some(prev)) = rec {
                         let _ = REG.try_with(|reg| {
                             reg.borrow_mut().insert(key, prev);
@@ -351,31 +314,20 @@ pub mod __reentry {
             }
         }
 
-        /// Is this `type_name` string a **unique** name for its type?
-        ///
-        /// The registry keys on `type_name::<Mk<..>>()`, so a key is only sound when that string
-        /// identifies exactly one type. Anonymous types break that: rustc renders every closure,
-        /// `async` block, and nested closure in one function as `{{closure}}`, with no
-        /// disambiguator, so two of them in the same function produce the *same* key.
-        ///
-        /// Names WITHOUT `{{closure}}` are unique and safe: named functions (`path::named_fn`),
-        /// function pointers (`fn(usize) -> usize` — one type, hence one monomorphisation, so
-        /// sharing a slot is correct), and ordinary named types.
+        /// Whether this `type_name` names exactly one type. rustc names every closure and `async`
+        /// block in a function `{{closure}}`, so two of them would share a key. Other names
+        /// (named fns, fn pointers, named types) are unique.
         fn key_is_nameable(name: &str) -> bool {
             !name.contains("{{closure}}")
         }
 
-        /// Panic if this key cannot be encoded uniquely.
+        /// Panics if this key is not unique. It fires on the first registration or lookup of a
+        /// closure-instantiated method, not only on a real collision, so the failure is
+        /// deterministic.
         ///
-        /// This fires on the FIRST registration or lookup made by a closure-instantiated method,
-        /// deterministically — it does not wait for an actual collision, so the failure does not
-        /// depend on which other closures happen to exist or on their layouts.
-        ///
-        /// It is a runtime check because a compile-time one is not expressible on stable: the
-        /// natural spelling is a `const` assertion over `type_name::<K>()`, but `type_name` is not
-        /// yet const-stable (`const_type_name`), and no stable alternative distinguishes two
-        /// closures (`TypeId` requires `'static`; a per-monomorphisation function address is merged
-        /// by identical-code folding in release builds).
+        /// It is a runtime check because stable Rust cannot do it at compile time: `type_name` is
+        /// not const-stable, `TypeId` needs `'static`, and release builds merge identical fns, so
+        /// fn addresses cannot tell two closures apart.
         fn assert_key_encodable(key: &'static str) {
             assert!(
                 key_is_nameable(key),
@@ -389,23 +341,15 @@ pub mod __reentry {
             );
         }
 
-        /// Open a registration scope. Every [`register`] call made while the returned
-        /// [`Registration`] is alive is rolled back when it drops — including on unwind. The
-        /// generated method prologue opens one of these before its registrations and holds it for
-        /// the rest of the body, so the entries stay live for exactly the descent they serve.
+        /// Opens a registration scope. Each [`register`] call made while the returned
+        /// [`Registration`] is alive is rolled back when it drops, also on unwind.
         pub fn scope() -> Registration {
-            let mark = UNDO
-                .try_with(|u| u.borrow().len())
-                .unwrap_or(usize::MAX);
+            let mark = UNDO.try_with(|u| u.borrow().len()).unwrap_or(usize::MAX);
             Registration { mark }
         }
 
-        /// Register the full-height re-entry fn for key `(K, fp)` on this thread, within the
-        /// innermost open [`scope`].
-        ///
-        /// Call this only inside a live [`scope`]: the displacement record it logs is reclaimed when
-        /// a scope closes, so registering outside one leaves a record that is never reclaimed. All
-        /// generated code opens a scope first.
+        /// Registers the re-entry fn for key `(K, fp)` on this thread, in the innermost open
+        /// [`scope`]. Call it only inside a scope: outside one, its undo record is never reclaimed.
         pub fn register<K: ?Sized>(fp: u64, f: *const ()) {
             assert_key_encodable(type_name::<K>());
             let key = (type_name::<K>(), fp);
@@ -416,8 +360,8 @@ pub mod __reentry {
             let _ = UNDO.try_with(|u| u.borrow_mut().push((key, prev)));
         }
 
-        /// Look up the re-entry fn for key `(K, fp)`, copied out as a `*const ()`. The value is
-        /// copied and the `RefCell` borrow released before the not-registered panic can fire.
+        /// Looks up the re-entry fn for key `(K, fp)`. The `RefCell` borrow ends before the
+        /// not-registered panic can fire.
         pub fn lookup<K: ?Sized>(fp: u64) -> *const () {
             assert_key_encodable(type_name::<K>());
             let found = REG
@@ -437,20 +381,13 @@ pub mod __reentry {
         }
     }
 
-    /// Stand-in for the registry when the `std` feature is off.
+    /// Never implemented: its name is the error message when the `std` feature is off.
     ///
-    /// The registry is a `thread_local!` map, so unbounded re-entry cannot work without `std`.
-    /// Rather than let the generated code fail with `could not find __reentry in decycle` — which
-    /// names an internal module and suggests nothing — every entry point here carries a bound that
-    /// cannot be met, so the error names the thing to do. Bounded mode
-    /// (`support_infinite_cycle = false`) emits none of these calls and is unaffected.
-    /// Never implemented. Its name is the diagnostic, and it lives here rather than inside `imp`
-    /// so the error names `decycle::__reentry::…` instead of an inner module.
-    ///
-    /// The bound sits on `register`/`lookup`'s existing `K` parameter rather than on a concrete
-    /// type, so it is checked where the generated code CALLS them. A `where (): _` bound would be
-    /// a trivial bound on a concrete type and would fire here, in this crate, for every user —
-    /// including the structural ones this is meant to leave alone.
+    /// The registry is a `thread_local!` map, so unbounded re-entry needs `std`. Without this
+    /// trait, the error would name an internal module and say nothing useful. The bound sits on the
+    /// `K` parameter of `register` and `lookup`, so it is checked where the generated code calls
+    /// them; a bound on a concrete type would fire in this crate, for every user. Bounded mode
+    /// (`support_infinite_cycle = false`) never calls these.
     #[cfg(not(feature = "std"))]
     pub trait UnboundedReentryRequiresTheDecycleStdFeature {}
 
@@ -460,8 +397,7 @@ pub mod __reentry {
 
         pub struct Registration;
 
-        /// Ungated: opening a scope is harmless, and `register` below already carries the error.
-        /// Reporting it once, at the registration, beats repeating it per frame.
+        /// Not gated: `register` already reports the error, once.
         pub fn scope() -> Registration {
             Registration
         }
@@ -480,7 +416,6 @@ pub mod __reentry {
     }
 
     pub use imp::{lookup, register, scope, Registration};
-
 }
 
 #[doc(hidden)]

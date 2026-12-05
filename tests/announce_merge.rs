@@ -1,6 +1,6 @@
-//! announce 0.2 merges several announcements of one item into one trampoline. `#[decycle]` on a
-//! trait outside a module expands to an `#[announce]`, so it merges with the announcements written
-//! beside it (in 0.1 each one made its own trampoline, and the item failed with E0252).
+//! announce merges several announcements of one item into one trampoline. `#[decycle]` on a trait
+//! outside a module expands to an `#[announce]`, so it merges with the announcements beside it
+//! (else E0252).
 
 mod merged {
     // `#[decycle]` first: it expands to `#[announce(.., allow_std_prelude = true)]`, which meets the

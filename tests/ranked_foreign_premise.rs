@@ -1,18 +1,8 @@
-//! M2 regression: a cyclic-trait bound whose TARGET is a foreign, non-participant type
-//! (`Vec<crate::other::Stmt>: Tr` — head `Vec`, no ranked impl to descend through) must survive
-//! the ranked rewrite as an ordinary premise on the ORIGINAL trait, so the program compiles and
-//! runs when the user supplies a matching impl of that original trait.
-//!
-//! Previously the two passes disagreed about what "cyclic" means: `remove_cyclic_bounds`
-//! correctly KEPT the predicate (its target is no participant), but the where-clause rewrite
-//! (`TraitReplacer`) still rank-lowered the `Tr` inside it to `TrRanked<Rank>` purely on the
-//! trait's spelling — an unprovable obligation for a foreign head — and
-//! `validate_impl_where_bounds` therefore had to abort such impls up front
-//! ("this cyclic bound's target is not a type the ranked engine can rank-lower").
-//!
-//! The compile-fail side (NO matching impl supplied ⇒ plain `Vec<other::Stmt>: Tr` E0277s on
-//! the original trait, never a `TrRanked` wall) is pinned by
-//! `tests/ui/peel_foreign_last_segment.rs`.
+//! A cyclic-trait bound on a foreign, non-member type (`Vec<crate::other::Stmt>: Tr`) stays an
+//! ordinary premise on the original trait. It is not rank-lowered to `TrRanked<Rank>`, which a
+//! foreign head can never prove. So the program compiles and runs when the user supplies the
+//! impl. Without that impl, the error is a plain E0277 on the original trait
+//! (`tests/ui/peel_foreign_last_segment.rs`).
 use decycle::decycle;
 
 pub mod other {
@@ -20,9 +10,8 @@ pub mod other {
     pub struct Pair<T>(pub T);
 }
 
-// Default mode (`support_infinite_cycle` on): exercises the premise on the leaf and inductive
-// impls, the Final delegating impl, AND the register-once fn inside `shadowing_module` (whose
-// bare `Tr` spelling would otherwise resolve to the empty dummy shadow trait).
+// Default mode: the premise appears on the leaf and inductive impls, the final delegating impl,
+// and the register-once fn in `shadowing_module`, where the bare `Tr` would name the dummy trait.
 #[decycle]
 mod m {
     #[decycle]
@@ -45,16 +34,15 @@ mod m {
     }
 }
 
-// The premise the impl above states, supplied by the user as an ordinary impl of the ORIGINAL
-// trait (`Vec` is not a cycle participant; the ranked engine must not demand `TrRanked` of it).
+// The premise, supplied as an ordinary impl of the original trait. `Vec` is not a cycle member,
+// so the ranked engine must not ask it for `TrRanked`.
 impl m::Tr for Vec<other::Stmt> {
     fn f(&self) -> usize {
         40 + self.len()
     }
 }
 
-// Bounded mode: the same shape without the re-entry registry, so the premise is checked on the
-// bounded rank ladder too.
+// Bounded mode: the same shape, without the re-entry registry.
 #[decycle(recurse_level = 3, support_infinite_cycle = false)]
 mod b {
     #[decycle]
@@ -88,7 +76,7 @@ fn foreign_premise_survives_on_original_trait_unbounded_default() {
     use m::Tr;
     let s = m::Stmt(Some(Box::new(m::Stmt(None))));
     assert_eq!(s.f(), 2);
-    // The premise impl is an ordinary, callable impl of the same (original) trait.
+    // The premise impl is an ordinary impl of the original trait.
     let v: Vec<other::Stmt> = vec![other::Stmt];
     assert_eq!(v.f(), 41);
 }
@@ -102,10 +90,8 @@ fn foreign_premise_survives_on_original_trait_bounded() {
     assert_eq!(v.g(), 102);
 }
 
-// A two-member cycle with such a premise, recursing past the floor. The premise used to be walked
-// as an edge of the cycle (`reachable_side_bounds_ok` found no impl to descend into and gave up)
-// and was not shared with the sibling, so neither member's re-entry fn was registered and the
-// first recursion past the floor panicked at run time ("re-entry fn not registered").
+// A two-member cycle with such a premise, recursing past the floor. The premise is not an edge of
+// the cycle, and it is shared with the sibling, so both members register their re-entry fns.
 #[decycle]
 mod two {
     #[decycle]

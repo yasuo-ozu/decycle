@@ -1,24 +1,14 @@
-//! Pins the generated re-entry **scope guard**, which nothing else in the suite tests.
+//! Pins the generated re-entry scope guard, which nothing else in the suite tests.
 //!
-//! The ranked engine's method prologue opens a `__reentry::scope()` and binds it to a named
-//! nonce ident (`decycle-impl/src/ranked/finalize.rs`, `let #scope_guard = ..`). Holding that
-//! binding for the rest of the body is what makes a registration last exactly as long as the
-//! descent it serves: when the guard drops, every entry the scope *displaced* is restored.
+//! The ranked method prologue opens a `__reentry::scope()` and binds it to a named nonce ident
+//! (`let #scope_guard = ..` in `decycle-impl/src/ranked/finalize.rs`). Holding it for the rest of
+//! the body makes a registration last as long as its descent: when the guard drops, each entry
+//! the scope displaced is restored. `let _ = ..` would drop it at once and also silence its
+//! `#[must_use]`. To check that this test still bites, make that change: the test must fail.
 //!
-//! Two comments in the tree warn about getting this wrong — the codegen site says "Binding to a
-//! named nonce ident rather than `_` matters — `let _ = ..` would drop it right here", and
-//! `Registration` carries a `#[must_use]` saying the same. Neither was executable: an audit
-//! (2026-08-15) changed that single token to `let _ = ..` and the **entire suite stayed green**,
-//! including all trybuild cases. `let _` also silences the `#[must_use]`, so clippy missed it too.
-//!
-//! To check this test still bites, make that one-token change and run it: it must fail.
-//!
-//! Why it needs *named* block-local types rather than closures: `assert_key_encodable` rejects any
-//! key rendering to `{{closure}}`, so a closure-instantiated method panics before it ever reaches
-//! a registration — which is exactly why the two tests in `ub_regressions.rs` that are named for
-//! the registry defects no longer exercise this path at all. Two `struct S` declared in different
-//! blocks of one function both render `<crate>::<fn>::S` and share a layout, so they land in one
-//! registry slot without tripping that guard.
+//! It uses named block-local types, not closures, because `assert_key_encodable` rejects any key
+//! with `{{closure}}` before registration. Two `struct S` in different blocks of one fn both
+//! render `<crate>::<fn>::S` and have the same layout, so they share one registry slot.
 
 #![allow(dead_code)]
 
@@ -34,8 +24,8 @@ thread_local! {
     static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// Runs the installed hook once, re-entrantly guarded. Called from the middle of a cyclic method
-/// body, so the nested descent it starts happens *after* this frame's prologue has registered.
+/// Runs the installed hook once, guarded against re-entry. It is called in the middle of a cyclic
+/// method body, so its nested descent starts after this frame's prologue has registered.
 pub fn hook() {
     if IN_HOOK.with(|c| c.get()) {
         return;
@@ -66,9 +56,8 @@ mod collide {
             if n == 0 {
                 f.call(0)
             } else {
-                // A nested descent started from user code partway through the body. Without the
-                // scope guard this re-registers the *inner* instantiation into the shared slot
-                // and never puts the outer one back, so the outer descent's floor calls it.
+                // A nested descent partway through the body. Without the scope guard it puts the
+                // inner `S` in the shared slot and never restores the outer one.
                 crate::hook();
                 A.fold(f, n - 1) + 1
             }
@@ -106,8 +95,8 @@ fn nested_descent_does_not_steal_the_outer_frames_registration() {
                 v + 7
             }
         }
-        // Both spellings really do render identically; if this ever stops being true the test has
-        // stopped exercising a collision and must be rewritten rather than deleted.
+        // Both render the same. If that ever changes, the test no longer makes a collision and
+        // must be rewritten, not deleted.
         assert!(
             std::any::type_name::<S>().ends_with("::S"),
             "expected a block-local named type, got {}",

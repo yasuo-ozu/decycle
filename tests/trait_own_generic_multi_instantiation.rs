@@ -1,7 +1,7 @@
-//! A participating trait carrying its OWN generic type parameter (`trait Cast<T>`), a single generic
-//! impl driven at TWO concrete instantiations (`Cast<i64>` / `Cast<i32>`) on the same deep value. Run
-//! under BOTH algorithms — the structural side keeps the bare `B: Cast<T>` bound on the local body
-//! impl so `T` in `B.cast(n-1)` (and the floor's `size_of::<T>()`) stays inferable.
+//! A trait with its own generic type param (`trait Cast<T>`), with one generic impl used at two
+//! instantiations (`Cast<i64>` / `Cast<i32>`) on the same deep value, under both engines. The
+//! structural side keeps the bare `B: Cast<T>` bound on the local body impl, so `T` in
+//! `B.cast(n-1)` (and the floor's `size_of::<T>()`) can be inferred.
 mod common;
 
 dual_mod! {

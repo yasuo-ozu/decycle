@@ -1,109 +1,103 @@
-//! The **structural unroll** algorithm (`#[decycle(structural)]`): break infinite trait-obligation
-//! cycles by giving each cyclic type a `#[repr(transparent)]` terminator `__XxxTerm` that carries the
-//! trait impl (body via the trait-def-inside-body pattern) and layout-casting the natural type's
-//! delegating impl to it. Emits no runtime machinery — a simpler sibling of the `ranked` engine.
+//! The structural engine (`#[decycle(structural)]`). It breaks a trait-obligation cycle by giving
+//! each cycle member a `#[repr(transparent)]` terminator `__XxxTerm`. The terminator carries the
+//! trait impl, and the natural type's impl layout-casts to it. It emits no runtime machinery.
 //!
-//! Unlike the ranked engine it does NOT scan every impl: only impls of the traits annotated
-//! `#[decycle]` in the module participate (`collect_decycle_traits`), matching the ranked convention.
+//! Only impls of traits marked `#[decycle]` in the module take part, as in the ranked engine.
 //!
-//! Scope: trait methods with no growing type arguments. A method whose generic argument grows per
-//! level (the `Dup`/stream-tower case) is not a scope limit of *this* engine — no engine can break it,
-//! since the growth is in the monomorphisation rather than the obligation — and `crate::growth` now
-//! rejects it up-front for both. Handles associated fns + every `self`-receiver shape, method generics,
-//! APIT, associated items, multiple traits per cycle, and multiroot SCCs; emits a forwarding assertion
-//! when a wrapped container predicate (`Box<Stmt>: Tr`) is stripped.
-//!
-//! Method generics are supported *except* when a bound mentions `Self` (`fn apply<F: Fn(&Self)>`):
-//! this engine emits the method twice, once with `Self` = the terminator and once with `Self` = the
-//! natural type, and one caller-supplied `F` cannot satisfy both. Such a bound is rejected with an
-//! explanation pointing at `fn(&Self)` / `&dyn Fn(&Self)`, which the layout cast CAN carry across.
-//! An impl is free to spell any `Self` position with the concrete self type (`&A` for a declared
-//! `&Self`); the signature is canonicalized against the trait's declaration before codegen.
+//! A method bound that mentions `Self` (`fn apply<F: Fn(&Self)>`) is rejected. The method is
+//! emitted twice, once per `Self`, and one caller-supplied `F` cannot satisfy both. The error
+//! points at `fn(&Self)` or `&dyn Fn(&Self)`, which the layout cast can carry.
 
 use proc_macro2::{Span, TokenStream};
-use template_quote::{quote, ToTokens};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use syn::{
-    parse_quote, spanned::Spanned, Attribute, GenericArgument, GenericParam, Ident, ImplItem, Item,
-    ItemEnum, ItemImpl, ItemMod, ItemStruct, Path, PathArguments, ReturnType, Type, UseTree,
-    WherePredicate,
+    parse_quote, spanned::Spanned, Attribute, GenericArgument, Ident, ImplItem, Item, ItemEnum,
+    ItemImpl, ItemMod, ItemStruct, Path, PathArguments, ReturnType, Type, WherePredicate,
 };
+use template_quote::{quote, ToTokens};
 
 mod analyze;
 mod codegen;
 mod collect;
 mod member_bindings;
 mod rho;
+#[cfg(test)]
+mod tests;
+
+use crate::names::bare_ident;
 
 pub(crate) use analyze::*;
 pub(crate) use codegen::*;
 pub(crate) use collect::*;
 pub(crate) use rho::*;
 
-/// Apply the structural `#[decycle(structural)]` transformation to `module`, programmatically —
-/// the no-runtime unroll. `decycle` is the path to the decycle crate (its leading segment names the
-/// crate, used to recognise `#[<crate>::decycle]` on inner items). For macro authors wrapping
-/// `#[decycle(structural)]`; most users should use the attribute.
+/// Apply `#[decycle(structural)]` to `module`, for macro authors. `decycle` is the path to the
+/// decycle crate; its first segment is used to recognise `#[<crate>::decycle]` on inner items.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
-    match expand(module.clone(), None, decycle) {
-        Ok(ts) => ts,
-        Err(e) => {
-            // Re-emit the module verbatim alongside the error so downstream code still sees the defs.
-            let err = e.to_compile_error();
-            quote! { #err #module }
-        }
-    }
+    expand_or_fall_back(module, decycle, None)
 }
 
-/// [`process_module`], but with participation restricted to the types named by `graph`.
+/// `process_module` for `#[decycle(structural, module = path)]`.
 ///
-/// `graph` is an obligation graph in the shape [`crate::analysis::analyze_module`] returns.
-///
-/// **This engine's model is finer-grained than the graph.** It works over `(type, trait)` *pairs*,
-/// because a type implementing two routed traits can be cyclic in one and acyclic in the other; the
-/// graph collapses that, keying only on the type. So the node set is applied as a **filter**, not a
-/// replacement: a pair participates when its trait is `#[decycle]`-annotated *and* its self type is a
-/// node. Passing `analyze_module(&module, decycle)` therefore reproduces [`process_module`] only when
-/// every participating type is a node, which is exactly what that function returns — so the round
-/// trip is faithful, but a hand-built graph can only ever narrow the cycle, never widen it or split
-/// it per trait.
-///
-/// The **edges are not consumed**; `Peeled` bounds are still recognised by their own syntax. See
-/// [`crate::ranked::process_module_with_graph`], which has the same caveat for the same reason.
-pub fn process_module_with_graph(
+/// `module_path` must be absolute (`crate::..`, `$crate::..` or `::..`), have no generic
+/// arguments, and end in the module's name; otherwise this aborts. The cycle is solved on the
+/// module as written. Then each re-emitted item has its bare or `self::` names of module types
+/// and traits spelled `<module_path>::X`, so an `#[announce]` on it sees only absolute paths. A
+/// check that `module_path` names this module is emitted into it.
+pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) -> TokenStream {
+    let scope = crate::module_path::ModuleScope::new(module_path, &module);
+    expand_or_fall_back(module, decycle, Some(&scope))
+}
+
+fn expand_or_fall_back(
     module: ItemMod,
-    graph: &crate::safegraph::VecGraph<Ident, crate::analysis::EdgeKind>,
     decycle: &Path,
+    scope: Option<&crate::module_path::ModuleScope>,
 ) -> TokenStream {
-    use crate::safegraph::graph::Graph;
-    let allowed: HashSet<String> = graph.nodes().map(|n| n.to_string()).collect();
-    match expand(module.clone(), Some(&allowed), decycle) {
+    match expand(module.clone(), decycle, scope) {
         Ok(ts) => ts,
         Err(e) => {
+            // Re-emit the module with the error, so later code still sees its items.
             let err = e.to_compile_error();
+            let module = as_written(module, scope);
             quote! { #err #module }
         }
     }
 }
 
+/// `module` as written. Under `module = path` it is also qualified and gets the path check.
+fn as_written(mut module: ItemMod, scope: Option<&crate::module_path::ModuleScope>) -> TokenStream {
+    if let Some(scope) = scope {
+        scope.qualify_module(&mut module);
+        if let Some((_, items)) = &mut module.content {
+            items.push(Item::Verbatim(scope.path_check()));
+        }
+    }
+    module.to_token_stream()
+}
+
+/// `scope` is the attribute's `module = path`, if any. The cycle is solved on the module as
+/// written; re-emitted items are qualified only on output.
 fn expand(
     mut module: ItemMod,
-    allowed_types: Option<&HashSet<String>>,
     decycle: &Path,
+    scope: Option<&crate::module_path::ModuleScope>,
 ) -> syn::Result<TokenStream> {
+    let qualify = |item: &Item| match scope {
+        Some(scope) => scope.qualify_item(item),
+        None => item.clone(),
+    };
     let decycle_crate = decycle
         .segments
         .first()
         .map(|s| s.ident.clone())
         .ok_or_else(|| syn::Error::new(decycle.span(), "empty decycle path"))?;
 
-    // Before anything else: reject value-level instantiation growth (a cyclic method reborrowing its
-    // own by-value generic parameter). Neither engine can break it, and left alone it surfaces as a
-    // monomorphisation limit naming generated internals. See `crate::growth`.
+    // Reject value-level generic growth first. No engine can break it, and left alone it shows up
+    // as a monomorphisation limit that names generated internals.
     crate::growth::check_value_generic_growth(&module, decycle)?;
 
-    // Per-expansion hygiene nonce, derived from the (pre-mutation) module tokens. Every generated
-    // identifier carries it so nothing the engine emits can collide with a user identifier.
+    // Hash the module before any change, so the nonce is stable.
     let nonce = make_nonce(&module.to_token_stream());
 
     let brace_items = match &mut module.content {
@@ -116,55 +110,51 @@ fn expand(
         }
     };
 
-    // Only impls of traits annotated `#[decycle]` in this module participate — collect their idents
-    // and strip the `#[decycle]` attrs from the trait/use items.
+    // A `#[decycle]` in a nested module is rejected, as in the ranked engine.
     let decycle_traits = collect_decycle_traits(brace_items, &decycle_crate);
-
-    // A caller supplying a graph is generating these impls, which means a cycle member and its helper
-    // types are separate impls that each declare only their OWN leaf premises — and the generated
-    // terminator for one has to prove what a sibling's impl demands. Share the union across each
-    // trait's impls first, the same gap `ranked::sharing` closes on the other engine. Skipped without a
-    // graph: hand-written impls state their own premises, and rewriting a caller's `where`-clause
-    // uninvited is the sort of thing the graph is the opt-in for.
-    if allowed_types.is_some() {
-        for trait_name in &decycle_traits {
-            let marker = Ident::new(trait_name, Span::call_site());
-            let mut group: Vec<&mut ItemImpl> = brace_items
-                .iter_mut()
-                .filter_map(|item| match item {
-                    Item::Impl(im)
-                        if impl_trait_key(im).as_deref() == Some(trait_name.as_str()) =>
-                    {
-                        Some(im)
-                    }
-                    _ => None,
-                })
-                .collect();
-            if group.len() > 1 {
-                crate::ranked::sharing::share_side_predicates(&mut group, &marker);
+    if brace_items.iter().any(|item| matches!(item, Item::Mod(_))) {
+        // If that aborts, emit the module with its markers taken and nested modules as written,
+        // not the caller's fallback.
+        proc_macro_error::set_dummy(as_written(module.clone(), scope));
+        for item in module.content.iter().flat_map(|(_, items)| items) {
+            if let Item::Mod(nested) = item {
+                crate::markers::check_submodule(nested, &decycle_crate);
             }
         }
     }
+    let brace_items = &mut module
+        .content
+        .as_mut()
+        .expect("an inline module, checked above")
+        .1;
 
-    let items = brace_items.clone();
+    let mut items = brace_items.clone();
 
-    // No `#[decycle]`-annotated trait/use → no cyclic participants. Re-emit the module unchanged (its
-    // inner `#[decycle]` attrs were already stripped in place): the impls are valid Rust on their own,
-    // so a `structural` annotation on a module with nothing to unroll is a silent no-op, not an error.
-    // (The ranked engine instead REQUIRES an annotated cycle and rejects this — `NO_DECYCLE_TRAITS_MSG`.)
+    // Nothing to unroll is a silent no-op, not an error (unlike the ranked engine). The markers
+    // are already stripped, and the impls are valid Rust on their own.
     if decycle_traits.is_empty() {
-        return Ok(module.to_token_stream());
+        return Ok(as_written(module, scope));
     }
 
-    let model = Model::collect(&items, nonce)?;
-    let sccs = model.cyclic_sccs(&decycle_traits, allowed_types);
-    // Annotated traits present but they form no cycle — the same silent no-op pass-through.
+    let mut model = Model::collect(&items, nonce)?;
+    let sccs = model.cyclic_sccs(&decycle_traits);
     if sccs.is_empty() {
-        return Ok(module.to_token_stream());
+        return Ok(as_written(module, scope));
+    }
+
+    // The impls of one cycle share their non-cyclic premises. A terminator impl reaches the other
+    // members through their natural impls, which need their own leaf premises. Plain Rust proves
+    // those through the cyclic bound, but the unroll strips that bound, so the member must state
+    // them itself. This does not change what a natural impl requires in effect: the stripped bound
+    // already required them. Impls outside the cycle get nothing.
+    if share_cycle_premises(brace_items, &sccs, &model) {
+        items = brace_items.clone();
+        model = Model::collect(&items, nonce)?;
     }
 
     let mut replaced_impls: HashSet<(String, String)> = HashSet::new();
-    let mut cycle_adts: HashSet<String> = HashSet::new();
+    // Ordered, so terminators are emitted in a stable order.
+    let mut cycle_adts: BTreeSet<String> = BTreeSet::new();
     for scc in &sccs {
         for (ty, tr) in &scc.pairs {
             replaced_impls.insert((ty.clone(), tr.clone()));
@@ -174,15 +164,13 @@ fn expand(
 
     let mut out = TokenStream::new();
 
-    // The one layout-cast helper. `a` is placed in `ManuallyDrop` and never moved again, so the
-    // bitwise `transmute_copy` result is the only owner: moving `a` into a `forget` *after* the copy
-    // (the previous shape) retagged any `Box`/`&mut` inside it and invalidated the copy's tags —
-    // Stacked-Borrows UB for every by-value `Self` shape containing a `Box`. Reading through a shared
-    // `&ManuallyDrop<A>` performs no such retag, so the returned value's provenance stays valid.
-    // Defense-in-depth: `transmute_copy` reads `size_of::<__B>()` bytes from a `&__A` without any
-    // compile-time size check, so a (hypothetical future) codegen bug producing a size mismatch would
-    // be silent UB. `#Guard::<A,B>::OK` is a post-monomorphization `assert!` (MSRV-safe — inline
-    // `const{}` is 1.79) that turns any such mismatch into a compile error at zero runtime cost.
+    // The layout-cast helper. `a` goes into `ManuallyDrop` and is never moved again, so the
+    // `transmute_copy` result is its only owner. Moving `a` after the copy (e.g. into `forget`)
+    // would retag any `Box` or `&mut` inside it and invalidate the copy: Stacked-Borrows UB.
+    // Reading through a shared `&ManuallyDrop<A>` does no retag.
+    // `transmute_copy` does not check sizes, so `#guard::<A, B>::OK` asserts them after
+    // monomorphization. A size mismatch is then a compile error. It is an associated const
+    // because inline `const {}` needs Rust 1.79, above the MSRV.
     let cast = cast_ident(nonce);
     let guard = sizeguard_ident(nonce);
     out.extend(quote! {
@@ -204,27 +192,21 @@ fn expand(
         }
     });
 
-    // Re-emit every item (the `__MTerm` is `#[repr(transparent)]`, so the natural types need no repr
-    // change), skipping impls that are replaced by generated ones.
+    // Re-emit every item except the replaced impls. The terminator is `#[repr(transparent)]`, so
+    // the natural types need no repr change.
     for it in &items {
-        match it {
-            Item::Impl(im) => {
-                if let (Some(key), Some(self_id)) = (impl_trait_key(im), impl_self_ident(im)) {
-                    if replaced_impls.contains(&(self_id.to_string(), key)) {
-                        continue;
-                    }
+        if let Item::Impl(im) = it {
+            if let (Some(key), Some(self_id)) = (impl_trait_key(im), impl_self_ident(im)) {
+                if replaced_impls.contains(&(self_id.to_string(), key)) {
+                    continue;
                 }
-                out.extend(it.to_token_stream());
             }
-            other => out.extend(other.to_token_stream()),
         }
+        out.extend(qualify(it).to_token_stream());
     }
 
-    // One terminator per unique cycle member (deduped across SCCs, so a type cyclic under several
-    // traits gets a single `__MTerm`).
-    let mut cycle_members: Vec<&String> = cycle_adts.iter().collect();
-    cycle_members.sort();
-    for m in cycle_members {
+    // One terminator per cycle member, even if it is cyclic under several traits.
+    for m in &cycle_adts {
         let adt = model
             .adts
             .get(m)
@@ -232,9 +214,12 @@ fn expand(
         out.extend(make_term_item(adt, model.nonce));
     }
 
-    // Generated impls, per cyclic SCC.
     for scc in &sccs {
         out.extend(codegen_scc(&model, scc)?);
+    }
+
+    if let Some(scope) = scope {
+        out.extend(scope.path_check());
     }
 
     let attrs = &module.attrs;
@@ -250,53 +235,245 @@ fn expand(
     })
 }
 
-/// Collect the idents of traits annotated `#[decycle]` (either a `#[decycle] trait Foo` or a
-/// `#[decycle] use path::Foo`) and strip the `#[decycle]` attribute from those items.
+/// Give each cycle's impls the premises of the impls their cyclic bounds reach, in place.
+/// Returns whether any impl changed.
+///
+/// A premise is a predicate with no bound that is an edge of the same cycle. Two passes of
+/// `crate::premise_flow` run per cycle:
+///
+/// - Along the bounds, across traits: an impl gets the premises of every impl its cyclic bounds
+///   reach, with parameters mapped through the bound. `Term: Size<T>` reaching
+///   `impl<U> Size<U> for Term where U: Clone` gives `T: Clone`. A premise with no mapping is
+///   skipped. A bound on a wrapper reaches a member only if the wrapper's impl needs it (see
+///   `cycle_edges`).
+/// - By name, per trait: an impl takes the premises of the impls of its trait that its bounds
+///   reach, which in a cycle are all of them unless a wrapper cuts the way. A predicate goes only
+///   into an impl that declares all its parameters. A `Self`-mentioning one is never shared. This
+///   covers bounds the first pass cannot match.
+///
+/// Cycles share no impl, so each is handled on its own.
+fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool {
+    let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
+    let in_scc = |im: &ItemImpl, scc: &Scc| {
+        impl_trait_key(im)
+            .zip(impl_self_ident(im))
+            .is_some_and(|(key, ty)| scc.contains(&ty.to_string(), &key))
+    };
+    let mut changed = false;
+    for scc in sccs {
+        // The impls as written. A wrapper's impl may be outside the cycle.
+        let (edges, reach) = {
+            let module_impls: Vec<&ItemImpl> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Impl(im) => Some(im),
+                    _ => None,
+                })
+                .collect();
+            let written: Vec<&ItemImpl> = module_impls
+                .iter()
+                .copied()
+                .filter(|im| in_scc(im, scc))
+                .collect();
+            let edges: Vec<Vec<crate::premise_flow::CycleEdge>> = written
+                .iter()
+                .map(|im| cycle_edges(im, &written, &module_impls, scc, &adt_names))
+                .collect();
+            let reach = reached_impls(&written, &edges);
+            (edges, reach)
+        };
+        let mut impls: Vec<&mut ItemImpl> = items
+            .iter_mut()
+            .filter_map(|item| match item {
+                Item::Impl(im) if in_scc(im, scc) => Some(im),
+                _ => None,
+            })
+            .collect();
+        let mut traits: Vec<&String> = scc.pairs.iter().map(|(_, tr)| tr).collect();
+        traits.sort();
+        traits.dedup();
+        let by_name: Vec<(Vec<usize>, Vec<Vec<usize>>)> = traits
+            .into_iter()
+            .filter_map(|trait_name| {
+                let members: Vec<usize> = (0..impls.len())
+                    .filter(|k| impl_trait_key(impls[*k]).as_deref() == Some(trait_name.as_str()))
+                    .collect();
+                // The siblings each one reaches.
+                let sources = members
+                    .iter()
+                    .map(|i| {
+                        (0..members.len())
+                            .filter(|j| members[*j] != *i && reach[*i].contains(&members[*j]))
+                            .collect()
+                    })
+                    .collect();
+                (members.len() >= 2).then_some((members, sources))
+            })
+            .collect();
+        let is_edge =
+            |im: &ItemImpl, pred: &WherePredicate| is_cycle_edge(im, pred, scc, &adt_names);
+        changed |= crate::premise_flow::share_premises(
+            &mut impls,
+            &edges,
+            &is_edge,
+            crate::premise_flow::Respell::Any,
+            &by_name,
+        );
+    }
+    changed
+}
+
+/// The bounds of `im` that are edges of `scc`, one per member a bound reaches. Each comes with the
+/// cycle impls (`impls`) that may discharge it.
+///
+/// A bound on a type that wraps members reaches them through the wrapper's impl. If the module
+/// implements the wrapper (`module_impls`), only what that impl demands is followed
+/// (`premise_flow::wrapper_demands`): `Tag<Term>: Size<T>` reaches `Term` through
+/// `impl<T, X: Size<T>> Size<T> for Tag<X>`, and nothing through `impl<T, X> Size<T> for Tag<X>`.
+/// Otherwise the wrapper is taken to need every member inside it (`Box<Term<S>>: Size<T>` is the
+/// edge to `Term<S>`).
+fn cycle_edges(
+    im: &ItemImpl,
+    impls: &[&ItemImpl],
+    module_impls: &[&ItemImpl],
+    scc: &Scc,
+    adt_names: &HashSet<String>,
+) -> Vec<crate::premise_flow::CycleEdge> {
+    let cx = EdgeCx {
+        im,
+        impls,
+        module_impls,
+        scc,
+        adt_names,
+    };
+    let mut out = Vec::new();
+    for pt in crate::names::type_predicates(&im.generics) {
+        let mut pt = pt.clone();
+        pt.bounded_ty = subst_self(&pt.bounded_ty, &im.self_ty);
+        cx.edges_of(&pt, 0, &mut out);
+    }
+    out
+}
+
+/// How many wrappers deep `cycle_edges` follows what a wrapper's impl demands. Past that, a
+/// wrapper is taken to need every member inside it.
+const WRAPPER_DEPTH: usize = 8;
+
+/// What `cycle_edges` reads a bound against.
+struct EdgeCx<'a> {
+    im: &'a ItemImpl,
+    impls: &'a [&'a ItemImpl],
+    module_impls: &'a [&'a ItemImpl],
+    scc: &'a Scc,
+    adt_names: &'a HashSet<String>,
+}
+
+impl EdgeCx<'_> {
+    /// The edges of predicate `pt` of `self.im`, `Self` resolved.
+    fn edges_of(
+        &self,
+        pt: &syn::PredicateType,
+        depth: usize,
+        out: &mut Vec<crate::premise_flow::CycleEdge>,
+    ) {
+        let members = local_ref_paths(&pt.bounded_ty, self.adt_names);
+        let head = crate::names::local_type_head_ident(crate::names::strip_parens(&pt.bounded_ty));
+        for bound in &pt.bounds {
+            let syn::TypeParamBound::Trait(tb) = bound else {
+                continue;
+            };
+            let Some(key) = trait_key(&tb.path) else {
+                continue;
+            };
+            let is_member = |name: &Ident| self.scc.contains(&name.to_string(), &key);
+            let cyclic: Vec<&syn::TypePath> = members
+                .iter()
+                .filter(|m| bare_ident(&m.path).is_some_and(is_member))
+                .collect();
+            if cyclic.is_empty() {
+                continue;
+            }
+            if !head.as_ref().is_some_and(is_member) && depth < WRAPPER_DEPTH {
+                let demands =
+                    crate::premise_flow::wrapper_demands(self.im, pt, tb, self.module_impls);
+                if let Some(demands) = demands {
+                    for q in &demands {
+                        self.edges_of(q, depth + 1, out);
+                    }
+                    continue;
+                }
+            }
+            for member in cyclic {
+                out.push(crate::premise_flow::CycleEdge::new(
+                    Type::Path(member.clone()),
+                    pt,
+                    tb,
+                    self.impls,
+                ));
+            }
+        }
+    }
+}
+
+/// The impls each impl of a cycle reaches along `edges`, through one bound or more. An impl sets
+/// out along the edges of every impl of its `(type, trait)` pair, as the cycle's graph does. So in
+/// a cycle every impl reaches every other, unless a wrapper the module implements cuts the way.
+fn reached_impls(
+    impls: &[&ItemImpl],
+    edges: &[Vec<crate::premise_flow::CycleEdge>],
+) -> Vec<HashSet<usize>> {
+    let pair = |k: usize| (impl_self_ident(impls[k]), impl_trait_key(impls[k]));
+    let step = |k: usize| -> Vec<usize> {
+        (0..impls.len())
+            .filter(|s| pair(*s) == pair(k))
+            .flat_map(|s| edges[s].iter().flat_map(|e| e.candidates.iter().copied()))
+            .collect()
+    };
+    (0..impls.len())
+        .map(|i| {
+            let mut seen = HashSet::new();
+            let mut todo = step(i);
+            while let Some(j) = todo.pop() {
+                if seen.insert(j) {
+                    todo.extend(step(j));
+                }
+            }
+            seen
+        })
+        .collect()
+}
+
+/// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these.
+fn is_cycle_edge(
+    im: &ItemImpl,
+    pred: &WherePredicate,
+    scc: &Scc,
+    adt_names: &HashSet<String>,
+) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    let refs = local_refs(&subst_self(&pt.bounded_ty, &im.self_ty), adt_names);
+    pt.bounds.iter().any(|b| {
+        matches!(b, syn::TypeParamBound::Trait(tb) if trait_key(&tb.path)
+            .is_some_and(|key| refs.iter().any(|r| scc.contains(r, &key))))
+    })
+}
+
+/// Collect the traits marked `#[decycle]` (on a `trait` or a `use`) and strip the markers.
 fn collect_decycle_traits(items: &mut [Item], decycle_crate: &Ident) -> HashSet<String> {
     let mut traits = HashSet::new();
-    for item in items.iter_mut() {
-        match item {
-            Item::Trait(t) => {
-                if take_decycle_attr(&mut t.attrs, decycle_crate) {
-                    traits.insert(t.ident.to_string());
-                }
+    for marked in crate::markers::take_marked(items, decycle_crate) {
+        match marked {
+            crate::markers::Marked::Trait(t) => {
+                traits.insert(t.ident.to_string());
             }
-            Item::Use(u) => {
-                if take_decycle_attr(&mut u.attrs, decycle_crate) {
-                    collect_use_trait_idents(&u.tree, &mut traits);
-                    // This engine reads no trait through the `use`: its name is all it takes, and
-                    // the module's impls spell the trait by it. Nothing else may name the import
-                    // (a stand-in that is only the real trait's copy, reached under a rename), so
-                    // it would be reported unused.
-                    u.attrs.push(parse_quote!(#[allow(unused_imports)]));
-                }
+            crate::markers::Marked::Use(u, names) => {
+                traits.extend(names.iter().map(|i| i.to_string()));
+                // This engine only needs the trait's name. The import itself may go unused.
+                u.attrs.push(parse_quote!(#[allow(unused_imports)]));
             }
-            _ => {}
         }
     }
     traits
-}
-
-fn take_decycle_attr(attrs: &mut Vec<Attribute>, decycle_crate: &Ident) -> bool {
-    let before = attrs.len();
-    attrs.retain(|a| !crate::is_decycle_attribute(a, decycle_crate));
-    attrs.len() != before
-}
-
-fn collect_use_trait_idents(tree: &UseTree, out: &mut HashSet<String>) {
-    match tree {
-        UseTree::Path(p) => collect_use_trait_idents(&p.tree, out),
-        UseTree::Name(n) => {
-            out.insert(n.ident.to_string());
-        }
-        UseTree::Rename(r) => {
-            out.insert(r.rename.to_string());
-        }
-        UseTree::Group(g) => {
-            for t in &g.items {
-                collect_use_trait_idents(t, out);
-            }
-        }
-        UseTree::Glob(_) => {}
-    }
 }

@@ -6,8 +6,8 @@
 //! at run time ("re-entry fn not registered", or "cycle limit reached" with
 //! `support_infinite_cycle = false`). The floor's decoy twin keeps a second impl in play, so every
 //! solver reports the ambiguity, `E0283`, at the call. (The old solver, on which this snapshot is
-//! blessed, reported it already.) The fixes: a `Self: Base` bound, or the call by path
-//! `crate::m::Base::base(self)` (`tests/floor_by_elimination.rs`).
+//! blessed, reported it already.) The fixes: a `Self: Base` bound, `trait Eval: Base`, or the call
+//! by path `crate::m::Base::base(self)` (`tests/floor_by_elimination.rs`).
 use decycle::decycle;
 
 #[decycle]

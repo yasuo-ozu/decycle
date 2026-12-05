@@ -1,40 +1,56 @@
-// `HashMap`/`VisitMut` are used by the `GenericRenamer` cluster below, reached via `ranked::finalize`.
 use std::collections::HashMap;
 use syn::visit_mut::VisitMut;
 use syn::*;
 
-// ===== Shared, code-free analysis =====
-pub mod analysis;
+// ===== Shared analysis: the obligation graph that `growth` reads the cycle members from =====
+mod analysis;
 
 // ===== Ranked engine (default) =====
 pub mod ranked;
-// Root re-exports kept for `decycle-macro` and the internal `crate::finalize` / `crate::helper`
-// paths; the user-facing docs live on `ranked` (surfaced as `decycle::ranked`).
+// Root re-exports for `decycle-macro`, and the internal `crate::finalize` / `crate::helper` paths.
 #[doc(hidden)]
 pub use ranked::finalize;
 pub(crate) use ranked::helper;
 #[doc(hidden)]
-pub use ranked::process_module;
-#[doc(hidden)]
 pub use ranked::{check_trait, check_trait_structural};
-
-// ===== Structural unroll (`#[decycle(structural)]`) =====
-pub mod structural;
-// Aliased root re-export kept for `decycle-macro` (the public name is `structural::process_module`).
 #[doc(hidden)]
-pub use structural::process_module as process_module_structural;
+pub use ranked::{process_module, process_module_at};
 
-// Rendering `syn::Generics` to token form, shared by both engines.
+// ===== Structural engine (`#[decycle(structural)]`) =====
+pub mod structural;
+// Root re-exports for `decycle-macro`.
+#[doc(hidden)]
+pub use structural::{
+    process_module as process_module_structural, process_module_at as process_module_structural_at,
+};
+
+// Shared by both engines from here on.
+// Rendering `syn::Generics` as tokens.
 mod generics_fmt;
+// The small directed graphs that a module's cycles are read from.
+mod graph;
+// How a module names its own items (bare or `self::`).
+mod names;
+// Rejects a cyclic method that calls itself at a growing type (`S`, then `&mut S`, ...).
 mod growth;
+// The checks of a module's `#[decycle]` markers.
+mod markers;
+// Carrying a cycle's premises along its bounds, across traits.
+mod premise_flow;
+// Matching an impl header against a bound or an obligation, and substituting the match.
+mod unify;
+// `#[decycle(module = path)]`: qualifying the items emitted as written, and checking the path.
+mod module_path;
+// For `decycle-macro`, which reports an invalid `module = path` after expanding without it.
+#[doc(hidden)]
+pub use module_path::{module_path_error, ModulePathError};
 
-/// Emitted by both engines when a `#[decycle]` module contains no trait (nor `#[decycle] use`)
-/// annotated with `#[decycle]` — nothing marks a cycle participant, so there is nothing to break.
+/// The ranked engine's error for a `#[decycle]` module with no `#[decycle]` trait or `use`:
+/// nothing marks a cycle participant.
 pub(crate) const NO_DECYCLE_TRAITS_MSG: &str =
     "cannot detect traits nor `use` statement annotated with #[decycle]";
 
 pub use proc_macro_error;
-pub use safegraph;
 
 #[derive(Clone)]
 struct GenericRenamer {
@@ -52,31 +68,28 @@ impl VisitMut for GenericRenamer {
     }
 
     fn visit_type_mut(&mut self, ty: &mut Type) {
-        if let Type::Path(type_path) = ty {
-            if type_path.qself.is_none() && type_path.path.segments.len() == 1 {
-                let segment = &mut type_path.path.segments[0];
-                if matches!(segment.arguments, PathArguments::None) {
-                    if let Some(new) = self.ident_renames.get(&segment.ident.to_string()) {
-                        segment.ident = new.clone();
-                    }
-                }
-            }
+        if let Type::Path(tp) = ty {
+            self.rename_path(&tp.qself, &mut tp.path);
         }
         syn::visit_mut::visit_type_mut(self, ty);
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if let Expr::Path(expr_path) = expr {
-            if expr_path.qself.is_none() && expr_path.path.segments.len() == 1 {
-                let segment = &mut expr_path.path.segments[0];
-                if matches!(segment.arguments, PathArguments::None) {
-                    if let Some(new) = self.ident_renames.get(&segment.ident.to_string()) {
-                        segment.ident = new.clone();
-                    }
-                }
-            }
+        if let Expr::Path(ep) = expr {
+            self.rename_path(&ep.qself, &mut ep.path);
         }
         syn::visit_mut::visit_expr_mut(self, expr);
+    }
+}
+
+impl GenericRenamer {
+    /// Rename `path` when it is a single argument-less segment naming a renamed parameter.
+    fn rename_path(&self, qself: &Option<QSelf>, path: &mut Path) {
+        if qself.is_none() && path.segments.len() == 1 && path.segments[0].arguments.is_none() {
+            if let Some(new) = self.ident_renames.get(&path.segments[0].ident.to_string()) {
+                path.segments[0].ident = new.clone();
+            }
+        }
     }
 }
 
@@ -96,17 +109,11 @@ pub(crate) fn randomize_impl_generics(
                 lt.lifetime = new.clone();
                 lifetime_renames.insert(old.ident.to_string(), new);
             }
-            GenericParam::Type(tp) => {
-                let old = tp.ident.clone();
-                let new = Ident::new(&format!("{}{}", old, random_suffix), old.span());
-                tp.ident = new.clone();
-                ident_renames.insert(old.to_string(), new);
-            }
-            GenericParam::Const(cp) => {
-                let old = cp.ident.clone();
-                let new = Ident::new(&format!("{}{}", old, random_suffix), old.span());
-                cp.ident = new.clone();
-                ident_renames.insert(old.to_string(), new);
+            GenericParam::Type(TypeParam { ident, .. })
+            | GenericParam::Const(ConstParam { ident, .. }) => {
+                let new = Ident::new(&format!("{}{}", ident, random_suffix), ident.span());
+                ident_renames.insert(ident.to_string(), new.clone());
+                *ident = new;
             }
         }
     }
@@ -119,43 +126,37 @@ pub(crate) fn randomize_impl_generics(
     renamer
 }
 
-/// Does `attr`'s PATH name decycle — the bare `#[decycle]` or the two-segment `#[<crate>::decycle]`
-/// form, where `<crate>` is the decycle crate name *as passed to the macro* (`decycle_crate` — the
-/// leading segment of the `decycle = …` path argument, default `decycle`)?
+/// Whether `attr`'s path names decycle: bare `#[decycle]`, or `#[<crate>::decycle]` where
+/// `<crate>` is `decycle` or `decycle_crate` (the first segment of the `decycle = …` argument).
+/// With `None`, any `<crate>` matches: `decycle-macro` uses that before it has parsed the
+/// arguments.
 ///
-/// We deliberately do NOT read the consumer's `Cargo.toml` to discover a dependency rename: a renamed
-/// decycle must be named explicitly via `#[decycle(decycle = ::my_rename)]`, and the two-segment inner
-/// form is matched against that name. (Dropping the manifest read removes the `toml` dependency and
-/// lowers the crate's MSRV.)
+/// The user's `Cargo.toml` is not read, so a renamed dependency must be named with
+/// `#[decycle(decycle = ::my_rename)]`.
 ///
-/// Arguments are not inspected. Everything that *acts* on the marker goes through
-/// [`is_decycle_attribute`], which rejects them; this bare predicate exists for the read-only
-/// [`analysis`] module, whose whole contract is to inspect a module without diagnosing it — and
-/// which, unlike the engines, is routinely called outside a `#[proc_macro_error]` entry point,
-/// where `abort!` could only panic.
-fn names_decycle_attribute(attr: &Attribute, decycle_crate: &Ident) -> bool {
+/// Arguments are not checked here. Code that acts on a marker uses `is_decycle_attribute`, which
+/// rejects them. This predicate is for code that only reads a module (`analysis`, `growth`,
+/// `decycle-macro`) and must not abort; `analysis`'s unit tests run outside a `#[proc_macro_error]`
+/// entry point.
+#[doc(hidden)]
+pub fn names_decycle_attribute(attr: &Attribute, decycle_crate: Option<&Ident>) -> bool {
     let path = attr.path();
     path.is_ident("decycle")
         || (path.segments.len() == 2
-            && (path.segments[0].ident == "decycle" || &path.segments[0].ident == decycle_crate)
+            && decycle_crate.map_or(true, |name| {
+                path.segments[0].ident == "decycle" || path.segments[0].ident == *name
+            })
             && path.segments[1].ident == "decycle")
 }
 
-/// Recognize a `#[decycle]` marker on an INNER item (a trait, a trait alias, a `use`, a nested
-/// module) — and reject any argument list it carries.
+/// Whether `attr` is a `#[decycle]` marker on an inner item (a trait, a trait alias, a `use`, a
+/// nested module). Aborts if it has arguments: every option belongs on the enclosing `mod`, and
+/// ignoring them would, for example, give the ranked engine to a user who wrote
+/// `#[decycle(structural)]` on an inner trait. An empty list, `#[decycle()]`, is accepted.
 ///
-/// The inner marker is a marker, nothing more: every knob is read from the attribute on the
-/// enclosing `mod` (`structural`, `recurse_level`, `support_infinite_cycle`). Arguments written
-/// here used to be dropped on the floor, silently — including the ones that are hard errors at the
-/// top level. The worst of them was `#[decycle(structural)]` written on the inner trait instead of
-/// on the module: the user asked for the structural engine, got no diagnostic, and was quietly
-/// given the ranked one.
-///
-/// The rejection lives HERE, at the predicate, so it covers every consumer: both engines' marker
-/// scans (`ranked::process_module`, `structural::collect_decycle_traits`) and the nested-module
-/// check. `#[decycle()]` — an empty list — is accepted, being no argument at all.
+/// The check is in this predicate so that every marker scan of both engines gets it.
 fn is_decycle_attribute(attr: &Attribute, decycle_crate: &Ident) -> bool {
-    if !names_decycle_attribute(attr, decycle_crate) {
+    if !names_decycle_attribute(attr, Some(decycle_crate)) {
         return false;
     }
     use syn::spanned::Spanned;
@@ -168,7 +169,7 @@ fn is_decycle_attribute(attr: &Attribute, decycle_crate: &Ident) -> bool {
     true
 }
 
-/// The abort for [`is_decycle_attribute`], split out so the diagnostic is written once.
+/// The abort for [`is_decycle_attribute`].
 fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     proc_macro_error::abort!(
         args,
@@ -188,14 +189,12 @@ fn ident_to_path(ident: &Ident) -> Path {
     }
 }
 
-/// Attributes on a trait-method impl that must be replicated onto EVERY generated copy of that
-/// method (the delegating shim, each ranked/inductive copy, the floor, the re-entry fn, the
-/// structural `__run`), not applied just once. These are idempotent, layer-sensitive diagnostics /
-/// codegen hints: `#[track_caller]` must be on every frame for `Location::caller()` to reach the real
-/// call site; a `#[allow/warn/deny/forbid(...)]` on the method must cover the copy that actually
-/// carries the user's body; `#[inline]`/`#[cold]`/`#[must_use]` are hints. Deliberately EXCLUDES
-/// `cfg`/`cfg_attr` (needs separate handling), `derive`, `doc`, and arbitrary attribute macros —
-/// replicating those would double-run them or duplicate items.
+/// The attributes of a trait-method impl to put on every generated copy of the method (the
+/// delegating shim, each ranked copy, the floor, the re-entry fn, the structural `__run`).
+/// `#[track_caller]` must be on every frame for `Location::caller()` to see the real call site,
+/// and a lint level must cover the copy that holds the user's body. `#[inline]`, `#[cold]` and
+/// `#[must_use]` are hints. `cfg`, `cfg_attr`, `derive`, `doc` and attribute macros are left out:
+/// copying them would run them twice or duplicate items.
 pub(crate) fn propagated_method_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
     attrs
         .iter()
@@ -214,10 +213,9 @@ pub(crate) fn propagated_method_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
         .collect()
 }
 
-/// The `#[cfg(...)]` / `#[cfg_attr(...)]` attributes on an item. decycle can't *evaluate* these (a
-/// proc-macro doesn't know the target/features), so instead it REPLICATES them onto every item it
-/// generates from a cfg-gated source item — the generated machinery then strips together with the
-/// source under rustc's post-expansion cfg pass, instead of referencing an item rustc removed.
+/// The `#[cfg(..)]` and `#[cfg_attr(..)]` attributes of an item. A proc macro cannot evaluate
+/// them, so they are copied onto every item generated from that item. The generated items are
+/// then removed together with it.
 pub(crate) fn extract_cfg_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
     attrs
         .iter()
@@ -226,12 +224,10 @@ pub(crate) fn extract_cfg_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
         .collect()
 }
 
-/// Symbol-defining attributes: `#[no_mangle]`, `#[export_name]`, `#[link_section]`. They produce a
-/// FIXED externally-visible symbol, so — unlike diagnostic attrs — they must land on EXACTLY ONE
-/// emitted copy of a method: the callable delegating impl on the ORIGINAL type implementing the
-/// ORIGINAL trait. Replicating them onto the internal ranked/terminator copies would yield duplicate
-/// symbols; dropping them from the callable copy (the previous behavior) silently ignored the user's
-/// intent. So each engine keeps them on the delegating/natural copy and strips them elsewhere.
+/// Symbol attributes: `#[no_mangle]`, `#[export_name]`, `#[link_section]`. They define a fixed
+/// symbol, so they must be on exactly one copy of a method: the callable impl of the original trait
+/// for the original type. On the internal copies they would duplicate the symbol, so each engine
+/// strips them there.
 pub(crate) fn is_symbol_attr(a: &Attribute) -> bool {
     let p = a.path();
     p.is_ident("no_mangle") || p.is_ident("export_name") || p.is_ident("link_section")
@@ -239,7 +235,11 @@ pub(crate) fn is_symbol_attr(a: &Attribute) -> bool {
 
 /// The symbol-defining attributes among `attrs` (see [`is_symbol_attr`]).
 pub(crate) fn symbol_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
-    attrs.iter().filter(|a| is_symbol_attr(a)).cloned().collect()
+    attrs
+        .iter()
+        .filter(|a| is_symbol_attr(a))
+        .cloned()
+        .collect()
 }
 
 fn get_random() -> u64 {
@@ -250,28 +250,29 @@ fn get_crate_identity() -> String {
     "decycle".to_string()
 }
 
-/// The fresh binding minted for a destructured / `mut` / `ref` parameter at position `ix`.
-///
-/// Both engines normalise such a parameter to a plain ident so the forwarding call can pass it on,
-/// and both need that ident to be un-collidable with a user parameter. Shared so the two mint the
-/// same shape; the suffix comes from each engine's own seed (see [`name_suffix`]).
-pub(crate) fn arg_ident(ix: usize, suffix: &str) -> proc_macro2::Ident {
+/// `prefix` plus [`name_suffix`] of `seed`: how both engines name what they generate.
+pub(crate) fn suffixed_ident(prefix: &str, seed: u64) -> proc_macro2::Ident {
     proc_macro2::Ident::new(
-        &format!("__decycle_arg{ix}_{suffix}"),
+        &format!("{prefix}{}", name_suffix(seed)),
         proc_macro2::Span::call_site(),
     )
 }
 
-/// Render the suffix that every generated identifier carries, in both engines.
+/// The fresh binding for a destructured, `mut` or `ref` parameter at position `ix`. Both engines
+/// turn such a parameter into a plain ident so the forwarding call can pass it on. The ident must
+/// not collide with a user parameter.
+pub(crate) fn arg_ident(ix: usize, seed: u64) -> proc_macro2::Ident {
+    suffixed_ident(&format!("__decycle_arg{ix}_"), seed)
+}
+
+/// The suffix of every generated identifier, in both engines. Only the seed differs. The ranked
+/// engine seeds from the crate identity, because its parts come from separate macro expansions
+/// that must agree on names. The structural engine seeds from the module's tokens, so its names
+/// also differ per module.
 ///
-/// Shared so the two engines mint names the same way; only the SEED differs, and it has to. The
-/// ranked engine seeds from the crate identity, because its halves are generated by separate macro
-/// expansions that never see the same input yet must agree on a name. The structural engine seeds
-/// from the module's own tokens, which it always has, so its names additionally differ per module.
-///
-/// The seed is hashed by [`identity_to_u64`] (FNV-1a) in both cases. `DefaultHasher` is
-/// deliberately not used: std does not guarantee its output across releases, so a generated name —
-/// and any UI snapshot pinning one — could change with the toolchain.
+/// The seed is hashed with [`identity_to_u64`] (FNV-1a), not `DefaultHasher`: std does not keep
+/// that stable across releases, so generated names, and UI snapshots that show them, could change
+/// with the toolchain.
 pub(crate) fn name_suffix(seed: u64) -> String {
     format!("{seed:016x}")
 }

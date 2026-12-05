@@ -1,12 +1,12 @@
-//! The `&mut dyn Trait` erasure case: a cross-trait cycle threading an ALREADY-erased stream
-//! (`&mut (dyn Stream + '_)`, the same shape as an erased `&mut dyn ParseStream`). Because the stream parameter is
-//! concrete/non-generic, re-entry crosses one fixed `&mut dyn` boundary with no `Dup<…>` stream-type
-//! tower growth. Run under BOTH algorithms.
+//! The `&mut dyn Trait` erasure case: a cross-trait cycle that passes an already-erased stream
+//! (`&mut (dyn Stream + '_)`, like an erased `&mut dyn ParseStream`). The stream param is not
+//! generic, so re-entry crosses one fixed `&mut dyn` boundary, with no growing `Dup<…>` stream
+//! type. Runs under both engines.
 #![allow(dead_code)]
 
 mod common;
 
-/// A tiny stand-in for a `dyn ParseStream`-style trait: an object-safe trait erasing the concrete stream.
+/// A small stand-in for a `dyn ParseStream`-like trait: an object-safe trait erasing the stream.
 pub trait Stream {
     fn advance(&mut self) -> Option<u8>;
 }

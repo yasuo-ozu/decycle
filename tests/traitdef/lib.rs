@@ -19,7 +19,6 @@ pub trait ExtendedTrait {
     fn extended_method(&self) -> bool;
 }
 
-// Implementations for arrays in LocalTrait
 impl<T, const N: usize> LocalTrait for [T; N]
 where
     T: Clone + Default,
@@ -30,7 +29,6 @@ where
     }
 }
 
-// Implementations for slices in LocalTrait
 impl<T> LocalTrait for [T]
 where
     T: PartialEq + Clone,
@@ -43,7 +41,6 @@ where
     }
 }
 
-// Implementations for tuples in LocalTrait
 impl<T, U> LocalTrait for (T, U)
 where
     T: Clone + Send,
@@ -69,7 +66,6 @@ where
     }
 }
 
-// Implementations for tuples in TestTrait
 impl<T, U> TestTrait for (T, U)
 where
     T: Clone + Send,
@@ -94,7 +90,6 @@ where
     }
 }
 
-// Implementations for arrays in CircularTrait
 impl<T, const N: usize> CircularTrait for [T; N]
 where
     T: Clone + Send + Sync + Default + 'static,
@@ -104,7 +99,6 @@ where
     }
 }
 
-// Implementations for tuples in CircularTrait
 impl<T, U> CircularTrait for (T, U)
 where
     T: Default + Clone + Send + Sync + 'static,
@@ -116,7 +110,6 @@ where
     }
 }
 
-// Implementations for slices in ExtendedTrait
 impl<T> ExtendedTrait for [T]
 where
     T: PartialEq + Clone,
@@ -130,7 +123,6 @@ where
     }
 }
 
-// Implementations for tuples in ExtendedTrait
 impl<T, U, V> ExtendedTrait for (T, U, V)
 where
     T: Hash + Eq,
@@ -147,8 +139,8 @@ where
     }
 }
 
-// A foreign `#[decycle]` trait whose default method body holds a `macro_rules!` using `$crate`
-// (AUDIT decycle #1), and one whose default body holds a `$(..)*` repetition (AUDIT decycle #2).
+// A foreign `#[decycle]` trait whose default method body holds a `macro_rules!` using `$crate`,
+// and one whose default body holds a `$(..)*` repetition.
 pub fn dollar_crate_helper() -> usize {
     7
 }
@@ -177,10 +169,9 @@ pub trait RepetitionDefault {
     }
 }
 
-// `mock = path`: a stand-in for a real trait that is not itself announced (here a plain trait of
-// this crate; it could be any crate's). The stand-in is not emitted as a trait — only its
-// trampoline, at the item's path (`traitdef::stand::Weigh!`), carrying a copy that `#[decycle]
-// use` sites treat as `crate::real::Weigh`.
+// `mock = path`: a stand-in for a real trait that is not announced itself. Only the stand-in's
+// trampoline is emitted, at the item's path (`traitdef::stand::Weigh!`). `#[decycle] use` sites
+// treat its copy as `crate::real::Weigh`.
 pub mod real {
     pub trait Weigh {
         fn weigh(&self, depth: usize) -> usize;

@@ -1,19 +1,12 @@
-//! Structural must reproduce the **generics and predicates** of what it wraps and asserts about.
-//!
-//! Two regressions live here. Both were found by flipping syan's `#[recurse]` suite to
-//! `#[recurse(structural)]`, and both produced errors that pointed at the macro rather than at
-//! anything the caller wrote — so neither would have been noticed from decycle's own suite before.
+//! The structural engine copies the generics and predicates of what it wraps and asserts about.
 
 use decycle::decycle;
 
-/// The terminator wraps the natural type, so it must be **exactly as constrained** as it.
+/// The terminator wraps the natural type, so it has exactly the same bounds.
 ///
-/// `__ExprTerm<S>(Expr<S>)` is only well-formed if `S` carries whatever `Expr<S>` requires. The
-/// terminator used to be emitted with `DeclBounds::Bare` and no `where`-clause, giving
-/// `E0277 … required by a bound in Expr` against the *generated* struct.
-///
-/// Both spellings are covered on purpose: `S: Clone` inline and `S: Default` in the `where`-clause.
-/// The inline form was the one that survived the first fix.
+/// `__ExprTerm<S>(Expr<S>)` is well-formed only if `S` meets what `Expr<S>` needs (else E0277 on
+/// the generated struct). Both spellings are covered: `S: Clone` inline and `S: Default` in the
+/// `where` clause.
 mod terminator_carries_predicates {
     use super::*;
 
@@ -32,9 +25,9 @@ mod terminator_carries_predicates {
             Nest(Box<Expr<S>>),
         }
 
-        // The cyclic bound below is WRAPPED, so structural strips it and asserts the container
-        // forwards the trait — deliberately, see `wrapped_bound_not_forwarded.rs`. Supply the
-        // forwarding impl, exactly as syan's `Box<T>: Parse<Atom>` does.
+        // The cyclic bound below is wrapped, so structural strips it and asserts that the
+        // container forwards the trait (see `wrapped_bound_not_forwarded.rs`). This impl forwards
+        // it, like syan's `Box<T>: Parse<Atom>`.
         impl<T: Tr> Tr for Box<T> {
             fn total(&self) -> usize {
                 (**self).total()
@@ -62,18 +55,12 @@ mod terminator_carries_predicates {
     }
 }
 
-/// The forwarding assertion is skipped when the stripped bound still mentions an impl generic —
-/// including one that appears **only in an associated-type binding**.
+/// The forwarding assertion is skipped when the stripped bound mentions an impl generic, even
+/// only in an associated-type binding.
 ///
-/// `Box<Expr<X>>: Tr<Assoc = X>` is a wrapped cyclic bound, so stripping it would normally emit a
-/// `const _` forwarding assertion. That assertion is generic over the container's element only, so a
-/// parameter mentioned elsewhere in the predicate is not in scope inside it. The guard for exactly
-/// this existed, but `path_mentions` inspected only `GenericArgument::Type` and never
-/// `GenericArgument::AssocType` — so `Assoc = X` did not register and the assertion was emitted
-/// referring to an unbound `X` (`E0412: cannot find type X in this scope`).
-///
-/// This is not an exotic shape: an associated-type constraint on a cyclic bound is what syan's
-/// `Spanned` derive always produces (`Spanned<Span = __Syan_Span>`).
+/// `Box<Expr<X>>: Tr<Assoc = X>` is a wrapped cyclic bound. The `const _` forwarding assertion is
+/// generic only over the container's element, so `X` is not in scope there (E0412). This shape is
+/// common: syan's `Spanned` derive always makes `Spanned<Span = __Syan_Span>`.
 mod assoc_binding_keeps_the_guard_honest {
     use super::*;
 

@@ -1,14 +1,8 @@
-//! F-CC: the RELAXED 6-trait dense-cycle port of the long-disabled `complex_coinduction` block
-//! (`tests/complex_coinduction.rs`, commented out since the pre-`#[decycle]` `#[coinduction]`
-//! API, with the comment "requires recursion limit increases … beyond the current
-//! implementation's capabilities"). That comment was wrong even before this branch — the port
-//! below (minus the block's pruned `Vec`-typed calls) compiles and runs fine as an ordinary
-//! `#[decycle]` module, in BOTH modes. No method body here recurses across the cycle at all
-//! (the cyclic bounds are type-level only, matching the `hetero_side_bounds` shape in
-//! `unbounded_reentry.rs`), so this is a pure "does it compile and run shallowly" test — it is
-//! F-C1's side-bound reachability check, exercised at width 6 with heavily divergent
-//! `Send`/`Sync`/`Debug`/`Default`/`PartialEq`/`Clone` side-bounds across the impls, that makes
-//! it compile at all in default (unbounded) mode.
+//! A dense cycle of 6 traits, a relaxed port of the old `complex_coinduction` block. It compiles
+//! and runs as an ordinary `#[decycle]` module, in both modes. No method body recurses across the
+//! cycle: the cyclic bounds are type-level only (like `hetero_side_bounds` in
+//! `unbounded_reentry.rs`). So this checks the side-bound reachability check at width 6, with very
+//! different `Send`/`Sync`/`Debug`/`Default`/`PartialEq`/`Clone` side bounds across the impls.
 
 use decycle::decycle;
 
@@ -76,8 +70,7 @@ mod storage_types {
         pub data: HashMap<K, V>,
     }
     pub struct DiskCache<K, V> {
-        // Never read: this struct is only used as a type-level shape in cyclic
-        // bounds/trait impls (compile-and-run-shallowly test), never instantiated.
+        // Never read: the struct is only used as a type in cyclic bounds and impls.
         #[allow(dead_code)]
         pub path: String,
         pub _phantom: std::marker::PhantomData<(K, V)>,
@@ -134,16 +127,15 @@ mod validation_types {
     }
 }
 
-// Shared macro for the two mode variants (default/unbounded and `support_infinite_cycle =
-// false`/bounded) — only the module's own `#[decycle(...)]` attribute and module name differ,
-// so the dense cycle body is written once.
+// The unbounded and bounded variants share this macro. Only the `#[decycle(...)]` attribute and
+// the module name differ.
 macro_rules! dense_cycle_module {
     ($decycle_attr:meta, $mod_name:ident) => {
         #[$decycle_attr]
         mod $mod_name {
+            use super::{compute_types, storage_types, validation_types};
             #[decycle]
             use super::{Cache, Compute, Process, Serialize, Transform, Validate};
-            use super::{compute_types, storage_types, validation_types};
             use std::fmt::Debug;
 
             pub struct ProcessorA<T>(pub T);

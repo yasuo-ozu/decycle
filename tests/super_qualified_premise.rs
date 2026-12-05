@@ -1,14 +1,10 @@
-//! M9: `Foreign: super::x::Tr` — the documented opt-out premise binding a foreign type to the
-//! ORIGINAL, un-ranked trait — must survive re-emission of the adopted impls two modules deeper.
+//! `Foreign: super::x::Tr`, an opt-out premise on the original trait, keeps working when the
+//! adopted impls are re-emitted two modules deeper.
 //!
-//! `LiftRelative` refused to lift any path whose LAST segment named a routed trait, so the
-//! `super::`-spelled premise (and the matching qualified call in the body) was left behind where
-//! `super::x` no longer resolves: E0433 "could not find `x` in `super`", while the `crate::`
-//! spelling of the identical program compiled. Only the bare / `self::`-qualified spelling is the
-//! cycle-edge signal that must stay un-lifted; a longer-qualified reference is an ordinary
-//! premise. The lifted alias must also stay OUT of method-resolution scope: a flat
-//! `use super::x::Tr as _Alias;` in the module made `self.0.f()` ambiguous (E0034) between the
-//! ranked twin and the original trait, which is why the aliases live behind `__DecycleRelMod_*`.
+//! Only a bare or `self::` trait path is a cycle edge that stays unlifted. A longer path is an
+//! ordinary premise and is lifted, else `super::x` no longer resolves (E0433). The lifted alias
+//! stays out of method-resolution scope, behind `__DecycleRelMod_*`: a flat
+//! `use super::x::Tr as _Alias;` would make `self.0.f()` ambiguous (E0034).
 use decycle::decycle;
 
 pub mod x {

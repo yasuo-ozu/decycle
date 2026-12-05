@@ -1,19 +1,15 @@
+use crate::helper::type_head_ident;
+use crate::names::{use_leaves, UseLeaf};
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro_error::*;
 use std::collections::HashSet;
 use syn::spanned::Spanned;
 use syn::*;
-use crate::helper::type_head_ident;
 use template_quote::quote;
 
-/// A `super::super::…`-rooted path (2+ leading `super` segments) written by the user
-/// inside a `#[decycle]` module breaks once `finalize` re-emits the module's items
-/// nested inside `shadowing_module`/`shadowing_module::ranked_traits` — each extra
-/// module layer shifts what `super::super` actually points at, so the path silently
-/// resolves to the wrong place (or fails to resolve) rather than what the user wrote. A
-/// single `super::` is fine (finalize's own generated code already relies on that
-/// exact depth to reach back out of its wrapper modules); only depth >= 2 is rejected.
+/// Reject a path with two or more leading `super`s. `finalize` re-emits items inside nested
+/// modules, which changes what `super::super` points at. A single `super::` is fine.
 fn check_no_deep_super_paths(contents: &[Item]) {
     use syn::visit::Visit;
     struct Visitor;
@@ -41,82 +37,16 @@ fn check_no_deep_super_paths(contents: &[Item]) {
     }
 }
 
-fn check_submodule(module: &ItemMod, decycle_crate: &Ident) {
-    use syn::visit::Visit;
-    struct Visitor<'a> {
-        decycle_crate: &'a Ident,
-    }
-    impl<'ast, 'a> Visit<'ast> for Visitor<'a> {
-        fn visit_attribute(&mut self, i: &'ast syn::Attribute) {
-            if crate::is_decycle_attribute(i, self.decycle_crate) {
-                abort!(&i, "#[decycle] is not supported in nested modules")
-            }
-            syn::visit::visit_attribute(self, i);
-        }
-    }
-    Visitor { decycle_crate }.visit_item_mod(module);
-}
-
-fn process_trait_path(item: &Item) -> Vec<Path> {
-    match item {
-        Item::Trait(ItemTrait { ident, .. }) => {
-            vec![crate::ident_to_path(ident)]
-        }
-        Item::TraitAlias(item_trait_alias) => {
-            // A trait alias has no body to carry through the macro ping-pong (there's no
-            // `ItemTrait` to embed), so `#[decycle]` on one silently produced a bogus
-            // working-list entry with nothing behind it. Reject it cleanly instead.
-            abort!(
-                &item_trait_alias.ident,
-                "#[decycle] is not supported on a trait alias"
-            )
-        }
-        Item::Use(ItemUse { tree, .. }) => {
-            fn process_use_tree(tree: &UseTree) -> Vec<Path> {
-                match tree {
-                    UseTree::Path(UsePath { tree, .. }) => process_use_tree(tree),
-                    UseTree::Name(UseName { ident })
-                    | UseTree::Rename(UseRename { rename: ident, .. }) => {
-                        vec![crate::ident_to_path(ident)]
-                    }
-                    UseTree::Glob(use_glob) => {
-                        abort!(use_glob, "glob is not supported in #[decycle] use")
-                    }
-                    UseTree::Group(UseGroup { items, .. }) => {
-                        items.iter().flat_map(process_use_tree).collect()
-                    }
-                }
-            }
-            process_use_tree(tree)
-        }
-        _ => unreachable!(),
-    }
-}
-
-/// `(original_ident, local_alias)` for every `UseRename` (`use path::T as R;`) reachable
-/// from a `#[decycle] use` item — see `finalize::TraitRename`/L-C1. A plain `UseName`
-/// (`use path::T;`) needs no entry: the local name already matches the original.
-fn collect_trait_renames(item: &Item) -> Vec<(Ident, Ident)> {
-    fn walk(tree: &UseTree, out: &mut Vec<(Ident, Ident)>) {
-        match tree {
-            UseTree::Path(UsePath { tree, .. }) => walk(tree, out),
-            UseTree::Rename(UseRename { ident, rename, .. }) => {
-                out.push((ident.clone(), rename.clone()));
-            }
-            UseTree::Name(_) | UseTree::Glob(_) => (),
-            UseTree::Group(UseGroup { items, .. }) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-        }
-    }
-    let Item::Use(ItemUse { tree, .. }) = item else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    walk(tree, &mut out);
-    out
+/// `(original, alias)` for each `use path::T as R;` in a `#[decycle] use` item. A plain
+/// `use path::T;` needs no entry.
+fn collect_trait_renames(item: &ItemUse) -> Vec<(Ident, Ident)> {
+    use_leaves(&item.tree)
+        .into_iter()
+        .filter_map(|leaf| match leaf {
+            UseLeaf::Rename { original, local } => Some((original.clone(), local.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(crate) fn is_local_impl_bound_target(ty: &Type, impl_type_params: &HashSet<Ident>) -> bool {
@@ -128,6 +58,41 @@ pub(crate) fn is_local_impl_bound_target(ty: &Type, impl_type_params: &HashSet<I
     }
     let ident = &path.segments[0].ident;
     ident == "Self" || impl_type_params.contains(ident)
+}
+
+/// Does `im` implement a routed trait, spelled bare or with `self::`?
+fn impls_routed_trait(im: &ItemImpl, all_traits: &HashSet<Ident>) -> bool {
+    im.trait_
+        .as_ref()
+        .and_then(|(_, trait_path, _)| crate::names::bare_ident(trait_path))
+        .is_some_and(|ident| all_traits.contains(ident))
+}
+
+/// Rewrite `impl Tr for self::Term` to `impl Tr for Term`, the spelling cycle members match by.
+/// Skipped if the bare name is one of the impl's type parameters, which would shadow it.
+fn bare_self_type(im: &mut ItemImpl) {
+    let Type::Path(TypePath { qself: None, path }) = &mut *im.self_ty else {
+        return;
+    };
+    let mut bare = path.clone();
+    crate::names::strip_leading_self(&mut bare);
+    let shadowed = bare.segments.len() == 1
+        && im
+            .generics
+            .type_params()
+            .any(|t| t.ident == bare.segments[0].ident);
+    if !shadowed {
+        *path = bare;
+    }
+}
+
+/// Is `ty` a qualified path (`crate::m::Term`, `super::Term`, `::dep::Term`), not a bare name or
+/// `self::` name? Such a self type is the opt-out.
+fn self_ty_spelled_by_path(ty: &Type) -> bool {
+    let Type::Path(TypePath { qself: None, path }) = ty else {
+        return false;
+    };
+    crate::names::bare_ident(path).is_none()
 }
 
 fn has_assoc_constraints(path: &Path) -> bool {
@@ -147,10 +112,8 @@ fn has_assoc_constraints(path: &Path) -> bool {
     })
 }
 
-/// The help text must name exactly what `is_local_impl_bound_target` accepts: `Self`, or
-/// one of THIS impl's own generic type parameters — not any type merely defined inside the
-/// `#[decycle]` module (a module-local struct/enum bound target is not accepted by the
-/// check, so the old text promised something the rule didn't actually allow).
+/// Help text naming exactly what `is_local_impl_bound_target` accepts: `Self` or one of this
+/// impl's type parameters. A module-local struct is not accepted.
 fn local_types_help_message(impl_type_params: &HashSet<Ident>) -> String {
     if impl_type_params.is_empty() {
         return "use `Self` or one of this `impl`'s own type parameters".to_owned();
@@ -170,15 +133,7 @@ fn validate_impl_where_bounds(
     all_traits: &HashSet<Ident>,
     cycle_self_heads: &HashSet<Ident>,
 ) {
-    let impl_type_params: HashSet<Ident> = item_impl
-        .generics
-        .params
-        .iter()
-        .filter_map(|param| match param {
-            GenericParam::Type(ty) => Some(ty.ident.clone()),
-            _ => None,
-        })
-        .collect();
+    let impl_type_params = crate::names::type_param_idents(&item_impl.generics);
 
     let Some(where_clause) = &item_impl.generics.where_clause else {
         return;
@@ -200,56 +155,31 @@ fn validate_impl_where_bounds(
             };
             let mut path = path.clone();
             let was_self_qualified = path.segments.len() > 1;
-            crate::helper::strip_leading_self(&mut path);
-            // Single-segment match only (after self::-normalization) — a multi-segment
-            // path (`some::mod::Foo`) merely sharing a last segment with a #[decycle]
-            // trait is a DIFFERENT item; matching on the last segment alone was a false
-            // positive. NOTE: a still-multi-segment, qualified reference to a #[decycle]
-            // trait (`super::Foo`, `crate::mod::Foo`) is intentionally NOT flagged here —
-            // it's the documented way to bind a FOREIGN (non-cyclic) type to the ORIGINAL,
-            // un-ranked trait in a side-bound (`Foreign: super::Foo`; `nesting::LiftRelative`
-            // lifts the depth-fragile `super::` spelling so it survives re-emission); only
-            // the bare/`self::`-qualified form participates in ranking at all, so there's
-            // no reliable syntactic way to tell "meant to be ranked, mis-qualified" apart
-            // from this deliberate opt-out.
-            if path.segments.len() != 1 {
+            crate::names::strip_leading_self(&mut path);
+            // Only a single segment (after stripping `self::`) names a #[decycle] trait. A
+            // qualified path (`super::Foo`, `crate::m::Foo`, `::Foo`) is the documented way to
+            // bound a foreign type by the original, unranked trait. It is not flagged.
+            if path.leading_colon.is_some() || path.segments.len() != 1 {
                 continue;
             }
             let last_segment = &path.segments[0];
             if all_traits.contains(&last_segment.ident) {
-                // A bare cyclic bound `X: Tr` is rank-lowered to `X: TrRanked<Rank>`, which resolves
-                // only if `X`'s head type has a ranked impl in this module — `Self`/an impl type-param
-                // (already skipped above) or a cycle self type (`Right`, `Wrap<&A>`). Computed FIRST
-                // because it gates BOTH aborts below: a rank-lowerable target is fully handled by the
-                // ranked pipeline even when the bound carries associated-type constraints
-                // (`TraitReplacer::try_replace_path` moves the segment's `PathArguments` wholesale onto
-                // the ranked path and splices `Rank` positionally, so a binding like `Span = X` survives
-                // rank-lowering intact — `Stmt<S>: TrRanked<Rank, Span = X>` — and the ranked twin trait
-                // declares the associated type verbatim via `process_trait_item_for_ranked`).
+                // `X: Tr` is rank-lowered to `X: TrRanked<Rank>`. That resolves only if `X`'s head
+                // has a ranked impl here: a cycle self type such as `Right` or `Wrap<&A>`. Such a
+                // target is fully handled even with associated-type bindings: `Span = X` carries
+                // over as `Stmt<S>: TrRanked<Rank, Span = X>`.
                 //
-                // PRECONDITION on the caller (documented, not enforced): an impl generic that is
-                // INVENTED (appears in no field/self type) must be grounded by at least one
-                // binding-carrying bound on a NON-cycle-member target that survives
-                // `remove_cyclic_bounds` — the rank floor necessarily drops cycle premises, so a param
-                // pinned only via cycle-member bindings has nothing constraining it at rank `()`
-                // (the resulting E0207 there is not fixable by decycle). Callers achieve this by
-                // putting such leaf bounds on a supertrait alias whose own ident is not a decycle
-                // trait, so they pass through the cyclic-bound sweep untouched.
+                // Precondition (not enforced): an impl generic that appears in no field or self
+                // type must be pinned by a binding on a non-member target, e.g. through a
+                // supertrait alias that is not a decycle trait. The floor drops cycle premises,
+                // so a param pinned only through them hits E0207 at rank `()`.
                 //
-                // Matched by the BARE (or `self::`-qualified) spelling: `crate::other::Stmt` is a
-                // different item from the local `Stmt`, and reading it as rank-lowerable skipped
-                // the abort below and let `finalize` rank-lower a foreign type — a wall of
-                // unprovable `TrRanked<…>` errors in place of one legible rejection.
-                let head_ok = crate::helper::local_type_head_ident(bounded_ty)
+                // The head is matched by its bare (or `self::`) name. `crate::other::Stmt` is a
+                // different item from the local `Stmt`.
+                let head_ok = crate::names::local_type_head_ident(bounded_ty)
                     .is_some_and(|h| cycle_self_heads.contains(&h));
-                // F6: the earlier wording ("...on non-local type") described what the check
-                // rejects, but the check doesn't actually key on locality — a bound on a
-                // module-LOCAL struct/enum (anything other than `Self` or one of this impl's
-                // own type parameters) is rejected exactly the same way. State what's
-                // ACCEPTED instead, which is unambiguous either way. Only reached when the target
-                // is NOT rank-lowerable (see `head_ok` above — a lowerable target carries its
-                // bindings through the rewrite fine); checked before the un-lowerable-head abort
-                // below so a bound with assoc constraints gets the more specific message.
+                // Checked before the next abort, so a bound with associated-type constraints
+                // gets the more specific message.
                 if has_assoc_constraints(&path) && !head_ok {
                     let help_message = local_types_help_message(&impl_type_params);
                     abort!(
@@ -258,19 +188,11 @@ fn validate_impl_where_bounds(
                         help = bounded_ty.span() => "{}", help_message
                     );
                 }
-                // M2: a BARE-spelled bound on a foreign/non-participant head is a leaf premise
-                // on the ORIGINAL trait, not an edge — `remove_cyclic_bounds` keeps it, and
-                // `requalify_foreign_premises` (finalize.rs) now carries it through the
-                // `shadowing_module` rewrites un-lowered, so the impl compiles whenever the
-                // user supplies a matching impl of the original trait (and without one, rustc
-                // reports the plain `Vec<Stmt>: Tr` obligation — never a `TrRanked<…>` wall).
-                // No abort for that form anymore.
+                // A bare bound on a non-member head is a premise on the original trait, not an
+                // edge. It is kept unlowered, so it needs no abort.
                 //
-                // The `self::`-qualified spelling is different: it is depth-fragile, so
-                // `remove_cyclic_bounds` classifies it as cyclic REGARDLESS of its target and
-                // the rewrite still rank-lowers it — for a non-lowerable head that can only
-                // produce the unprovable-`TrRanked` wall, so keep rejecting it up front with
-                // the legible message on the user's own bound.
+                // A `self::` bound is always treated as cyclic and rank-lowered. On a head with
+                // no ranked impl that cannot be proved, so reject it here with a clear message.
                 if !head_ok && was_self_qualified {
                     abort!(
                         bounded_ty,
@@ -283,30 +205,130 @@ fn validate_impl_where_bounds(
     }
 }
 
-/// For each impl of one routed trait, which of its siblings' premises it may inherit — the
-/// obligation-reachability scoping behind [`crate::ranked::sharing::share_side_predicates`].
+/// Is `pred` a ranked-engine edge? That is a bound naming a routed trait (bare or `self::`) on a
+/// target the rank chain descends.
 ///
-/// `members` are the adopted impls of `trait_ident`, in group order; the result is indexed the same
-/// way: `sources[i]` lists the indices of the members whose premises member `i`'s rank chain can
-/// actually be obligated by, i.e. the members reachable from `i` over the trait's own cyclic-bound
-/// edges. Within one strongly connected component every member reaches every other, so a genuine
-/// cycle keeps the full union it always had; an impl with no obligation path to a sibling — a
-/// standalone acyclic impl, a member of a *different* disjoint cycle of the same trait, or two
-/// unrelated instantiations of one generic trait on disjoint types — inherits nothing from it.
+/// `routed_traits` holds all routed traits, since a cross-trait edge is stripped like an own-trait
+/// one. `participants` are the heads of the impls the engine takes over. A bare bound on any other
+/// target (`u8: Tr`, `crate::other::Leaf: Tr`) is a premise, not an edge, and must be shared.
+/// Otherwise a sibling cannot prove what the rank chain needs, and recursion past the floor
+/// panics.
 ///
-/// An edge exists when a member's where-predicate carries a bound naming `trait_ident` in the
-/// spelling the engine ranks (bare or `self::`-qualified — matching `peel`/`validate`), and its
-/// target's head is another member's self-type head. Consistent with the rest of the engine (and
-/// with `analysis.rs`'s graph), nodes are identified by **head ident**: `impl Tr for A<u8>` and
-/// `impl Tr for A<i32>` share a node, so a bound `A<i32>: Tr` conservatively reaches both — the
-/// bound-to-impl matching is not finer-grained anywhere else either. A target that is `Self` or one
-/// of the impl's own generic params names no other member (and a param *shadowing* a member's name
-/// must not fabricate an edge), so it contributes none.
+/// `im`, `pred` and `participants` must be taken from the impls as `finalize` gets them, after
+/// `nesting::defuse_nesting` renamed the module's own cycle types: before that, the member `Stmt`
+/// and `crate::other::Stmt` have the same head.
+fn is_ranked_edge(
+    im: &ItemImpl,
+    pred: &WherePredicate,
+    routed_traits: &HashSet<Ident>,
+    participants: &HashSet<Ident>,
+) -> bool {
+    is_bare_trait_pred(pred, routed_traits)
+        && targets_participant(
+            pred,
+            participants,
+            &crate::premise_flow::impl_param_idents(im),
+        )
+}
+
+/// Does the predicate have a bound naming any routed trait, bare or with `self::`? Any routed
+/// trait counts, not just the group's own: a cross-trait `X: Tr2` is stripped the same way.
+fn is_bare_trait_pred(pred: &WherePredicate, routed_traits: &HashSet<Ident>) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    pt.bounds
+        .iter()
+        .any(|b| crate::names::is_routed_bound(b, routed_traits))
+}
+
+/// Does the ranked chain descend the predicate's bounded type? True for `Self`, an impl type
+/// parameter, or a participant head. This is the same test as `finalize::remove_cyclic_bounds`.
+fn targets_participant(
+    pred: &WherePredicate,
+    heads: &HashSet<Ident>,
+    params: &HashSet<String>,
+) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    if let syn::Type::Path(syn::TypePath { qself: None, path }) = &pt.bounded_ty {
+        if path.is_ident("Self")
+            || (path.segments.len() == 1 && params.contains(&path.segments[0].ident.to_string()))
+        {
+            return true;
+        }
+    }
+    crate::helper::type_head_ident(&pt.bounded_ty).is_some_and(|h| heads.contains(&h))
+}
+
+/// The cyclic bounds of `im`: each edge naming a routed trait on an adopted head, with the impls
+/// that may discharge it. `Self` is `im`'s self type. A bound on one of `im`'s type parameters
+/// names no particular impl, so it is not included.
+fn ranked_cycle_edges(
+    im: &ItemImpl,
+    impls: &[&ItemImpl],
+    all_traits: &HashSet<Ident>,
+    adopted_heads: &HashSet<Ident>,
+    is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
+) -> Vec<crate::premise_flow::CycleEdge> {
+    let type_params = crate::names::type_param_idents(&im.generics);
+    let mut out = Vec::new();
+    for pred in im
+        .generics
+        .where_clause
+        .iter()
+        .flat_map(|wc| &wc.predicates)
+    {
+        let WherePredicate::Type(pt) = pred else {
+            continue;
+        };
+        if !is_edge(im, pred) {
+            continue;
+        }
+        let target = match &pt.bounded_ty {
+            Type::Path(TypePath { qself: None, path }) if path.is_ident("Self") => {
+                (*im.self_ty).clone()
+            }
+            other => other.clone(),
+        };
+        let Some(head) = crate::names::local_type_head_ident(&target) else {
+            continue;
+        };
+        if type_params.contains(&head) || !adopted_heads.contains(&head) {
+            continue;
+        }
+        for bound in &pt.bounds {
+            let TypeParamBound::Trait(tb) = bound else {
+                continue;
+            };
+            if !crate::names::bare_ident(&tb.path).is_some_and(|t| all_traits.contains(t)) {
+                continue;
+            }
+            out.push(crate::premise_flow::CycleEdge::new(
+                target.clone(),
+                pt,
+                tb,
+                impls,
+            ));
+        }
+    }
+    out
+}
+
+/// For each impl of one routed trait, the siblings whose premises it may inherit in the by-name
+/// pass of `crate::premise_flow`.
+///
+/// `members` are the adopted impls of `trait_ident`. `sources[i]` lists the members reachable
+/// from member `i` over the trait's cyclic-bound edges. In one cycle every member reaches every
+/// other. An impl with no path to a sibling inherits nothing from it.
+///
+/// An edge is a bound naming `trait_ident` (bare or `self::`) whose target's head is another
+/// member's head. Nodes are keyed by head ident, as elsewhere in the engine, so `impl Tr for A<u8>`
+/// and `impl Tr for A<i32>` share a node. A target that is `Self` or an impl type parameter adds
+/// no edge.
 fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>> {
-    use crate::safegraph::algo::dfs::Dfs;
-    use crate::safegraph::graph::Graph;
-    // Node key per member: its self type's head ident. An un-headed self type (`&A`, `(A, B)`)
-    // gets a synthetic key no bound can name: it can obligate others, never be obligated by ident.
+    // A self type with no head (`&A`, `(A, B)`) gets a key no bound can name.
     let keys: Vec<String> = members
         .iter()
         .enumerate()
@@ -320,47 +342,21 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
     let mut edges: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (i, im) in members.iter().enumerate() {
-        let impl_type_params: HashSet<Ident> = im
-            .generics
-            .params
-            .iter()
-            .filter_map(|param| match param {
-                GenericParam::Type(ty) => Some(ty.ident.clone()),
-                _ => None,
-            })
-            .collect();
-        let Some(where_clause) = &im.generics.where_clause else {
-            continue;
-        };
-        for pred in &where_clause.predicates {
-            let WherePredicate::Type(pt) = pred else {
-                continue;
-            };
+        let impl_type_params = crate::names::type_param_idents(&im.generics);
+        for pt in crate::names::type_predicates(&im.generics) {
             if is_local_impl_bound_target(&pt.bounded_ty, &impl_type_params) {
                 continue;
             }
             let names_this_trait = pt.bounds.iter().any(|b| {
-                let TypeParamBound::Trait(TraitBound { path, .. }) = b else {
-                    return false;
-                };
-                let mut path = path.clone();
-                crate::helper::strip_leading_self(&mut path);
-                path.segments.len() == 1 && path.segments[0].ident == *trait_ident
+                matches!(b, TypeParamBound::Trait(TraitBound { path, .. })
+                    if crate::names::bare_ident(path) == Some(trait_ident))
             });
             if !names_this_trait {
                 continue;
             }
-            // Peeling already ran, so a surviving cyclic bound's own head names the member it
-            // obligates (or the bound is local, handled above).
-            //
-            // `local_type_head_ident`, NOT `type_head_ident`: a member is named by a bare (or
-            // `self::`-qualified) ident only. Keying on the last segment made a premise on a
-            // FOREIGN type (`crate::other::B: Tr`) fabricate the edge `A -> B` against the local
-            // member that merely shares that name, and predicate sharing then unioned the
-            // sibling's own leaf premises into `A` — `A<NotClone>: Tr` stopped holding, while
-            // renaming the foreign type made the identical program compile. Same rule as
-            // `peel::cycle_types_within` and `contract::reaches_participant`.
-            let Some(head) = crate::helper::local_type_head_ident(&pt.bounded_ty) else {
+            // Peeling already ran, so the bound's head names the member it obligates. Only a bare
+            // (or `self::`) name counts: `crate::other::B: Tr` is not the local member `B`.
+            let Some(head) = crate::names::local_type_head_ident(&pt.bounded_ty) else {
                 continue;
             };
             let head = head.to_string();
@@ -372,40 +368,25 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             }
         }
     }
-    // Reuse the crate's own graph machinery (the same `safegraph` backing `crate::analysis`) for
-    // the reachability walk, mirroring how `analysis.rs` builds and reads its obligation graph.
     let mut names: Vec<String> = member_heads.iter().map(|s| s.to_string()).collect();
     names.sort();
-    let mut graph: crate::safegraph::VecGraph<String, ()> = Default::default();
-    graph.scope_mut(|mut ctx| {
-        let index: std::collections::HashMap<String, _> = names
+    let position = |name: &String| {
+        names
+            .binary_search(name)
+            .expect("every key and every edge endpoint is a node")
+    };
+    let graph = crate::graph::compose(
+        names.iter().cloned(),
+        edges
             .iter()
-            .map(|name| {
-                let ix = ctx
-                    .insert_node(name.clone())
-                    .expect("insertion into a fresh VecGraph cannot fail");
-                (name.clone(), ix)
-            })
-            .collect();
-        for (from, to) in &edges {
-            ctx.insert_edge((), [index[from], index[to]])
-                .expect("both endpoints were just inserted");
-        }
-    });
-    let reach: std::collections::HashMap<String, HashSet<String>> = graph.scope(|ctx| {
-        ctx.node_indices()
-            .map(|ix| ix.to_ix())
-            .map(|ix| {
-                let set: HashSet<String> = Dfs::new(ctx, ix).map(|n| ctx.node(n).clone()).collect();
-                (ctx.node(ix).clone(), set)
-            })
-            .collect()
-    });
+            .map(|(from, to)| (position(from), position(to), ())),
+    );
+    let reach = crate::graph::reachable(&graph);
     (0..members.len())
         .map(|i| {
-            let reachable = &reach[&keys[i]];
+            let reachable = &reach[position(&keys[i])];
             (0..members.len())
-                .filter(|j| *j != i && reachable.contains(&keys[*j]))
+                .filter(|j| *j != i && reachable.contains(&position(&keys[*j])))
                 .collect()
         })
         .collect()
@@ -413,10 +394,10 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
 
 /// Apply the ranked `#[decycle]` transformation to `module`, programmatically.
 ///
-/// `decycle` is the path to the decycle crate (its leading segment names the crate, used to
-/// recognise `#[<crate>::decycle]` on inner items). `recurse_level` sets the compile-time expansion
-/// depth; `support_infinite_cycle` toggles the runtime re-entry registry (unbounded depth) versus a
-/// fixed-depth floor. For macro authors wrapping `#[decycle]`; most users should use the attribute.
+/// `decycle` is the path to the decycle crate; its first segment is used to recognise
+/// `#[<crate>::decycle]` on inner items. `recurse_level` sets the compile-time depth.
+/// `support_infinite_cycle` picks the runtime re-entry registry (unbounded depth) over a fixed
+/// floor. For macro authors; most users should use the attribute.
 pub fn process_module(
     module: ItemMod,
     decycle: &Path,
@@ -426,51 +407,25 @@ pub fn process_module(
     process_module_inner(module, None, decycle, recurse_level, support_infinite_cycle)
 }
 
-/// [`process_module`], but with the participant set supplied by the caller instead of derived.
+/// `process_module` for `#[decycle(module = path)]`.
 ///
-/// `graph` is an obligation graph in the shape [`crate::analysis::analyze_module`] returns. Its
-/// **node set replaces** the engine's own `cycle_self_heads` — the types it would otherwise take to
-/// be cycle participants, namely every head with a bare-spelled impl of a routed trait. Everything
-/// downstream keys off that set: which impls get contracted, which where-bounds count as cycle edges,
-/// which wrapped bounds are peeled and which are rejected, and which local names need aliasing
-/// against the helper-module nesting.
-///
-/// Passing `analyze_module(&module, decycle)` reproduces [`process_module`] exactly. Passing a subset
-/// narrows the cycle: the omitted types keep verbatim impls, and a bound naming one becomes an
-/// ordinary premise rather than an edge. That is the useful direction — a caller that already knows
-/// its cycles (from field structure, say) can state them instead of relying on the bare/qualified
-/// trait spelling to signal them.
-///
-/// The **edges are not consumed**. Direct-vs-`Peeled` is re-derived per bound from the node set,
-/// because a bound has to be matched by its own syntax, and a graph keyed on type idents cannot say
-/// *which* bound of *which* impl an edge came from. They are still worth passing — they are what the
-/// caller inspects to decide on the node set — but adding or removing one changes nothing here.
-///
-/// A node naming a type with no routed impl in this module is ignored rather than rejected: the
-/// engine only ever asks whether a given head is in the set.
-/// `emit_contracts` re-spells the adopted impls **from the graph** before anything else runs, via
-/// [`super::contract`]: bare the header trait path, bare a bound whose target reaches a participant,
-/// qualify every other bound naming a routed trait.
-///
-/// Pass `false` and the graph supplies the node set only, leaving everything else exactly as
-/// [`process_module`] does it — the engine's normal contract, where the *caller* expresses the
-/// classification in how it spells each bound. Pass `true` when the graph is the intended source of
-/// truth and the impls are generated code not yet spelled for the engine: then the cycle is stated
-/// once, rather than encoded into every bound by the caller and decoded again here. Rewriting a
-/// caller's spelling changes what a crate-rooted path means, which is why it is not the default.
-pub fn process_module_with_graph(
+/// `module_path` must be absolute (`crate::..`, `$crate::..` or `::..`), have no generic
+/// arguments, and end in the module's name; otherwise this aborts. The cycle is solved on the
+/// module as written. Then each re-emitted item (including opt-out impls) has its bare or
+/// `self::` names of module types and traits spelled `<module_path>::X`, so an `#[announce]` on
+/// it sees only absolute paths. A check that `module_path` names this module is emitted into it.
+/// A bound `<module_path>::C: Tr` that must overflow, because `C`'s impl leads back to it, is
+/// reported at the bound.
+pub fn process_module_at(
     module: ItemMod,
-    graph: &crate::safegraph::VecGraph<Ident, crate::analysis::EdgeKind>,
-    emit_contracts: bool,
+    module_path: &Path,
     decycle: &Path,
     recurse_level: usize,
     support_infinite_cycle: bool,
 ) -> TokenStream {
-    use crate::safegraph::graph::Graph;
-    let heads: HashSet<Ident> = graph.nodes().cloned().collect();
     process_module_inner(
         module,
-        Some((heads, emit_contracts)),
+        Some(module_path),
         decycle,
         recurse_level,
         support_infinite_cycle,
@@ -479,72 +434,78 @@ pub fn process_module_with_graph(
 
 fn process_module_inner(
     mut module: ItemMod,
-    graph_input: Option<(HashSet<Ident>, bool)>,
+    module_path: Option<&Path>,
     decycle: &Path,
     recurse_level: usize,
     support_infinite_cycle: bool,
 ) -> TokenStream {
-    // Value-level instantiation growth (a cyclic method reborrowing its own by-value generic
-    // parameter) — neither engine can break it, and left alone it surfaces as a monomorphisation limit
-    // naming generated internals. See `crate::growth`.
-    //
-    // Checked HERE, before the fold below strips the `#[decycle]` markers the obligation graph keys
-    // on, but REPORTED after `set_dummy` installs the stripped module — otherwise the abort cascades
-    // into a spurious "cannot find attribute `decycle`" from the unstripped fallback.
+    // Under `module = path`, the cycle is solved on the module as written, and re-emitted items
+    // are qualified only on output.
+    let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));
+    let qualify = |item: &Item| match &scope {
+        Some(scope) => scope.qualify_item(item),
+        None => item.clone(),
+    };
+    let path_check = scope.as_ref().map(|scope| scope.path_check());
+    // Value-level generic growth: no engine can break it. Checked here, before the markers it
+    // needs are stripped. Reported after `set_dummy` installs the stripped module; otherwise the
+    // fallback adds a spurious "cannot find attribute `decycle`".
     let growth = crate::growth::check_value_generic_growth(&module, decycle);
     let contents = &mut module
         .content
         .as_mut()
         .unwrap_or_else(|| abort!(&module.semi, "needs content"))
         .1;
-    // The decycle crate name as passed to the macro (leading segment of `decycle = …`, default
-    // `decycle`) — used to match `#[<crate>::decycle]` on inner items without reading the manifest.
+    // Used to match `#[<crate>::decycle]` on inner items.
     let decycle_crate = &decycle.segments.first().unwrap().ident;
-    let (traits, working_list, renames): (Vec<_>, Vec<_>, Vec<_>) = contents.iter_mut().fold(
-        Default::default(),
-        |(mut traits, mut working_list, mut renames), item| {
-            match item {
-                Item::Trait(ItemTrait { attrs, .. })
-                | Item::TraitAlias(ItemTraitAlias { attrs, .. })
-                | Item::Use(ItemUse { attrs, .. }) => {
-                    // Take every #[decycle] marker off, and check each for an argument list. A
-                    // marker is a flag, so a second one (which a macro that marks the items it
-                    // emits can add to an item the user marked) says nothing more.
-                    let before = attrs.len();
-                    attrs.retain(|attr| !crate::is_decycle_attribute(attr, decycle_crate));
-                    if attrs.len() != before {
-                        if let Item::Trait(item_trait) = item {
-                            traits.push(item_trait.clone());
-                        } else {
-                            working_list.extend(process_trait_path(item));
-                            renames.extend(collect_trait_renames(item));
-                        }
-                    }
-                }
-                _ => (),
+    let (mut traits, mut working_list, mut renames) = (Vec::new(), Vec::new(), Vec::new());
+    for marked in crate::markers::take_marked(contents, decycle_crate) {
+        match marked {
+            crate::markers::Marked::Trait(item_trait) => traits.push(item_trait.clone()),
+            crate::markers::Marked::Use(item_use, names) => {
+                working_list.extend(names.iter().map(crate::ident_to_path));
+                renames.extend(collect_trait_renames(item_use));
             }
-            (traits, working_list, renames)
-        },
-    );
-    proc_macro_error::set_dummy(
+        }
+    }
+    let all_traits: HashSet<Ident> = working_list
+        .iter()
+        .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
+        .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
+        .collect();
+    proc_macro_error::set_dummy(quote! {
+        #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
+            #(for content in contents.iter()) { #{qualify(content)} }
+            #path_check
+        }
+    });
+    // The fallback when an opt-out bound closes a cycle (`crate::ranked::opt_out`). It drops the
+    // routed traits' global bounds, so the impls do not overflow and the reported errors stand
+    // alone. Only `module = path` reports this, and only when no module attribute can remove the
+    // module (an off `#[cfg]` must still compile).
+    let check_opt_outs =
+        scope.is_some() && module.attrs.iter().all(crate::ranked::opt_out::is_inert);
+    let quiet_dummy = check_opt_outs.then(|| {
         quote! {
             #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
-                #(for content in contents.clone()) { #content }
+                #(for content in contents.iter()) {
+                    #{crate::ranked::opt_out::quiet(qualify(content), &all_traits)}
+                }
+                #path_check
             }
-        },
-    );
+        }
+    });
     if let Err(e) = growth {
         abort!(e.span(), "{}", e);
     }
     for item in contents.iter() {
         match item {
             Item::Mod(item_mod) => {
-                check_submodule(item_mod, decycle_crate);
+                crate::markers::check_submodule(item_mod, decycle_crate);
             }
-            // A `macro_rules!` DEFINITION is transparent: it introduces no item the rewrite has to
-            // see, and it is re-emitted in place among the raw contents — ahead of the nested helper
-            // modules that carry the adopted impls, so its textual scope still covers their bodies.
-            // Any other item-position macro call may expand to impls or traits decycle can't see.
+            // A `macro_rules!` definition adds no item the rewrite must see. It is re-emitted
+            // before the helper modules, so its textual scope still covers them. Any other macro
+            // call may expand to impls or traits decycle cannot see.
             Item::Macro(m) if m.mac.path.is_ident("macro_rules") => (),
             Item::Macro(_) => abort!(&item, "macro is not supported in #[decycle] module"),
             _ => (),
@@ -554,20 +515,13 @@ fn process_module_inner(
     if traits.is_empty() && working_list.is_empty() {
         abort!(Span::call_site(), crate::NO_DECYCLE_TRAITS_MSG)
     }
-    // Return-position `impl Trait` (RPITIT) in a #[decycle] trait method is an ACTUAL limitation of
-    // the ranked re-entry engine: full-height re-entry needs a nameable fn-pointer return, but
-    // Return-position `impl Trait` (RPITIT) in a `#[decycle]` trait method is unsupported by BOTH
-    // engines and rejected up-front, in every mode, with an actionable message rather than a raw
-    // solver error: the ranked re-entry fn-pointer type `fn(..) -> impl Trait` is not nameable
-    // (E0562), and the structural layout cast can't reinterpret an opaque return type. An associated
-    // type is the portable escape hatch — it names the return type, so both engines can carry it.
+    // Reject return-position `impl Trait` in a trait method. The re-entry fn-pointer type
+    // `fn(..) -> impl Trait` cannot be named (E0562).
     for t in &traits {
         crate::finalize::check_no_impl_trait_output_in(t);
     }
-    // `async fn` in a `#[decycle]` trait method is unsupported by the ranked engine (its return is an
-    // opaque `impl Future`, which the rank rewrite can't thread through — the raw symptom is a
-    // confusing `E0308` blaming the attribute). Reject it up-front, in BOTH modes, with an actionable
-    // message. (The structural engine rejects it too — there it was outright unsound.)
+    // Reject `async fn`. Its opaque future cannot pass through the rank rewrite, and rustc would
+    // report a confusing E0308.
     for item in contents.iter() {
         if let Item::Impl(im) = item {
             for it in &im.items {
@@ -583,17 +537,16 @@ fn process_module_inner(
             }
         }
     }
-    // `#[track_caller]` on a method in an UNBOUNDED cycle is a limitation of the ranked re-entry
-    // engine: full-height re-entry dispatches through a transmuted fn pointer, which cannot carry the
-    // implicit caller-location argument, so `Location::caller()` reports the wrong site once recursion
-    // passes the floor. It IS correct for shallow calls, but that can't be told apart at compile time,
-    // and a silently-wrong location is worse than a clear rejection.
+    // Reject `#[track_caller]` in an unbounded cycle. Re-entry calls a transmuted fn pointer,
+    // which loses the caller location, so `Location::caller()` is wrong past the floor. A
+    // silently wrong location is worse than a clear error.
     if support_infinite_cycle {
         for item in contents.iter() {
             if let Item::Impl(im) = item {
                 for it in &im.items {
                     if let ImplItem::Fn(f) = it {
-                        if let Some(a) = f.attrs.iter().find(|a| a.path().is_ident("track_caller")) {
+                        if let Some(a) = f.attrs.iter().find(|a| a.path().is_ident("track_caller"))
+                        {
                             abort!(
                                 a,
                                 "decycle: `#[track_caller]` on method `{}` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor", f.sig.ident;
@@ -605,48 +558,34 @@ fn process_module_inner(
             }
         }
     }
-    let all_traits: HashSet<Ident> = working_list
-        .iter()
-        .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
-        .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
-        .collect();
-    // Head idents of the types that IMPLEMENT a cyclic trait here — the only heads a bare cyclic
-    // where-bound may target (besides `Self` / an impl type-param). A bound whose head is a foreign
-    // container (`Box<Stmt>: Tr`) has no ranked impl to descend through, so it's flagged below.
-    // With a caller-supplied participant set, re-spell the impls here rather than requiring the
-    // caller to have encoded the classification in how it wrote every bound — see `super::contract`.
-    // Must run before everything below: adoption, peeling and validation all read the spelling.
-    if let Some((participants, true)) = graph_input.as_ref().map(|(p, e)| (p, *e)) {
-        crate::ranked::contract::contract_from_graph(contents, &all_traits, participants);
-    }
-
-    let cycle_self_heads: HashSet<Ident> = graph_input.map(|(heads, _)| heads).unwrap_or_else(|| {
-        contents
-            .iter()
-            .filter_map(|item| {
-                let Item::Impl(im) = item else { return None };
-                let (_, trait_path, _) = im.trait_.as_ref()?;
-                let mut tp = trait_path.clone();
-                crate::helper::strip_leading_self(&mut tp);
-                (tp.segments.len() == 1 && all_traits.contains(&tp.segments[0].ident))
-                    .then(|| type_head_ident(&im.self_ty))
-                    .flatten()
-            })
-            .collect()
-    });
-    // Peel wrapped cyclic bounds (`Vec<Box<Stmt>>: Tr` ⇒ `Stmt: Tr`) BEFORE validating, so the
-    // validation below only rejects heads that genuinely cannot be made rankable.
+    // Everything below matches cycle members by the bare self type.
     for item in contents.iter_mut() {
         if let Item::Impl(im) = item {
-            let impl_type_params: HashSet<Ident> = im
-                .generics
-                .params
-                .iter()
-                .filter_map(|param| match param {
-                    GenericParam::Type(ty) => Some(ty.ident.clone()),
-                    _ => None,
-                })
-                .collect();
+            if impls_routed_trait(im, &all_traits) {
+                bare_self_type(im);
+            }
+        }
+    }
+    // The engine takes over impls of a bare routed trait for a bare self type. A qualified self
+    // type (`impl Tr for crate::m::Term`) is the opt-out, like a qualified trait: the impl is
+    // re-emitted as written.
+    let adopts = |im: &ItemImpl| {
+        impls_routed_trait(im, &all_traits) && !self_ty_spelled_by_path(&im.self_ty)
+    };
+    // Heads of the adopted impls' self types. Besides `Self` and impl type params, these are the
+    // only heads a bare cyclic bound may target, since only they have ranked impls.
+    let cycle_self_heads: HashSet<Ident> = contents
+        .iter()
+        .filter_map(|item| {
+            let Item::Impl(im) = item else { return None };
+            adopts(im).then(|| type_head_ident(&im.self_ty)).flatten()
+        })
+        .collect();
+    // Peel wrapped cyclic bounds (`Vec<Box<Stmt>>: Tr` to `Stmt: Tr`) before validating, so
+    // validation rejects only heads that cannot be ranked.
+    for item in contents.iter_mut() {
+        if let Item::Impl(im) = item {
+            let impl_type_params = crate::names::type_param_idents(&im.generics);
             crate::ranked::peel::peel_cyclic_bounds(im, &all_traits, &cycle_self_heads, &|ty| {
                 is_local_impl_bound_target(ty, &impl_type_params)
             });
@@ -655,6 +594,20 @@ fn process_module_inner(
     for item in contents.iter() {
         if let Item::Impl(item_impl) = item {
             validate_impl_where_bounds(item_impl, &all_traits, &cycle_self_heads);
+        }
+    }
+    // An opt-out bound naming an own type by path can close a cycle, which overflows in rustc on
+    // the generated `…Ranked` traits. Report it at the bound, in the module's terms, with the
+    // quiet fallback installed.
+    if let (Some(scope), Some(quiet_dummy)) = (&scope, quiet_dummy) {
+        let cycles =
+            crate::ranked::opt_out::opt_out_cycles(contents, scope, &all_traits, recurse_level);
+        if !cycles.is_empty() {
+            proc_macro_error::set_dummy(quiet_dummy);
+            for cycle in cycles {
+                emit_error!(cycle.at, "{}", cycle.message; help = "{}", cycle.help);
+            }
+            abort_if_dirty();
         }
     }
     let (raw_contents, contents): (Vec<_>, Vec<_>) = contents
@@ -666,25 +619,13 @@ fn process_module_inner(
                 },
             ) = content
             {
-                let mut normalized_impl = item_impl.clone();
-                let trait_path = &mut normalized_impl.trait_.as_mut().unwrap().1;
-                crate::helper::strip_leading_self(trait_path);
-                // Check the (self::-normalized) trait_path contains just one segment.
-                // NOTE: a still-qualified trait path (`impl crate::foo::MyTrait for X`,
-                // `impl super::MyTrait for X`) is intentionally left as an ordinary,
-                // non-decycled impl rather than flagged — the same qualified-reference
-                // form is the established way to give a FOREIGN/non-cyclic type an
-                // impl of the ORIGINAL, un-ranked trait from inside a #[decycle] module
-                // (mirrored by the identical, deliberate pattern in where-bounds; see
-                // `validate_impl_where_bounds`), so it can't be reliably distinguished
-                // from a genuine mis-qualification at this syntactic level.
-                if trait_path.segments.len() == 1 {
-                    if let Some(seg) = trait_path.segments.first() {
-                        if all_traits.contains(&seg.ident) {
-                            // The item is impl of a trait annotated with #[decycle]
-                            return (None, Some(normalized_impl));
-                        }
-                    }
+                // A qualified trait path (`impl super::MyTrait for X`) is not flagged. It is the
+                // documented way to implement the original, unranked trait for a foreign type.
+                if adopts(item_impl) {
+                    let mut normalized_impl = item_impl.clone();
+                    let trait_path = &mut normalized_impl.trait_.as_mut().unwrap().1;
+                    crate::names::strip_leading_self(trait_path);
+                    return (None, Some(normalized_impl));
                 }
             }
             (Some(content), None)
@@ -697,36 +638,61 @@ fn process_module_inner(
                 (raw_contents, contents)
             },
         );
-    // Neutralise the hazards our own nesting creates (glob ambiguity, shifted relative paths)
-    // before `finalize` re-emits these impls two modules deep — see `crate::nesting`.
     let mut contents = contents;
-    // The impls of one cyclic trait must be able to prove each other's leaf premises — but only the
-    // ones whose rank chains can actually REACH each other. The group used to be "every adopted impl
-    // of the trait", so a standalone acyclic impl silently inherited a cycle's premises (`C<T>`
-    // acquiring `T: Clone` rejects code that is valid without the macro), and two disjoint cycles of
-    // one trait unioned each other's. Scope each impl's inheritance to the impls its own cyclic
-    // bounds (transitively) obligate instead — see `sharing_sources` and `crate::ranked::sharing`.
-    // The scope is computed here, on the impls as written; the sharing runs after `defuse_nesting`.
-    let is_member = |trait_ident: &Ident, im: &ItemImpl| {
-        im.trait_.as_ref().is_some_and(|(_, path, _)| {
-            path.segments
-                .last()
-                .is_some_and(|s| s.ident == *trait_ident)
-        })
+    // Impls of one cyclic trait must prove each other's leaf premises, but only impls whose rank
+    // chains reach each other. An acyclic impl, or a disjoint cycle, must not inherit them: `C<T>`
+    // gaining `T: Clone` would reject valid code. Which impls reach which is computed here, on the
+    // impls as written. The sharing runs after `defuse_nesting`.
+    let by_name: Vec<(Vec<usize>, Vec<Vec<usize>>)> = {
+        let impls: Vec<&ItemImpl> = contents.iter().collect();
+        all_traits
+            .iter()
+            .filter_map(|trait_ident| {
+                let is_member = |im: &ItemImpl| {
+                    im.trait_.as_ref().is_some_and(|(_, path, _)| {
+                        path.leading_colon.is_none()
+                            && path.segments.len() == 1
+                            && path.segments[0].ident == *trait_ident
+                    })
+                };
+                let members: Vec<usize> =
+                    (0..impls.len()).filter(|k| is_member(impls[*k])).collect();
+                (members.len() >= 2).then(|| {
+                    let group: Vec<&ItemImpl> = members.iter().map(|k| impls[*k]).collect();
+                    let sources = sharing_sources(&group, trait_ident);
+                    (members, sources)
+                })
+            })
+            .collect()
     };
-    let share_scopes: Vec<(&Ident, Vec<Vec<usize>>)> = all_traits
+    // With `module = path`, a bound on one of the module's own types by a path (`crate::m::C: Tr`)
+    // is the opt-out. It is a premise, but it is not shared: in a sibling it can lead back to that
+    // sibling's own impl, and rustc overflows. The rename can lift such a path (`super::m::C`), so
+    // these bounds are found here and read again at the same place after the rename.
+    let opt_out_at: Vec<Vec<usize>> = contents
         .iter()
-        .filter_map(|trait_ident| {
-            let members: Vec<&ItemImpl> = contents
+        .map(|im| {
+            im.generics
+                .where_clause
                 .iter()
-                .filter(|im| is_member(trait_ident, im))
-                .collect();
-            (members.len() >= 2).then(|| (trait_ident, sharing_sources(&members, trait_ident)))
+                .flat_map(|wc| &wc.predicates)
+                .enumerate()
+                .filter(|(_, pred)| {
+                    is_bare_trait_pred(pred, &all_traits)
+                        && matches!(pred, WherePredicate::Type(PredicateType {
+                            bounded_ty: Type::Path(TypePath { qself: None, path }),
+                            ..
+                        }) if scope
+                            .as_ref()
+                            .is_some_and(|scope| scope.own_type_by_path(path).is_some()))
+                })
+                .map(|(k, _)| k)
+                .collect()
         })
         .collect();
 
-    // Restricted to types this module DEFINES: a foreign self type (`impl Tr for &str`) is reachable
-    // by one path only, so it is neither ambiguous nor bindable as `use self::…`.
+    // Only types this module defines. A foreign self type (`impl Tr for &str`) has one path only,
+    // so it is not ambiguous and cannot be bound as `use self::…`.
     let local_types: HashSet<Ident> = raw_contents
         .iter()
         .filter_map(|item| match item {
@@ -737,10 +703,13 @@ fn process_module_inner(
             _ => None,
         })
         .collect();
-    let local_cycle_heads: HashSet<Ident> =
-        cycle_self_heads.intersection(&local_types).cloned().collect();
-    let alias_items =
-        crate::ranked::nesting::defuse_nesting(
+    let local_cycle_heads: HashSet<Ident> = cycle_self_heads
+        .intersection(&local_types)
+        .cloned()
+        .collect();
+    // `finalize` re-emits the impls two modules deep. Fix the glob ambiguity and shifted relative
+    // paths this causes.
+    let alias_items = crate::ranked::nesting::defuse_nesting(
         &mut contents,
         &local_cycle_heads,
         &all_traits,
@@ -755,16 +724,47 @@ fn process_module_inner(
         .iter()
         .filter_map(|im| type_head_ident(&im.self_ty))
         .collect();
-    for (trait_ident, sources) in &share_scopes {
-        let mut group: Vec<&mut ItemImpl> = contents
-            .iter_mut()
-            .filter(|im| is_member(trait_ident, im))
-            .collect();
-        let is_edge = |im: &ItemImpl, pred: &WherePredicate| {
-            crate::ranked::sharing::is_ranked_edge(im, pred, &all_traits, &adopted_heads)
-        };
-        crate::ranked::sharing::share_side_predicates_scoped(&mut group, &is_edge, sources);
-    }
+    let opt_out_types: HashSet<String> = contents
+        .iter()
+        .zip(&opt_out_at)
+        .flat_map(|(im, at)| {
+            let preds: Vec<&WherePredicate> = im
+                .generics
+                .where_clause
+                .iter()
+                .flat_map(|wc| &wc.predicates)
+                .collect();
+            at.iter().filter_map(move |k| match preds[*k] {
+                WherePredicate::Type(pt) => Some(quote!(#{&pt.bounded_ty}).to_string()),
+                _ => None,
+            })
+        })
+        .collect();
+    let is_edge = |im: &ItemImpl, pred: &WherePredicate| {
+        is_ranked_edge(im, pred, &all_traits, &adopted_heads)
+            || (is_bare_trait_pred(pred, &all_traits)
+                && matches!(pred, WherePredicate::Type(pt)
+                    if opt_out_types.contains(&quote!(#{&pt.bounded_ty}).to_string())))
+    };
+    // Premises also flow along every cyclic bound, across traits, with parameters mapped through
+    // the bound. The by-name union is per trait, so without this a cross-trait cycle member would
+    // miss premises, skip its re-entry registration, and panic past the floor. Edges are computed
+    // before the by-name union adds to the impls.
+    let edges: Vec<Vec<crate::premise_flow::CycleEdge>> = {
+        let impls: Vec<&ItemImpl> = contents.iter().collect();
+        impls
+            .iter()
+            .map(|im| ranked_cycle_edges(im, &impls, &all_traits, &adopted_heads, &is_edge))
+            .collect()
+    };
+    let mut impls: Vec<&mut ItemImpl> = contents.iter_mut().collect();
+    crate::premise_flow::share_premises(
+        &mut impls,
+        &edges,
+        &is_edge,
+        crate::premise_flow::Respell::TypeParams,
+        &by_name,
+    );
 
     let first_path = working_list.first().cloned();
     let mut args = crate::finalize::FinalizeArgs {
@@ -774,11 +774,8 @@ fn process_module_inner(
         recurse_level,
         support_infinite_cycle,
         renames,
-        // C2: this path keeps the working-list convention (only a direct, programmatic
-        // caller of `finalize` sets `also_rank`).
+        // Only a direct caller of `finalize` sets `also_rank` and `decycle_path`.
         also_rank: Vec::new(),
-        // D1: this path keeps the working-list convention (only a direct, programmatic
-        // caller of `finalize` sets `decycle_path`).
         decycle_path: None,
     };
     args.working_list.push(parse_quote!(#decycle::__finalize));
@@ -788,7 +785,9 @@ fn process_module_inner(
 
             #(for alias_item in &alias_items) { #alias_item }
 
-            #(for raw_content in raw_contents) { #raw_content }
+            #(for raw_content in raw_contents) { #{qualify(raw_content)} }
+
+            #path_check
 
             #(if first_path.is_some()) {
                 #{ args.cont_list().invoke(args.rest_tokens()) }

@@ -1,6 +1,6 @@
-//! Shared harness for running a scenario under BOTH decycle algorithms: the existing ranked engine
-//! (`#[decycle]`) and the structural unroll (`#[decycle(structural)]`). Lives in a subdirectory so
-//! cargo does not compile it as its own test binary.
+//! Shared harness for running a scenario under both engines: ranked (`#[decycle]`) and structural
+//! (`#[decycle(structural)]`). It lives in a subdirectory so cargo does not build it as its own
+//! test binary.
 
 /// Define a module `$name` twice — `$name::ranked` (ranked engine) and `$name::structural`
 /// (structural unroll) — from one body.

@@ -1,48 +1,37 @@
-//! Defuse the two name-resolution hazards created by *this crate's own* output.
+//! Fix two name-resolution problems caused by this crate's own nesting.
 //!
-//! `finalize` re-emits every adopted impl inside helper modules nested one or two levels below the
-//! module the user wrote (`shadowing_module`, `shadowing_module::ranked_traits`), and those modules
-//! glob-import both enclosing scopes (`use super::*;` plus `use super::super::*;`). Two things break
-//! as a result, and neither is the caller's fault:
+//! `finalize` re-emits each adopted impl one or two modules below the user's module, and those
+//! modules glob-import both enclosing scopes (`use super::*;` and `use super::super::*;`). So:
 //!
-//! 1. **Ambiguity (`E0659`).** A bare name reachable through *both* globs — which is exactly the
-//!    situation for every type defined in the processed module, since it is visible one level up as
-//!    well — becomes ambiguous at the use site.
-//! 2. **Relative paths change meaning.** `super::Marker` written in a where-clause means "one level
-//!    above the module I am written in". After nesting it points one or two levels too shallow, so it
-//!    silently resolves elsewhere or not at all.
+//! 1. Ambiguity (E0659). A type defined in the processed module is reachable through both globs,
+//!    so its bare name becomes ambiguous.
+//! 2. Relative paths change meaning. After nesting, `super::Marker` points one or two levels too
+//!    shallow.
 //!
-//! Both are fixed the same way: resolve the name *once*, at the level where the caller wrote it, bind
-//! the result to an unambiguous alias, and refer to the alias from inside the nested impls. The
-//! cycle-head aliases are emitted as ordinary `use` items in the processed module, where they resolve
-//! exactly as the original spelling did; the nesting then cannot change what they mean. The lifted
-//! relative paths instead live in a private `__DecycleRelMod_*` module and are referred to by a
-//! two-segment path — a lifted path can name a TRAIT (`Foreign: super::x::Tr`, the documented
-//! opt-out premise against the original, un-ranked trait), and a flat `use` of a trait would drop it
-//! into the method-resolution scope of every re-emitted body, turning receiver calls ambiguous
-//! (E0034) wherever a type implements both the original trait and its ranked twin.
+//! Both are fixed by resolving the name once, where the user wrote it, and binding it to an alias.
+//! Cycle-head aliases are plain `use` items in the processed module. Lifted relative paths live in
+//! a private `__DecycleRelMod_*` module and are named by a two-segment path. A lifted path can name
+//! a trait (`Foreign: super::x::Tr`), and a flat `use` would bring that trait into scope for every
+//! re-emitted body. Then a receiver implementing both it and its ranked twin would hit E0034.
 //!
-//! Alias names are **deterministic** (they carry the module's own ident, not a random nonce), so
-//! diagnostics that mention one are stable enough to match in a golden test.
+//! Alias names use the module's ident, not a random nonce, so diagnostics are stable.
 
 use proc_macro2::{Group, Ident, Spacing, TokenStream, TokenTree};
 use proc_macro_error::abort;
-use syn::spanned::Spanned;
 use std::collections::HashSet;
+use syn::spanned::Spanned;
 use syn::visit_mut::VisitMut;
 use syn::{
-    ExprPath, GenericParam, Generics, Item, ItemImpl, Macro, Path, PathArguments, PathSegment,
-    QSelf, TraitBound, TypePath,
+    ExprPath, Generics, Item, ItemImpl, Macro, Path, PathArguments, PathSegment, QSelf, TraitBound,
+    TypePath,
 };
 use template_quote::quote;
 
-/// Rewrite `adopted` so no bare cycle-type name and no relative path survives into the nested
-/// modules, returning the `use` items that define the aliases introduced.
+/// Rewrite `adopted` so no bare cycle-type name and no relative path reaches the nested modules.
+/// Returns the `use` items that define the new aliases.
 ///
-/// `local_cycle_heads` are the cycle types **defined in this module** — only those can be ambiguous
-/// under the double glob, and only those can be named by a `use self::…` alias. A foreign type with a
-/// cyclic impl here (`impl Tr for &str`) is reachable by exactly one path and needs no alias; trying
-/// to bind one would be `E0432: unresolved import self::str`.
+/// `local_cycle_heads` are the cycle types defined in this module. Only they can be ambiguous, and
+/// only they can be bound by `use self::…`. A foreign type (`impl Tr for &str`) needs no alias.
 pub(crate) fn defuse_nesting(
     adopted: &mut [ItemImpl],
     local_cycle_heads: &HashSet<Ident>,
@@ -51,15 +40,13 @@ pub(crate) fn defuse_nesting(
 ) -> Vec<Item> {
     let mut items = Vec::new();
 
-    // (1) Bind each locally-defined cycle type to a name only *this* module introduces.
+    // (1) Bind each local cycle type to a name only this module introduces.
     let mut heads: Vec<&Ident> = local_cycle_heads.iter().collect();
     heads.sort_by_key(|i| i.to_string());
     let aliases: Vec<(String, String)> = heads
         .iter()
         .map(|head| {
-            // `unraw`, not the `Display` spelling: `Ident::new` panics on the `#` of a raw
-            // identifier, so `struct r#loop` used to blow the macro up with an unspanned
-            // `"__DecycleNat_r#loop_m" is not a valid identifier`.
+            // `unraw`: `Ident::new` panics on the `#` of a raw identifier like `r#loop`.
             let name = format!(
                 "__DecycleNat_{}_{}",
                 crate::helper::unraw(head),
@@ -81,15 +68,8 @@ pub(crate) fn defuse_nesting(
         .visit_item_impl_mut(im);
     }
 
-    // (2) Lift every `super::…` / `self::…` path to an alias resolved at this level.
-    //
-    // The aliases live in a dedicated private module, NOT as flat `use` items next to the user's
-    // code: a `use super::x::Tr as Alias;` at module level puts the ORIGINAL trait `Tr` into the
-    // method-resolution scope of every re-emitted body (the nested modules glob this module), and a
-    // receiver implementing both the ranked twin and the original then failed with E0034
-    // "multiple applicable items in scope". Behind `#rel_mod::`, an alias is nameable by path —
-    // which is all bounds and qualified calls need — while its trait never enters any scope that
-    // resolves a method call.
+    // (2) Lift every `super::…` / `self::…` path to an alias resolved at this level. The aliases
+    // live in a private module, so a lifted trait never enters method-resolution scope (E0034).
     let mut lifted: Vec<(Ident, Path)> = Vec::new();
     let rel_mod = Ident::new(
         &format!("__DecycleRelMod_{}", crate::helper::unraw(module_ident)),
@@ -126,8 +106,8 @@ pub(crate) fn defuse_nesting(
     items
 }
 
-/// `path`, re-spelled to resolve from one module further down (inside the alias module): the
-/// leading `self` becomes `super`, a leading `super` gains one more.
+/// `path`, re-spelled to resolve from one module further down (inside the alias module). A leading
+/// `self` becomes `super`, and a leading `super` gains one more.
 fn one_module_deeper(path: &Path) -> Path {
     let mut path = path.clone();
     let root = &mut path.segments[0].ident;
@@ -149,14 +129,10 @@ fn one_module_deeper(path: &Path) -> Path {
 
 /// Re-spell the leading segment of any non-`::`-rooted path that names a local cycle type.
 ///
-/// The replacement ident is stamped with the span of the ident it replaces, not `call_site` — an
-/// alias is an internal detail, and a diagnostic mentioning one should still point at the line the
-/// caller wrote rather than at the `#[decycle]` attribute.
+/// The new ident keeps the old ident's span, so diagnostics point at the user's line.
 ///
-/// **Scope-aware**: a generic parameter of the impl (or of a method / nested fn) that happens to
-/// share a cycle-head name SHADOWS it, so every path headed by that parameter is left alone —
-/// re-spelling it used to rewrite the PARAMETER into the STRUCT (E0207 + phantom `Copy` bounds on
-/// the struct). `shadowed` is a stack of the generic-param name sets currently in scope.
+/// A generic parameter (of the impl, a method, or a nested fn) with a cycle-head name shadows it,
+/// so paths headed by it are left alone. `shadowed` is a stack of the parameter names in scope.
 struct AliasHeads<'a> {
     aliases: &'a [(String, String)],
     shadowed: Vec<HashSet<String>>,
@@ -164,14 +140,9 @@ struct AliasHeads<'a> {
 
 impl AliasHeads<'_> {
     fn generic_idents(generics: &Generics) -> HashSet<String> {
-        generics
-            .params
+        crate::generics_fmt::type_const_idents(generics)
             .iter()
-            .filter_map(|p| match p {
-                GenericParam::Type(t) => Some(t.ident.to_string()),
-                GenericParam::Const(c) => Some(c.ident.to_string()),
-                GenericParam::Lifetime(_) => None,
-            })
+            .map(Ident::to_string)
             .collect()
     }
 
@@ -222,14 +193,10 @@ impl VisitMut for AliasHeads<'_> {
         syn::visit_mut::visit_path_mut(self, path);
     }
 
-    /// `syn` never descends into a macro's token stream, so a cycle-head name inside
-    /// `matches!(self, Stmt::Leaf)` used to survive un-aliased and hit the double-glob
-    /// ambiguity (E0659) whenever an outer scope also defines the name. Rewriting arbitrary
-    /// macro input is NOT safe in general — `stringify!` and friends treat idents as data —
-    /// so only macros on a known allowlist (std macros whose input is ordinary
-    /// expression/pattern code) have their tokens rewritten; everything else is left exactly
-    /// as written, which is at worst the pre-existing loud ambiguity error, never a silent
-    /// change of meaning.
+    /// `syn` does not enter macro tokens, so a name in `matches!(self, Stmt::Leaf)` would stay
+    /// ambiguous (E0659). Rewriting any macro input is unsafe (`stringify!` reads idents as data),
+    /// so only allowlisted std macros are rewritten. Others are left as written; at worst that
+    /// gives a loud ambiguity error, never a silent change of meaning.
     fn visit_macro_mut(&mut self, mac: &mut Macro) {
         if macro_input_is_expression_code(&mac.path) {
             mac.tokens = self.rewrite_macro_tokens(std::mem::take(&mut mac.tokens));
@@ -238,11 +205,9 @@ impl VisitMut for AliasHeads<'_> {
     }
 }
 
-/// Std macros whose input tokens are ordinary expression / pattern code, so an ident in path
-/// position inside them refers to the item exactly like it would outside a macro. Notably
-/// ABSENT: `stringify!`, `concat_idents!`, `cfg!`, `env!`, `include!` — anything that reads
-/// idents as data. Format-family macros are safe because their format string is a `Literal`
-/// token, untouched by the ident rewrite.
+/// Std macros whose input is ordinary expression or pattern code. Macros that read idents as data
+/// (`stringify!`, `concat_idents!`, `cfg!`, `env!`, `include!`) are left out. Format macros are
+/// safe: the format string is a literal, which the rewrite does not touch.
 const EXPRESSION_CODE_MACROS: &[&str] = &[
     "matches",
     "assert",
@@ -267,10 +232,9 @@ const EXPRESSION_CODE_MACROS: &[&str] = &[
     "dbg",
 ];
 
-/// Is this macro path a plausible spelling of an allowlisted std macro — the bare name, or the
-/// name rooted at `std`/`core`/`alloc`? (A same-named user macro imported into scope is treated
-/// like the std one; shadowing a prelude macro name is rare and linted against, and the
-/// alternative — never rewriting — regresses the overwhelmingly common `matches!` case.)
+/// Is this an allowlisted std macro, by bare name or rooted at `std`, `core` or `alloc`? A user
+/// macro with the same name is treated the same. That is rare, and never rewriting would break
+/// the common `matches!` case.
 fn macro_input_is_expression_code(path: &Path) -> bool {
     let Some(last) = path.segments.last() else {
         return false;
@@ -289,16 +253,15 @@ fn macro_input_is_expression_code(path: &Path) -> bool {
 }
 
 impl AliasHeads<'_> {
-    /// Rewrite cycle-head idents inside an (allowlisted) macro's token stream, conservatively:
+    /// Rewrite cycle-head idents in an allowlisted macro's tokens, conservatively:
     ///
-    /// - an ident preceded by `:` (path continuation `Expr::Stmt`), `.` (field access), `$`
-    ///   (macro-rules var), or `'` (lifetime) is never touched;
-    /// - an ident followed by a *single* `:` (field-init / binding position, `Stmt: 1`) is never
-    ///   touched — but `Stmt::…` (joint first colon) is a path head and IS rewritten;
-    /// - an ident followed by `!` is a nested macro name: the name itself is never rewritten, and
-    ///   its argument group is recursed into only when that macro is allowlisted too (so a nested
-    ///   `stringify!(Stmt)` inside an `assert_eq!` stays verbatim);
-    /// - shadowing generic params suppress the rewrite exactly as outside macros.
+    /// - An ident after `:` (`Expr::Stmt`), `.` (field), `$` (macro var) or `'` (lifetime) is
+    ///   kept.
+    /// - An ident before a single `:` (`Stmt: 1`) is kept. `Stmt::…` is a path head and is
+    ///   rewritten.
+    /// - An ident before `!` is a nested macro name and is kept. Its arguments are rewritten only
+    ///   if that macro is allowlisted too, so a nested `stringify!(Stmt)` stays as is.
+    /// - Shadowing generic params block the rewrite, as outside macros.
     fn rewrite_macro_tokens(&self, tokens: TokenStream) -> TokenStream {
         let toks: Vec<TokenTree> = tokens.into_iter().collect();
         let mut out: Vec<TokenTree> = Vec::with_capacity(toks.len());
@@ -308,19 +271,18 @@ impl AliasHeads<'_> {
                 TokenTree::Ident(id) => {
                     let followed_by = toks.get(i + 1);
                     if matches!(followed_by, Some(TokenTree::Punct(p)) if p.as_char() == '!') {
-                        // A nested macro call: `name ! <group>` (or `name !` alone — `!=` never
-                        // follows a bare ident-in-expression as one Punct pair here because
-                        // `assert!(a != b)` lexes `!=` as its own joint punct, not after an
-                        // ident... it does follow: `a != b` — so require a Group right after
-                        // to treat it as a macro call).
+                        // A nested macro call is `name ! <group>`. Require the group, since
+                        // `a != b` also puts `!` after an ident.
                         if let Some(TokenTree::Group(g)) = toks.get(i + 2) {
                             out.push(toks[i].clone());
                             out.push(toks[i + 1].clone());
-                            let nested_allowlisted = EXPRESSION_CODE_MACROS
-                                .contains(&id.to_string().as_str());
+                            let nested_allowlisted =
+                                EXPRESSION_CODE_MACROS.contains(&id.to_string().as_str());
                             if nested_allowlisted {
-                                let mut ng =
-                                    Group::new(g.delimiter(), self.rewrite_macro_tokens(g.stream()));
+                                let mut ng = Group::new(
+                                    g.delimiter(),
+                                    self.rewrite_macro_tokens(g.stream()),
+                                );
                                 ng.set_span(g.span());
                                 out.push(TokenTree::Group(ng));
                             } else {
@@ -361,28 +323,19 @@ impl AliasHeads<'_> {
     }
 }
 
-/// Replace a `super::…` / `self::…` rooted path with a `#rel_mod::#alias` path, recording the
-/// original so the caller can bind it. Generic arguments stay on the alias
-/// (`super::Wrap<T>` ⇒ `__DecycleRelMod_m::Alias<T>`), since only the *path* needs resolving, not
-/// the instantiation.
+/// Replace a `super::…` / `self::…` path with `#rel_mod::#alias`, and record the original so the
+/// caller can bind it. Generic arguments stay on the alias
+/// (`super::Wrap<T>` becomes `__DecycleRelMod_m::Alias<T>`).
 ///
-/// Deliberately narrow — three kinds of path are left exactly as written:
-/// - **cycle edges**: a BARE reference to a routed trait, or its no-op `self::`-qualified form.
-///   That spelling is the ranked engine's own signal (already normalised by `strip_leading_self`);
-///   hiding it behind an alias would make a cycle edge look like an ordinary premise. A
-///   longer-qualified reference to the same trait (`Foreign: super::x::Tr`) is the documented
-///   opt-out that binds against the ORIGINAL, un-ranked trait — an ordinary premise, so it IS
-///   lifted. (Refusing on the last segment alone left the opt-out spelling behind, where nesting
-///   turned it into E0433 — the same last-segment confusion `path_names_local_ident` exists to
-///   prevent.)
-/// - **whole qualified paths** (`<B as self::Tr>::Assoc`). Their `qself.position` indexes into
-///   `segments`, so collapsing the path to a single segment corrupts the syntax tree. The trait
-///   sub-path before `as` is an importable item though, and is lifted on its own — a re-emitted
-///   body's `<String as super::x::Tr>::f(..)` needs exactly that.
+/// Two kinds of path are not lifted whole:
+/// - Cycle edges: a bare or `self::` reference to a routed trait. That spelling is the ranked
+///   engine's signal, and an alias would hide it. A longer path to the same trait
+///   (`Foreign: super::x::Tr`) is the opt-out, an ordinary premise, so it is lifted.
+/// - Qualified paths (`<B as self::Tr>::Assoc`). `qself.position` indexes into `segments`, so
+///   the path cannot be collapsed. Only the trait part before `as` is lifted.
 ///
-/// A path in **value position** (an expression, a struct literal, a pattern) is lifted too, but only
-/// by its two-segment PREFIX — see [`LiftRelative::lift_value_path`]. Leaving those "to resolve
-/// normally" was the one silent-wrong case in this file: they do resolve, to a *different* item.
+/// A path in value position (expression, struct literal, pattern) is lifted by its two-segment
+/// prefix only. See `lift_value_path`.
 struct LiftRelative<'a> {
     lifted: &'a mut Vec<(Ident, Path)>,
     cyclic_traits: &'a HashSet<Ident>,
@@ -412,7 +365,7 @@ impl LiftRelative<'_> {
             .iter()
             .find(|(_, p)| quote!(#p).to_string() == key)
         {
-            // Re-stamped with THIS site's span — see `AliasHeads`.
+            // Use this site's span, as in `AliasHeads`.
             Some((a, _)) => Ident::new(&a.to_string(), span),
             None => {
                 let a = Ident::new(
@@ -445,32 +398,20 @@ impl LiftRelative<'_> {
         true
     }
 
-    /// Is `path` the spelling that marks a cycle edge — the bare name of a routed trait, or its
-    /// no-op `self::`-qualified form? Only those participate in ranking (the same bare-or-`self::`
-    /// rule `peel::is_bare_cyclic_bound` applies), so only those must survive un-aliased for the
-    /// downstream rewrites to recognise them. A longer-qualified reference (`super::x::Tr`)
-    /// deliberately names the original, un-ranked trait and is lifted like any other premise.
+    /// Is `path` a cycle-edge spelling: a routed trait's bare or `self::` name? Later rewrites must
+    /// still see it. A longer path (`super::x::Tr`) names the original trait and is lifted.
     fn spells_cycle_edge(&self, path: &Path) -> bool {
-        crate::helper::path_names_local_ident(path, self.cyclic_traits)
+        crate::names::path_names_local_ident(path, self.cyclic_traits)
     }
 
-    /// Lift a path written in **value position** — an expression, a struct literal, or a pattern.
+    /// Lift a path in value position: an expression, a struct literal, or a pattern.
     ///
-    /// Only the two-segment PREFIX (`super::X` / `self::X`) is bound to an alias; everything after
-    /// it rides along unchanged. That is what makes this work where lifting the whole path cannot:
-    /// a value path may end in something `use` is unable to import (`super::x::Tr::f` ends in an
-    /// associated fn, `super::Type::CONST` in an associated const), but its second segment always
-    /// names an item that `use` CAN import — a module, a type, an enum, a function, a constant —
-    /// because that is the only thing a `super::`-rooted path's first named segment can be. Once it
-    /// is reached through `#rel_mod::#alias`, the rest of the path resolves off it exactly as
-    /// before.
+    /// Only the two-segment prefix (`super::X` / `self::X`) is aliased; the rest stays. The full
+    /// path may end in something `use` cannot import (`super::Type::CONST`), but the second
+    /// segment always names an importable item.
     ///
-    /// This used to be skipped entirely, on the grounds that a body path resolves normally. It does
-    /// resolve — to the WRONG item. `finalize` re-emits the impl one or two modules deeper, where
-    /// `super::` names the processed module (which glob-imports its own parent), so
-    /// `super::helper()` silently called the module's own `helper` instead of the crate root's.
-    /// Silent, because the module usually does define the shadowing name; when it does not, the
-    /// error names an innocent `super::`.
+    /// Without this, `super::helper()` in a re-emitted body would silently call a different
+    /// `helper`.
     fn lift_value_path(&mut self, path: &mut Path) {
         if path.leading_colon.is_some() || path.segments.len() < 2 {
             return;
@@ -483,9 +424,7 @@ impl LiftRelative<'_> {
             leading_colon: None,
             segments: path.segments.iter().take(2).cloned().collect(),
         };
-        // `self::Tr::f(..)` — the bare-or-`self::` spelling of a routed trait is the engine's own
-        // cycle-edge signal, which downstream rewrites must still recognise. Left as written, like
-        // every other occurrence of that spelling.
+        // `self::Tr::f(..)` is a cycle-edge spelling; leave it.
         if self.spells_cycle_edge(&prefix) {
             return;
         }
@@ -496,10 +435,8 @@ impl LiftRelative<'_> {
         path.segments = prefix.segments.into_iter().chain(tail).collect();
     }
 
-    /// Lift the TRAIT sub-path of a qualified path: `<String as super::x::Tr>::f` becomes
-    /// `<String as __DecycleRelMod_m::__DecycleRelPath_N_m>::f`. The whole path cannot be
-    /// collapsed — `qself.position` indexes into `segments` — but the segments before `as` name an
-    /// importable trait, so they alone are replaced and the position adjusted.
+    /// Lift the trait part of a qualified path: `<String as super::x::Tr>::f` becomes
+    /// `<String as __DecycleRelMod_m::__DecycleRelPath_N_m>::f`, and `qself.position` is adjusted.
     fn lift_qself(&mut self, qself: &mut QSelf, path: &mut Path) {
         if qself.position < 2 || path.leading_colon.is_some() {
             return;
@@ -512,7 +449,7 @@ impl LiftRelative<'_> {
             return;
         }
         if !self.lift(&mut trait_path) {
-            // Not depth-fragile (`crate::x::Tr`, `x::Tr`) — left as written.
+            // Not rooted at `super`/`self` (`crate::x::Tr`, `x::Tr`): left as written.
             return;
         }
         let tail = path.segments.iter().skip(qself.position).cloned();
@@ -544,8 +481,6 @@ impl VisitMut for LiftRelative<'_> {
         self.lift(&mut tb.path);
     }
 
-    // A qualified call (`<String as super::x::Tr>::f(..)`) has its trait sub-path lifted whole;
-    // any other expression path is lifted by its prefix.
     fn visit_expr_path_mut(&mut self, ep: &mut ExprPath) {
         syn::visit_mut::visit_expr_path_mut(self, ep);
         match &mut ep.qself {
@@ -554,11 +489,8 @@ impl VisitMut for LiftRelative<'_> {
         }
     }
 
-    // The remaining value-position paths syn models with a `Path` field of their own. (A bare
-    // *path pattern* is not among them: syn 2 models `Pat::Path` as an `ExprPath`, so
-    // `super::Tag::Real` in a `match` arm goes through the override above.) All of them resolve
-    // exactly as an expression path does — a struct literal naming `super::Outer` used to build the
-    // processed module's own `Outer` after re-emission.
+    // Other value-position paths with their own `Path` field. A path pattern is an `ExprPath` in
+    // syn 2, so it is handled above.
     fn visit_expr_struct_mut(&mut self, es: &mut syn::ExprStruct) {
         syn::visit_mut::visit_expr_struct_mut(self, es);
         if es.qself.is_none() {
@@ -580,13 +512,8 @@ impl VisitMut for LiftRelative<'_> {
         }
     }
 
-    /// A `super::`/`self::`-rooted path inside a macro invocation cannot be lifted: `syn` hands the
-    /// invocation over as an opaque token stream, and rewriting one is only sound for the handful of
-    /// std macros `AliasHeads` allowlists — an ident there may be data (`stringify!`), and a path
-    /// prefix rewritten inside `concat_idents!`/`env!` would change meaning outright.
-    ///
-    /// Left alone it is the silent-wrong case again, so it is rejected instead: loud, at the macro
-    /// the caller wrote, with the fix in the message.
+    /// A relative path inside a macro cannot be lifted safely, since macro tokens may be data.
+    /// Left alone it would silently name a different item, so it is rejected.
     fn visit_macro_mut(&mut self, mac: &mut Macro) {
         if let Some(span) = relative_path_root_in_tokens(&mac.tokens) {
             abort!(
@@ -598,10 +525,9 @@ impl VisitMut for LiftRelative<'_> {
         syn::visit_mut::visit_macro_mut(self, mac);
     }
 
-    /// Same reasoning for a `use super::…;` / `use self::…;` written INSIDE a method body: it is not
-    /// a `Path` (syn models it as a `UseTree`), and a `use` item cannot be re-rooted at the alias
-    /// module — a 2018-edition `use` path has to start with `crate`/`self`/`super`/`::`/a crate
-    /// name, so there is no spelling of `#rel_mod::#alias` that works there.
+    /// A `use super::…;` or `use self::…;` inside a method body is rejected too. A `use` path must
+    /// start with `crate`, `self`, `super`, `::` or a crate name, so it cannot name the alias
+    /// module.
     fn visit_item_use_mut(&mut self, iu: &mut syn::ItemUse) {
         if let Some(span) = relative_use_root(&iu.tree) {
             abort!(
@@ -614,11 +540,8 @@ impl VisitMut for LiftRelative<'_> {
     }
 }
 
-/// The span of a `super`/`self` token that starts a path (i.e. is followed by `::`) anywhere in
-/// `tokens`, including inside nested groups.
-///
-/// `Self` is deliberately not matched: it is impl-relative and travels with the impl, so it means
-/// the same thing at any depth.
+/// The span of a `super` or `self` token followed by `::`, anywhere in `tokens`. `Self` is not
+/// matched: it means the same at any depth.
 fn relative_path_root_in_tokens(tokens: &TokenStream) -> Option<proc_macro2::Span> {
     let toks: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for (i, tt) in toks.iter().enumerate() {
@@ -645,9 +568,7 @@ fn relative_path_root_in_tokens(tokens: &TokenStream) -> Option<proc_macro2::Spa
 /// The span of a `use` tree's leading `super`/`self` segment, if it has one.
 fn relative_use_root(tree: &syn::UseTree) -> Option<proc_macro2::Span> {
     match tree {
-        syn::UseTree::Path(p) => {
-            (p.ident == "super" || p.ident == "self").then(|| p.ident.span())
-        }
+        syn::UseTree::Path(p) => (p.ident == "super" || p.ident == "self").then(|| p.ident.span()),
         syn::UseTree::Group(g) => g.items.iter().find_map(relative_use_root),
         _ => None,
     }

@@ -1,12 +1,9 @@
-//! Test-only bridge for the C2 (`also_rank`) acceptance test.
+//! Test-only bridge for the `also_rank` test.
 //!
-//! Constructs `decycle_impl::finalize::FinalizeArgs` PROGRAMMATICALLY with a non-empty
-//! `also_rank`, exactly the way a real wrapper macro crate would:
-//! bypassing the `#[decycle]` attribute/carrier entirely (the real integration is
-//! programmatic — see decycle's D1). Everything the demo needs is hardcoded here (the
-//! macro takes no input) because the whole point is exercising `also_rank`'s wiring
-//! end-to-end (the projection-normalize pre-pass + `foreign_impls` injection into
-//! `replacing_table`), not building a general-purpose bridge.
+//! Builds `decycle_impl::finalize::FinalizeArgs` in code with a non-empty `also_rank`, as a
+//! wrapper macro crate would, without the `#[decycle]` attribute. Everything is hardcoded (the
+//! macro takes no input): the point is to test `also_rank` end to end (the projection-normalize
+//! pre-pass and the `foreign_impls` injection), not to build a general bridge.
 
 use decycle_impl::finalize::{finalize, AlsoRank, FinalizeArgs};
 use proc_macro::TokenStream;
@@ -26,13 +23,10 @@ pub fn also_rank_projection_demo(_input: TokenStream) -> TokenStream {
         }
     };
 
-    // The cross-edge obligation is a PROJECTION `<G as EmptyGroup>::Fill<B>` (`Fill<B> =
-    // Group<B>`) — the exact shape C2 targets (mirrors a wrapper macro's `<G as EmptyGroup>::Fill<Slot>`,
-    // `Fill<Slot> = Group<Slot,O,C>`). `also_rank.normalize` below rewrites it to the concrete
-    // `Group<B>` BEFORE ranking; without that rewrite `reachable_side_bounds_ok` can't match
-    // any impl against the literal projection type and the cross-edge registration is skipped
-    // (the group floor then panics on the first call past `recurse_level`, per the C2 doc's
-    // defect write-up).
+    // The cross-edge obligation is a projection, `<G as EmptyGroup>::Fill<B>` with
+    // `Fill<B> = Group<B>`, like a wrapper macro's `<G as EmptyGroup>::Fill<Slot>`.
+    // `also_rank.normalize` below rewrites it to `Group<B>` before ranking. Without that, no impl
+    // matches the projection, the edge is not registered, and a call past the floor panics.
     let ca_impl: ItemImpl = parse_quote! {
         impl Ca for A
         where
@@ -62,11 +56,10 @@ pub fn also_rank_projection_demo(_input: TokenStream) -> TokenStream {
         }
     };
 
-    // The concrete, member-shaped foreign impl `also_rank.foreign_impls` injects into
-    // `replacing_table["Cb"]` — NEVER the rank-preserving `∀Slot` wrapper (see the `AlsoRank`
-    // docs: that form must be emitted by the caller directly and kept out of ranking). Its own
-    // `B: Cb` where-bound is the cyclic bound decycle then ranks, closing the cycle back
-    // through `B` — reducing `Group<B>: …Ranked` to `B: …Ranked`.
+    // The concrete foreign impl that `also_rank.foreign_impls` adds to `replacing_table["Cb"]`.
+    // It is never the rank-preserving `∀Slot` wrapper, which the caller must emit itself (see
+    // `AlsoRank`). Its `B: Cb` bound is the cyclic bound decycle ranks, so `Group<B>: …Ranked`
+    // reduces to `B: …Ranked`.
     let group_impl: ItemImpl = parse_quote! {
         impl Cb for Group<B>
         where

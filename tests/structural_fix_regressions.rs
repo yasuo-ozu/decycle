@@ -1,32 +1,24 @@
-//! Structural-engine defect fixes that are *behavioral* — each one used to fail to compile, or to
-//! run the wrong number of times. (The rejections that go with them live in `tests/ui/`.)
+//! Structural-engine fixes that change behavior. The matching rejections are in `tests/ui/`.
 //!
-//!  * an impl that spells the concrete self type where the trait declares `Self`,
-//!  * `Self::CONST` inside a cyclic body,
-//!  * a method attribute macro expanded once, not once per generated copy,
-//!  * the callback shapes the engine's own diagnostics recommend (`fn(&Self)`, `&dyn Fn(&Self)`).
-//!
-//! Everything that is not specific to one engine runs under BOTH (`dual_mod!`/`on_both!`), because
-//! the fixes must not make the two disagree.
+//! Tests that are not engine-specific run under both engines (`dual_mod!`/`on_both!`), so the two
+//! engines must agree.
 #![allow(dead_code)]
 
 mod common;
 
 // ===== 1. An impl may spell the concrete self type where the trait declares `Self` =====
 //
-// `fn merge(&self, other: &A)` implementing `fn merge(&self, other: &Self)` is legal Rust — inside
-// `impl Vis for A` the two spellings are the same type. But the structural engine re-emits that
-// signature on the terminator, where `Self` is `__ATerm`, so the copied `&A` mismatched the trait:
-// `E0053` + `E0308`, with rustc "helpfully" suggesting the user write `&__ATerm_<nonce>` themselves.
-// The impl signature is now canonicalized against the trait's declaration first.
+// Inside `impl Vis for A`, `&A` and `&Self` are the same type. The structural engine copies the
+// signature onto the terminator, where `Self` is `__ATerm`. So the impl signature is first
+// rewritten to match the trait's declaration (else E0053 and E0308).
 dual_mod! {
     concrete_self_param {
         #[decycle]
         pub trait Vis {
             fn merge(&self, other: &Self) -> i64;
-            /// Nested inside a container, so the rewrite has to descend generic arguments.
+            /// The rewrite must look inside generic arguments.
             fn pick(&self, other: Option<&Self>) -> i64;
-            /// And through the return type.
+            /// And in the return type.
             fn dup(&self) -> Box<Self>;
         }
         pub struct A(pub i64, pub Box<B>);
@@ -36,7 +28,7 @@ dual_mod! {
         where
             B: Vis,
         {
-            // Spelled concretely — this is the shape that used to fail.
+            // Spelled with the concrete type.
             fn merge(&self, other: &A) -> i64 {
                 self.0 + other.0
             }
@@ -51,7 +43,7 @@ dual_mod! {
         where
             A: Vis,
         {
-            // The `Self` spelling of the very same trait must keep working next to it.
+            // The `Self` spelling must still work next to it.
             fn merge(&self, other: &Self) -> i64 {
                 self.0 + other.0
             }
@@ -78,9 +70,7 @@ fn impl_may_spell_the_concrete_self_type_where_the_trait_says_self() {
     });
 }
 
-// The same, on a GENERIC cycle member (`&G<T>` for a declared `&Self`) and next to an associated
-// const, so the rewrite is pinned where the self type carries arguments and where the body impl has
-// to prove the real trait's `impl` for itself.
+// The same on a generic member (`&G<T>` for a declared `&Self`), next to an associated const.
 dual_mod! {
     concrete_self_param_generic {
         #[decycle]
@@ -123,9 +113,7 @@ fn concrete_self_spelling_on_a_generic_member() {
 
 // ===== 2. …but a concrete type the TRAIT declares is NOT a `Self` position =====
 //
-// The rewrite is driven by the declaration precisely so this case survives: `feed` genuinely takes
-// an `&A`, whatever the impl's own self type is, and must be forwarded untouched (no terminator
-// cast, no re-spelling).
+// `feed` really takes an `&A`, whatever the impl's self type is, so it is forwarded unchanged.
 dual_mod! {
     concrete_decl_param {
         #[decycle]
@@ -165,11 +153,9 @@ fn a_concrete_parameter_the_trait_declares_is_left_alone() {
 
 // ===== 3. `Self::CONST` inside a cyclic method body =====
 //
-// The body runs inside `impl __DecycleBody for A`, and `A` implements the real trait in that same
-// scope. Declaring the associated CONST on `__DecycleBody` too made every `Self::K` ambiguous
-// (`E0034: multiple applicable items in scope`, one candidate named `__DecycleBody_<nonce>`), even
-// though the README lists associated consts as supported. Associated TYPES are still declared there
-// (they are unambiguous, and the projection resolver reads them) — `out`/`Self::Out` pins that.
+// The body runs in `impl __DecycleBody for A`, and `A` also implements the real trait there. So
+// the const must not also be declared on `__DecycleBody`, or `Self::K` is ambiguous (E0034).
+// Associated types are still declared there; `out` checks that.
 dual_mod! {
     assoc_const_body {
         #[decycle]
@@ -228,16 +214,13 @@ fn associated_const_resolves_inside_a_cyclic_body() {
 
 // ===== 4. The callback shapes the diagnostics recommend actually work =====
 //
-// A method generic whose bound mentions `Self` (`F: Fn(&Self)`) is rejected — see
-// `tests/ui/structural_method_generic_self_bound.rs` — and two of the engine's own error texts used
-// to recommend exactly that. They now point at `fn(&Self)` and `&dyn Fn(&Self)`; this pins that
-// both of those really do work, so the advice stays true.
+// A method generic whose bound mentions `Self` (`F: Fn(&Self)`) is rejected (see
+// `tests/ui/structural_method_generic_self_bound.rs`). The error text recommends `fn(&Self)` and
+// `&dyn Fn(&Self)` instead, so this checks that both work.
 //
-// Structural-only, deliberately: the same module under `#[decycle]` does not compile today (the
-// ranked engine's `Self`-substituted trait declaration loses the elided higher-ranked lifetime —
-// "expected `for<'a> fn(&'a _)`, found `fn(&'__dcl1 _)`"). That is a pre-existing ranked-engine
-// limitation, untouched here, and it is *why* these two shapes are what the structural engine's
-// diagnostics must recommend for itself rather than pointing at the other engine.
+// Structural only: the ranked engine does not compile this module. Its `Self`-substituted trait
+// loses the elided higher-ranked lifetime ("expected `for<'a> fn(&'a _)`, found
+// `fn(&'__dcl1 _)`").
 mod self_callbacks {
     #[decycle::decycle(structural)]
     pub mod structural {
@@ -274,8 +257,8 @@ mod self_callbacks {
     }
 }
 
-// The rejection keys on what a bound MENTIONS, so `where Self: Sized` — which *bounds* `Self`
-// rather than naming it in a bound, and is a very common method-level idiom — must keep working.
+// The rejection looks at what a bound mentions. `where Self: Sized` bounds `Self` itself, so it
+// must still work.
 dual_mod! {
     method_where_self_sized {
         #[decycle]
@@ -332,11 +315,10 @@ fn recommended_self_callback_shapes_work() {
 
 // ===== 5. A method attribute macro is expanded EXACTLY ONCE =====
 //
-// The structural engine spliced the user's attrs verbatim onto both the natural and the terminator
-// copy, so an attribute macro ran twice — contradicting `propagated_method_attrs`' contract and
-// breaking outright for any macro that emits a named item (`E0407`) or that lints on duplication
-// (`#[deprecated]` → two `useless_deprecated` errors). `attrcount::count_expansions` reports its own
-// compile-time expansion ordinal at run time, so this counts rather than merely compiles.
+// The structural engine must not put a method's attributes on both the natural and the
+// terminator copy. Running a macro twice breaks macros that emit a named item (E0407) or lint on
+// duplicates (`#[deprecated]`). `attrcount::count_expansions` reports its expansion ordinal at
+// run time, so the tests count expansions.
 
 use std::cell::RefCell;
 
@@ -353,8 +335,7 @@ fn drain_hits() -> Vec<(String, usize)> {
     HITS.with(|h| h.borrow_mut().drain(..).collect())
 }
 
-/// Each label is counted separately, so the three engines' modules cannot be written with
-/// `dual_mod!` (it would give both copies the same label).
+/// Not `dual_mod!`: each module needs its own label.
 mod attr_expansions {
     #[decycle::decycle(structural)]
     pub mod structural {
@@ -412,7 +393,7 @@ mod attr_expansions {
         }
     }
 
-    /// The same code with no decycle attribute at all — the reference count.
+    /// The same code without decycle, as a baseline.
     pub mod plain {
         pub trait Ev {
             fn ev(&self) -> i64;
@@ -439,8 +420,7 @@ fn structural_expands_a_method_attribute_macro_exactly_once() {
     use attr_expansions::structural::{Ev, A, B};
     let _ = drain_hits();
     assert_eq!(A(1, Box::new(B(2))).ev(), 3);
-    // One hit, and its ordinal is 1: the attribute was expanded once, full stop. Before the fix
-    // this was `[("structural", 1), ("structural", 2)]` — the natural copy and the terminator copy.
+    // One hit with ordinal 1: the attribute was expanded once.
     assert_eq!(drain_hits(), vec![("structural".to_string(), 1)]);
 }
 

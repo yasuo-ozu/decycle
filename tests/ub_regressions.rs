@@ -1,20 +1,9 @@
-//! Regression tests for the three unsoundness classes found in the 2026-08-04 audit.
+//! Regression tests for three unsoundness classes.
 //!
-//! All three are fixed; these pin them so a fix cannot silently regress.
+//! The first two tests use closures, so they hit the closure-key rejection and never reach a
+//! floor. `tests/scope_guard_pin.rs` covers the floor with named block-local types instead.
 //!
-//! | test | catches |
-//! |---|---|
-//! | `colliding_closure_key_never_dispatches_the_wrong_fn` | an unencodable (closure) re-entry key is refused |
-//! | `leftover_closure_entry_never_dispatches_the_wrong_fn` | same, reached via a leftover from a panicked descent |
-//! | `floor_crossing_preserves_fn_pointer_provenance` | miri only: provenance through the floor |
-//! | `dyn_fn_self_arg_keeps_a_valid_vtable`       | miri only: `&dyn Fn(&Self)` vtable validity |
-//!
-//! Note what the first two do **not** cover. Both instantiate with closures, so today they always
-//! take the `assert_key_encodable` rejection branch and never reach a floor, a registry lookup, or
-//! the scoping machinery. That machinery is pinned by `tests/scope_guard_pin.rs` instead, which
-//! uses named block-local types to build a colliding key the closure rejection does not filter.
-//!
-//! The last two are invisible natively — run them under miri:
+//! The last two fail only under miri:
 //!
 //! ```text
 //! cargo +nightly miri test --test ub_regressions
@@ -27,28 +16,19 @@ use decycle::decycle;
 use std::cell::{Cell, RefCell};
 
 // =================================================================================================
-// Class A (CRITICAL) — ranked re-entry registry: key collision + last-writer-wins registration.
+// Class A: ranked re-entry registry key collision.
 //
-// The registry key is `(type_name::<__Mk_..<..>>(), size+align fingerprint)`. Two closures written
-// in the same function share `type_name` *exactly* (both are `..::{{closure}}`, with no
-// disambiguator), so two same-size/same-align closures share a single registry slot.
-//
-// The register-before-descend prologue is spliced at the TOP of each inductive method body, so any
-// user code *later* in that body which starts another descent with the colliding instantiation
-// overwrites the slot before the floor reads it. The floor then transmutes and calls the other
-// closure's fn. This is reachable from entirely safe code at the DEFAULT `recurse_level`.
-//
-// Escalation (deliberately not a test — it aborts the harness): if the two colliding closures
-// capture a `usize` and a `&'static usize` respectively, the floor runs one body against the
-// other's environment, dereferencing an integer as a pointer — an observed SIGSEGV with no
-// `unsafe` anywhere in the user program.
+// The registry key is the marker's `type_name` plus a size+align fingerprint. Two closures in one
+// function have the same `type_name`, so two closures with the same layout would share one slot.
+// If the body starts a second descent with the other closure, the floor could call the wrong
+// closure, with no `unsafe` and at the default `recurse_level`. If one closure captures a `usize`
+// and the other a `&'static usize`, that segfaults, so that form is not a test.
 // =================================================================================================
 
 thread_local! {
     /// Re-entrancy guard so the nested descent runs exactly once.
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
-    /// A callback invoked from inside the cycle body — models a visitor/observer hook, which is
-    /// how a real program ends up starting a second descent from within the first.
+    /// A callback run from inside the cycle body. It starts a second descent during the first.
     static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
@@ -82,8 +62,7 @@ mod collide {
             if n == 0 {
                 f(0)
             } else {
-                // A callback that starts a second descent with a *different* closure of the same
-                // layout. This is what clobbers this frame's registry slot.
+                // Starts a second descent with another closure of the same layout.
                 crate::hook();
                 A.fold(f, n - 1) + 1
             }
@@ -91,24 +70,12 @@ mod collide {
     }
 }
 
-/// Class A, mechanism 1: a nested descent with a layout-colliding closure makes the floor call the
-/// wrong closure body. Default `recurse_level` (10); depth 30 crosses the floor.
-/// Run a descent that could dispatch to the WRONG closure, and accept only the two outcomes that
-/// are correct.
+/// Runs a descent that could call the wrong closure and accepts only correct outcomes: decycle
+/// refuses the input (today, because the key holds an anonymous type) or panics fail-closed, or
+/// it returns `expected`. Any other value means the wrong closure ran. So the tests keep their
+/// meaning if the closure rejection is ever relaxed.
 ///
-/// This is deliberately policy-agnostic, so it keeps its meaning if the current policy changes:
-///
-///   * decycle REFUSES the input up front (today's behaviour — the key contains an anonymous type
-///     and cannot be encoded uniquely), or
-///   * decycle runs it and produces `expected`.
-///
-/// It fails on the third outcome — running it and returning something else — which is exactly the
-/// silent wrong-closure dispatch. If the `{{closure}}` rejection is ever relaxed, these tests stop
-/// exercising the rejection branch and start exercising the correctness branch, with no edit
-/// needed; that is the point.
-///
-/// `expected` is chosen so the wrong answer names its culprit: each closure computes a value only
-/// it can produce, so a mismatch says which one actually ran.
+/// Each closure computes a value only it can produce, so a wrong value names the closure that ran.
 #[track_caller]
 fn assert_no_wrong_closure_dispatch<F>(what: &str, run: F, expected: usize, wrong: &str)
 where
@@ -145,8 +112,8 @@ where
 fn colliding_closure_key_never_dispatches_the_wrong_fn() {
     use collide::Fold;
     // `c_add` and `c_mul` share a `type_name` and a layout, so they map to one registry slot.
-    // The body's callback starts a nested descent with `c_mul` in the middle of `c_add`'s, which
-    // is what used to leave the floor pointing at the wrong one.
+    // The hook starts a descent with `c_mul` in the middle of the `c_add` descent. Depth 30
+    // crosses the default floor of 10.
     //
     // c_add: f(0) = 7, then 30 frames add 1  => 37
     // c_mul: f(0) = 100_000, then 30 frames  => 100_030
@@ -202,50 +169,24 @@ mod stale {
     }
 }
 
-/// Class A, mechanism 3: **STILL OPEN — needs a product decision, see below.**
+/// Class A, leftover entry: an entry left by a descent that hit the fail-closed panic must not be
+/// used by a later, unrelated call. The fail-closed check only tests that a key is present, not
+/// that it is correct.
 ///
-/// An entry left behind by a descent that already hit the documented fail-closed panic defeats
-/// that backstop on a *later*, unrelated call: the backstop only checks that a key is *present*,
-/// never that it is *correct*. No nesting and no `unsafe` — just a caught panic (a test harness
-/// or a `catch_unwind` boundary) followed by an ordinary call.
-///
-/// Mechanism 1 (the nested clobber, above) is fixed: shadowing a live entry is now rolled back
-/// when the registering frame exits. This one is NOT, and cannot be fixed the same way, because
-/// removing a registration when its frame exits would break two behaviors the suite documents as
-/// intended:
-///
-///   * `tests/bareparam_reentry.rs` — "unbounded once primed": an earlier call registers the
-///     floor that a later, separate call needs.
-///   * `tests/limitation.rs::rank_eater_panics_clean_and_isolated` — after the fail-closed panic,
-///     "a good input heals the bad one", which works *because* the panicked descent's entries
-///     survive.
-///
-/// The leftover is harmless when it is the right fn (that is the healing case) and harmful only
-/// when a colliding key makes it the wrong one. So the root cause here is the KEY, not the
-/// lifetime.
-///
-/// **The `{{closure}}` filter does not close this class** (2026-08-15 audit). `type_name` is not
-/// injective for *named* types either — two `struct S` declared in different blocks of one
-/// function both render `<crate>::<fn>::S`, and so do two semver-incompatible versions of one
-/// crate — while the fingerprint folds only size+align. `key_is_nameable` therefore waves such a
-/// key through, and because a *created* (as opposed to displaced) registration deliberately
-/// survives its scope, a persisted entry under a colliding key still dispatches the wrong fn.
-/// That was reproduced at the DEFAULT `recurse_level`, via the documented bare-param "prime once"
-/// shape, yielding both a wrong result and a SIGSEGV from safe code. A real fix needs a key that
-/// actually identifies a monomorphisation; the obvious candidates fail (`TypeId` needs `'static`;
-/// a per-monomorphization fn address can be merged by LLVM's identical-code folding), so the
-/// realistic options are verifying the entry on lookup, threading the re-entry fn down the rank
-/// chain as an argument, or option (b) below.
-///
-/// The choice is therefore: (a) keep prime-once/healing and accept this residual wrong-fn window,
-/// or (b) drop them, remove entries on frame exit, and take the fail-closed panic instead — safe,
-/// but a breaking behavior change for the bare-param pattern.
+/// Still open for named types. Entries outlive their frame on purpose: "prime once" in
+/// `tests/bareparam_reentry.rs` and "a good input heals the bad one" in
+/// `tests/limitation.rs::rank_eater_panics_clean_and_isolated` need that. So the flaw is the key.
+/// `type_name` plus size+align is not unique for named types either (two `struct S` in different
+/// blocks of one fn, or two versions of one crate). Such a key passes `key_is_nameable`, and a
+/// leftover entry under it can still call the wrong fn at the default `recurse_level`. `TypeId`
+/// needs `'static`, and LLVM can merge fn addresses, so neither is a usable key. The fix needs a
+/// choice: keep prime-once and healing, or remove entries on frame exit and take the fail-closed
+/// panic instead.
 #[test]
 fn leftover_closure_entry_never_dispatches_the_wrong_fn() {
     use stale::Fold;
-    // Same collision reached the other way: `c_mul`'s descent registers the shared slot and then
-    // hits the documented fail-closed panic, leaving its entry behind. A later, unrelated call
-    // with `c_add` must not pick it up.
+    // `c_mul`'s descent registers the shared slot, then hits the fail-closed panic and leaves its
+    // entry behind. A later call with `c_add` must not use it.
     //
     // c_add: f(0) = 7, then 5 frames add 1 => 12
     // c_mul: f(0) = 100_000, then 5 frames => 100_005
@@ -268,18 +209,11 @@ fn leftover_closure_entry_never_dispatches_the_wrong_fn() {
 }
 
 // =================================================================================================
-// Class B (HIGH) — every unbounded floor crossing is provenance-UB.
+// Class B: a floor crossing must keep the re-entry fn pointer's provenance.
 //
-// Generated code registers the re-entry fn as `#re::<..> as usize` (finalize.rs), the registry
-// stores a `usize` (lib.rs), and the floor does `transmute::<usize, #fa>(..)` and calls it. Casting
-// a function pointer through an integer strips provenance; calling the result is UB. It is NOT
-// relaxed by `-Zmiri-permissive-provenance`, which only covers `as` casts, not `transmute`.
-// rustc's own `function_casts_as_integer` lint flags the same pattern.
-//
-// Fix: store `*const ()` (or an opaque fn pointer) instead of `usize`, so provenance is carried
-// end to end. The registry is a `thread_local!`, so a raw pointer raises no `Send`/`Sync` issue.
-//
-// This is a minimal, miri-fast canary: depth 12 with the default floor of 10 crosses once.
+// The registry must store the re-entry fn as a pointer, not a `usize`. A fn pointer cast through
+// an integer and transmuted back has no provenance, and calling it is UB, even under
+// `-Zmiri-permissive-provenance`. Depth 12 with the default floor of 10 crosses the floor once.
 // =================================================================================================
 
 #[decycle]
@@ -320,10 +254,7 @@ mod floor {
     }
 }
 
-/// Class B: crossing the rank floor must not launder the re-entry fn pointer through an integer.
-///
-/// Passes natively; under miri this reports "pointer not dereferenceable: .. it has no provenance"
-/// at the first floor crossing.
+/// Under miri, a regression reports "pointer not dereferenceable: .. it has no provenance".
 #[test]
 fn floor_crossing_preserves_fn_pointer_provenance() {
     use floor::Ca;
@@ -331,24 +262,18 @@ fn floor_crossing_preserves_fn_pointer_provenance() {
 }
 
 // =================================================================================================
-// Class C (HIGH) — structural `&dyn Fn(&Self)` argument cast builds a wide pointer whose vtable
-// names a different trait.
+// Class C: a structural `&dyn Fn(&Self)` argument must not be transmuted.
 //
-// `dyn Fn(&A) -> i64` and `dyn Fn(&ATerm) -> i64` are *different* traits, so transmuting the trait
-// object keeps a vtable for the wrong one. The two are size-equal, so the `__DecycleSizeGuard`
-// size assertion structurally cannot catch it.
-//
-// Fix (verified miri-clean): do not pun the trait object. Re-wrap it in a fresh closure that casts
-// at call time, so the new trait object is built by coercion:
+// `dyn Fn(&A) -> i64` and `dyn Fn(&ATerm) -> i64` are different traits, so a transmuted trait
+// object keeps the wrong vtable. Both have the same size, so `__DecycleSizeGuard` cannot catch
+// it. The argument is wrapped in a new closure that casts at call time:
 //
 // ```text
 // let adapter = |t: &Term| f(cast::<Term, Natural>(t));
 // callee(&adapter)
 // ```
 //
-// The closure lives on the stack, so this costs no allocation. The plain `fn(&Self)` fn-pointer
-// cast in the same position is fine (ABI-compatible) and is intentionally exercised here too, to
-// pin that it stays fine.
+// The plain `fn(&Self)` pointer cast is ABI-compatible. It is tested too, to keep it that way.
 // =================================================================================================
 
 #[decycle(structural)]
@@ -384,15 +309,11 @@ mod dyn_arg {
     }
 }
 
-/// Class C: forwarding a `&dyn Fn(&Self)` argument into terminator space must not transmute the
-/// trait object.
-///
-/// Passes natively; under miri this reports "wrong trait in wide pointer vtable".
+/// Under miri, a regression reports "wrong trait in wide pointer vtable".
 #[test]
 fn dyn_fn_self_arg_keeps_a_valid_vtable() {
     use dyn_arg::Vis;
-    // The fn-pointer form is sound and must stay sound.
     assert_eq!(dyn_arg::A(3).apply(|x| x.0 * 2), 6);
-    // The `dyn` form is the defect.
+    // The `dyn` form needs the closure wrapper.
     assert_eq!(dyn_arg::B(5).apply_dyn(&|x| x.0 + 1), 6);
 }

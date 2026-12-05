@@ -1,14 +1,9 @@
-//! Runtime (non-UI) limitation tests: the ranked engine's documented *fail-closed* boundaries.
+//! Runtime limits of the ranked engine. The compile-time rejections are in `tests/ui/`.
 //!
-//! Some ranked cycles cannot be registered for unbounded re-entry (a generic method first reached
-//! past the floor, a bare-type-param cyclic bound, a heterogeneous side-bound cycle) or are run in
-//! bounded mode past their `recurse_level`. These are NOT compile errors — decycle fails CLOSED at
-//! the recursion floor with an actionable panic, and (critically) that panic must stay ISOLATED: it
-//! releases the thread-local registry borrow before unwinding, so every other cycle keeps working on
-//! the same thread and on fresh threads. Each test here drives one such boundary and asserts both the
-//! documented panic message and the no-poison property. The compile-time rejections live in
-//! `tests/ui/*.rs`; the structural engine has no runtime limitation of this kind (it is compile-time
-//! only), so every test here is ranked.
+//! Some cycles cannot register a re-entry fn, or run in bounded mode past `recurse_level`. They
+//! compile, and fail closed at the floor with a clear panic. The panic must not poison the
+//! registry: other cycles keep working on the same thread and on new threads. Each test checks
+//! the panic message and that nothing is poisoned.
 #![allow(dead_code)]
 
 use decycle::decycle;
@@ -21,8 +16,7 @@ fn panic_msg(e: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
-/// A plain working cycle used as the "unrelated cycle is unaffected" control after each fail-closed
-/// panic — any healthy unbounded cycle proves the registry wasn't poisoned.
+/// A healthy cycle. It still works after each fail-closed panic, so the registry is not poisoned.
 #[decycle(recurse_level = 1)]
 mod mutual_l1 {
     #[decycle]
@@ -72,17 +66,12 @@ impl Name for X {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Residual isolation: the documented not-registered panic (a generic method's first-descent
-// floor with no prior same-instantiation frame) must NOT poison the registry — the map is
-// thread-local and the lookup releases its borrow before panicking, so every other cycle keeps
-// working on the same thread and on fresh threads.
+// The not-registered panic must not poison the registry. The lookup releases its borrow before
+// it panics.
 //
-// `residual_trigger` below is no longer one of those floors: a cross edge to a generic method is
-// now registered from the prologue of the method that CAN name its instantiation (here the
-// caller's own `M`), so this cycle runs. It is kept as the positive control for that fix; the
-// still-fail-closed shape — a generic method reached from a NON-generic caller, whose type
-// argument is chosen inside the user's body and which therefore nothing in scope can name — is
-// `rankeater` below, and it is what drives the no-poison assertions now.
+// `residual_trigger` runs: the caller's own `M` names the generic method's instantiation, so the
+// cross edge is registered. `rankeater` below still fails closed: its generic method is reached
+// from a non-generic caller, so nothing in scope can name the type argument.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]
@@ -125,11 +114,9 @@ fn residual_panic_is_isolated() {
     use rankeater::TrA;
     use residual_trigger::Gn;
     assert_eq!(mutual_l1::A.ca(500), 500);
-    // A generic method reached across a cross edge from a caller that names its instantiation is
-    // registered now — this used to be a fail-closed floor.
+    // The caller names the instantiation, so this is registered.
     assert_eq!(residual_trigger::P.gn(X, 5), "X");
-    // The residual shape: `bg::<u8>` is reached from the NON-generic `a`, so no scope on the way
-    // down can spell its type argument and its floor still fails closed.
+    // `bg::<u8>` is reached from the non-generic `a`, so its floor fails closed.
     let e = std::panic::catch_unwind(|| rankeater::A0.a(5)).unwrap_err();
     assert!(
         panic_msg(e).contains("re-entry fn not registered"),
@@ -146,8 +133,8 @@ fn residual_panic_is_isolated() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Rank exhaustion: a generic sibling method (`bg`) first reached at the floor, with no prior
-// same-instantiation frame, panics cleanly and stays isolated.
+// A generic sibling method (`bg`) first reached at the floor, with no earlier frame of the same
+// instantiation, panics cleanly and stays isolated.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 3)]
@@ -210,10 +197,9 @@ fn rank_eater_panics_clean_and_isolated() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bare-type-param cyclic bound (impl<T: Cb> Ca for Wrap<T>): rule 1's `Self: Ca` obligation
-// is undischargeable inside the rank-rewritten frame, so registration is skipped there and
-// the source must still COMPILE in unbounded mode (it compiles in bounded mode). Calls that
-// stay off the floor work; a floor crossing is the clean isolated panic.
+// A cyclic bound on a bare type param (`impl<T: Cb> Ca for Wrap<T>`). The ranked frame cannot
+// prove `Self: Ca`, so it skips registration but must still compile. Calls that stay above the
+// floor work. A floor crossing gives the isolated panic.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]
@@ -278,9 +264,9 @@ fn bare_param_bound_compiles_and_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Heterogeneous side-bound cycle (`impl<T> Ca for A<T> where B<T>: Cb`): the registering impl's
-// bounds don't cover the sibling obligation at every instantiation, so a deep crossing fails
-// closed. A shallow, within-level call is exercised (positively) in `unbounded_reentry.rs`.
+// Each impl has a different side bound that names `Self` (`Self: Send` on `A`, `Self: Sync` on
+// `B`). The ranked engine does not carry these to the other impl, so a deep crossing fails
+// closed. Side bounds on `T` are carried and run past the floor (see `unbounded_reentry.rs`).
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 3)]
@@ -299,6 +285,7 @@ mod hetero_side_bounds {
     impl<T: Clone> Ca for A<T>
     where
         B<T>: Cb,
+        Self: Send,
     {
         fn ca(&self, n: usize) -> usize {
             if n == 0 {
@@ -311,6 +298,7 @@ mod hetero_side_bounds {
     impl<T: Default> Cb for B<T>
     where
         A<T>: Ca,
+        Self: Sync,
     {
         fn cb(&self, n: usize) -> usize {
             if n == 0 {
@@ -336,9 +324,8 @@ fn hetero_side_bounds_deep_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bounded mode (`support_infinite_cycle = false`): no re-entry registry at all, so a real call
-// past `recurse_level` hits the fixed-depth leaf's `unimplemented!("decycle: cycle limit
-// reached")` (README) — pinned here as an exact panic message, not just "it panics".
+// Bounded mode (`support_infinite_cycle = false`) has no registry. A call past `recurse_level`
+// hits the leaf's `unimplemented!("decycle: cycle limit reached")`.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 2, support_infinite_cycle = false)]

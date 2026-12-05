@@ -1,0 +1,17 @@
+error[E0283]: type annotations needed
+  --> tests/ui/module_absolute_bound_peeled.rs:13:82
+   |
+13 |         fn step(&self, n: u32) -> u32 { if n == 0 { 0 } else { B.step(n - 1) + C.step(n - 1) + 1 } }
+   |                                                                                  ^^^^
+   |
+note: multiple `impl`s satisfying `C: ranked_traits8909385c15d27adc::LoopRanked8909385c15d27adc<_>` found
+  --> tests/ui/module_absolute_bound_peeled.rs:7:1
+   |
+ 7 | #[decycle::decycle(module = crate::m)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `decycle::decycle` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: try using a fully qualified path to specify the expected types
+   |
+13 -         fn step(&self, n: u32) -> u32 { if n == 0 { 0 } else { B.step(n - 1) + C.step(n - 1) + 1 } }
+13 +         fn step(&self, n: u32) -> u32 { if n == 0 { 0 } else { B.step(n - 1) + <C as ranked_traits8909385c15d27adc::LoopRanked8909385c15d27adc<Rank8909385c15d27adc>>::step(&C, n - 1) + 1 } }
+   |

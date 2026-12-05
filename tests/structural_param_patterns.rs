@@ -1,7 +1,6 @@
-//! Regression: destructured (non-identifier) parameter patterns in a cyclic method — a tuple pattern
-//! `(x, y): (usize, usize)` and a struct pattern. The structural codegen renames such params to fresh
-//! idents (so they can be forwarded) and rebinds the original pattern at the top of the body. Run
-//! under BOTH algorithms.
+//! Destructured param patterns in a cyclic method: a tuple pattern `(x, y): (usize, usize)` and a
+//! struct pattern. Structural codegen renames such params to fresh idents to forward them, and
+//! rebinds the pattern at the top of the body. Runs under both engines.
 mod common;
 
 dual_mod! {

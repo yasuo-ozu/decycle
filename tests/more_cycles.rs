@@ -287,10 +287,9 @@ fn test_async_like_loop() {
     });
 }
 
-// ---- MULTIPLE participating traits with a cross-TRAIT cyclic edge on a single type ----
-// (Migrated from the former single-ADT `multi_trait_one_type_cross_edge.rs`: `Eval` reaches `Size`
-// and back on the same type. Two independent such types here so the module is not single-ADT; the
-// structural side exercises the `(type, trait)`-pair obligation graph.)
+// ---- several traits with a cross-trait cyclic edge on one type ----
+// `Eval` reaches `Size` and back on the same type. Two such types keep the module from being
+// single-ADT. The structural side uses the `(type, trait)`-pair obligation graph.
 dual_mod! {
     cross_trait_loops {
         #[decycle]
@@ -369,9 +368,9 @@ fn test_self_bound_cycle() {
     });
 }
 
-// ---- `unsafe trait`: both engines emit `unsafe impl` for the generated impls (ranked keeps it on
-// the delegating Final impl / drops it on the safe ranked-helper impls; structural mirrors it onto
-// the terminator + natural impls). The trait is unsafe to IMPLEMENT; its methods stay safe to CALL. ----
+// ---- `unsafe trait`: the generated impls of the trait are `unsafe impl` ----
+// Ranked keeps `unsafe` on the final delegating impl; structural puts it on the terminator and
+// natural impls. The trait is unsafe to implement, but its methods are safe to call.
 dual_mod! {
     unsafe_trait_loops {
         #[decycle]
@@ -408,11 +407,9 @@ fn test_unsafe_trait_cycle() {
     });
 }
 
-// ---- a cycle that crosses DISTINCT instantiations of the same generic type (`Wrap<u8> ↔ Wrap<u16>`).
-// Both engines must key these apart rather than conflate them by the head name `Wrap` — ranked via
-// per-instantiation registry keys, structural because codegen emits one terminator impl per impl
-// (each carrying its own `self_args`), even though the SCC graph is name-keyed. Genuinely needs
-// decycle: the mutual obligation overflows (`E0275`) in plain Rust. ----
+// ---- a cycle across different instantiations of one generic type (`Wrap<u8> ↔ Wrap<u16>`) ----
+// Both engines keep them apart, not merged by the head name `Wrap`: ranked by per-instantiation
+// registry keys, structural by one terminator impl per impl. Plain Rust overflows here (E0275).
 dual_mod! {
     cross_instantiation_loops {
         #[decycle]
@@ -446,4 +443,3 @@ fn test_cross_instantiation_cycle() {
         assert_eq!(Wrap(1u16).step(1500), 1500);
     });
 }
-

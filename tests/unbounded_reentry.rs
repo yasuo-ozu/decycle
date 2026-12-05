@@ -1,10 +1,5 @@
-//! Behavior tests for the **implemented** unbounded-reentry port (`docs/unbounded-reentry-plan.md`,
-//! plan §4): full-height re-entry fns, `type_name`-string keys, copy-out storage, idempotent
-//! bound-driven registration. Every test here (except the shallow regression guard) crashed,
-//! panicked, or failed to compile on the released v0.3.0 shim — each section header names the
-//! defect (D0–D7) it regresses. In particular: any width at any `recurse_level >= 1`, generic
-//! methods keyed per instantiation past the floor, phantom method generics (D6), and elided
-//! ref-returning methods (D7).
+//! Unbounded re-entry: cycles of any width at any `recurse_level >= 1`, generic methods keyed per
+//! instantiation past the floor, phantom method generics, and elided ref-returning methods.
 
 // The cycle's non-entry traits are only called through their ranked variants after expansion.
 #![allow(dead_code)]
@@ -12,7 +7,7 @@
 use decycle::decycle;
 
 // ---------------------------------------------------------------------------------------------
-// D0: any floor crossing at all. These are the crate's headline feature at default settings.
+// Crossing the floor at default settings.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle]
@@ -56,12 +51,9 @@ mod mutual_default {
 #[test]
 fn deep_recursion_default_level() {
     use mutual_default::Ca;
-    // Run on an explicitly sized thread. Each inductive frame now holds an 8-byte
-    // `__reentry::scope()` guard across its recursive call — the guard is what rolls back a
-    // nested descent's registrations, so it cannot be released any earlier. That costs roughly
-    // 12% more stack per frame (20_000 frames needed ~2.0 MiB before, ~2.25 MiB now), which
-    // straddles the 2 MiB default of a libtest thread. The depth under test is the point of the
-    // test, so size the thread rather than shrink the depth.
+    // Each frame holds a `__reentry::scope()` guard across its recursive call, so 20_000 frames
+    // need about 2.25 MiB of stack. That is more than the 2 MiB libtest default, and the depth
+    // is the point of the test, so use a bigger thread.
     std::thread::Builder::new()
         .stack_size(4 * 1024 * 1024)
         .spawn(|| assert_eq!(mutual_default::A.ca(20000), 20000))
@@ -115,9 +107,7 @@ fn deep_mutual_level3() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D1: registration is mid-descent, one-rank-below, set-once — a k-trait cycle needs
-// recurse_level >= k+1 even once D0 is fixed. The plan's full-height re-entry + bound-driven
-// idempotent registration makes any width work at any recurse_level >= 1.
+// Any cycle width works at any `recurse_level >= 1`.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]
@@ -252,9 +242,7 @@ fn wide_cycle_at_level_below_width() {
     assert_eq!(wide3_l3::A.ca(300), 300);
 }
 
-// README's headline claim is "for any cycle width, at any `recurse_level >= 1`" — the widest
-// margin between width and level (`wide3_l3` above pairs width 3 with level 3): a width-3
-// cycle at the SHALLOWEST possible level, driven well past the floor.
+// A width-3 cycle at the lowest level, driven well past the floor.
 #[decycle(recurse_level = 1)]
 mod wide3_l1 {
     #[decycle]
@@ -317,10 +305,8 @@ fn wide_cycle_at_level_1_unbounded() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D2: the released cell is keyed per (type, method index) and set-once, ignoring the method's
-// generic instantiation — past the floor, the first instantiation serves every other one. The
-// plan keys the registry per instantiation (`type_name` of a marker carrying the method
-// generics). Argument-inferable generics only (the phantom form is D6 — doesn't compile today).
+// Past the floor, each instantiation of a generic method has its own registry entry. Here the
+// generics are inferred from arguments. Phantom generics are tested below.
 // ---------------------------------------------------------------------------------------------
 
 pub trait Name: Copy {
@@ -415,14 +401,18 @@ mod fold_m {
 #[test]
 fn impl_trait_arg_multi_closure_past_floor() {
     use fold_m::Fold;
-    assert_eq!(fold_m::A.fold((|v| v + 7) as fn(usize) -> usize, 25), 25 + 7);
-    assert_eq!(fold_m::A.fold((|v| v + 1000) as fn(usize) -> usize, 25), 25 + 1000);
+    assert_eq!(
+        fold_m::A.fold((|v| v + 7) as fn(usize) -> usize, 25),
+        25 + 7
+    );
+    assert_eq!(
+        fold_m::A.fold((|v| v + 1000) as fn(usize) -> usize, 25),
+        25 + 1000
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
-// D3: the released shim hands out `&'static OnceLock` transmuted from Mutex<HashMap> entries —
-// concurrent first-touches can rehash the map under a live reference (latent UB). The plan's
-// registry copies the `usize` out under the lock, so concurrent deep recursion is sound.
+// Concurrent deep recursion is sound: the registry copies each entry out under its lock.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -450,8 +440,7 @@ fn concurrent_deep_recursion_sound() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Regression guard — passes on the RELEASED shim and must keep passing after the port:
-// recursion strictly shallower than recurse_level never reaches the floor.
+// Recursion shallower than `recurse_level` never reaches the floor.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -463,10 +452,9 @@ fn shallow_within_level_regression() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D6: a method generic appearing ONLY in a bound (phantom) — the released delegating impl
-// re-called the ranked method without a turbofish, so this failed E0283 at compile time.
-// Note: a phantom generic's floor is per-instantiation, so it needs recurse_level >= cycle
-// width (here 3 >= 2) for the instantiation's own frames to register before its floor.
+// A method generic used only in a bound (phantom). The generated code must re-call it with a
+// turbofish, or it fails with E0283. The floor is per instantiation, so `recurse_level` must be
+// at least the cycle width (here 3 >= 2).
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 3)]
@@ -511,10 +499,8 @@ fn phantom_method_generic_past_floor() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D7: an elided ref-returning method whose output elision resolves through the receiver —
-// the released floor built `fn(&Self, &str) -> &str` (fn-pointer types have no `self`
-// elision rule), failing E0106 at compile time. The port names the receiver lifetime and
-// binds the elided output to it.
+// An elided ref-returning method whose output lifetime comes from `&self`. fn-pointer types
+// have no `self` elision rule, so the re-entry fn names the receiver lifetime (else E0106).
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 3)]
@@ -566,26 +552,20 @@ fn elided_ref_return_past_floor() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Colliding `type_name`, different layouts: closures declared in one fn all stringify as the
-// same `{{closure}}`, so as desugared `impl Trait` method generics they would share a marker
-// key — the layout fingerprint in the registry key keeps a 1-byte and a 32-byte closure on
-// distinct entries, across threads and within one thread's nested descents.
+// Closures in one fn share a `type_name`, so they cannot form distinct registry keys. A key with
+// an anonymous type is rejected up front.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
 fn closure_instantiation_is_rejected_up_front() {
     use fold_m::Fold;
-    // Two closures in one function share `type_name` exactly, so they cannot be encoded as
-    // distinct registry keys. Distinct LAYOUTS used to keep them apart (the fingerprint folds
-    // size+align), but that is a property of the captures, not of the code: two closures with
-    // the same capture layout collide, and the floor would call the wrong one. The key is now
-    // rejected up front for any anonymous type, deterministically, rather than depending on
-    // whether a collision happens to occur.
+    // The size+align fingerprint does not help: closures with the same capture layout collide.
     let small: u8 = 7;
     let c_small = move |v: usize| v + small as usize;
     let got = std::panic::catch_unwind(move || fold_m::A.fold(c_small, 40));
     let msg = got.err().map(|e| {
-        e.downcast_ref::<String>().cloned()
+        e.downcast_ref::<String>()
+            .cloned()
             .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_default()
     });
@@ -597,9 +577,8 @@ fn closure_instantiation_is_rejected_up_front() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Review regressions (regression-diff lens): the re-entry fn must mirror the trait method's
-// `unsafety` and `abi` — a safe plain-Rust `__Re_*` registered for an `unsafe fn` method was
-// E0133, and for an `extern "C"` method an ABI-mismatched floor transmute (UB).
+// The re-entry fn copies the method's `unsafe` and ABI. Otherwise an `unsafe fn` method fails
+// with E0133, and an `extern "C"` method is called through the wrong ABI (UB).
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 1)]
@@ -650,12 +629,9 @@ fn unsafe_and_extern_c_methods_past_floor() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// F-C1: heterogeneous side-bounds cycle (regression vs v0.3.0). Naming a re-entry fn's `Self:
-// T` obligation resolves through the REAL, un-ranked impls — `impl<T: Clone> Ca for A<T> where
-// B<T>: Cb` needs `B<T>: Cb`, whose only impl needs `T: Default` — so every registering frame
-// would need the UNION of the whole cycle's non-cyclic side-bounds, which isn't in scope
-// anywhere. This must now COMPILE (it did on v0.3.0 and in bounded mode); a floor crossing
-// with no prior same-instantiation registration is the clean, isolated, actionable panic.
+// Each impl has a different side bound (`A<T>` needs `T: Clone`, `B<T>` needs `T: Default`),
+// and each registering frame needs both. Premises carried across traits give each impl the
+// other's bound, so this compiles and runs past the floor.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 3)]
@@ -704,10 +680,16 @@ fn hetero_side_bounds_shallow_works() {
     assert_eq!(hetero_side_bounds::B(2i32).cb(2), 2);
 }
 
+#[test]
+fn hetero_side_bounds_deep_works() {
+    use hetero_side_bounds::{Ca, Cb};
+    assert_eq!(hetero_side_bounds::A(1i32).ca(50), 50);
+    assert_eq!(hetero_side_bounds::B(2i32).cb(50), 50);
+}
+
 // ---------------------------------------------------------------------------------------------
-// F-M1: an unsized TARGET type (`impl Ca for str`) — `fingerprint_expr` used to fold
-// `size_of::<Self>()` unconditionally, which doesn't compile for `str`. Must compile and run
-// past the floor (the marker/alias/re-entry `S` params must also tolerate `?Sized`).
+// An unsized target type (`impl Ca for str`). The fingerprint must not use `size_of::<Self>()`,
+// and the marker, alias and re-entry `S` params must allow `?Sized`.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 2)]
@@ -750,15 +732,13 @@ mod unsized_target_m {
 #[test]
 fn unsized_target_past_floor() {
     use unsized_target_m::Ca;
-    // `cb`'s recursive call is `"x".ca(n - 1)` (len 1), not `self` — every base case past the
-    // first step is reached on "x", not the original receiver.
+    // `cb` recurses on "x" (len 1), not on `self`, so the base case sees "x".
     assert_eq!("hello".ca(200), 200 + 1);
 }
 
 // ---------------------------------------------------------------------------------------------
-// F-M2: a `?Sized` METHOD generic — the `__Mk`/`__Fp` marker/alias declared their non-`Self`
-// type params ident-only (implicit `Sized`), so a `V: ?Sized` method param failed E0277 merely
-// from being named in the marker, independent of any concrete instantiation.
+// A `?Sized` method generic. The `__Mk`/`__Fp` params must keep `?Sized`, or naming `V` in the
+// marker fails with E0277.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 2)]
@@ -808,13 +788,9 @@ fn unsized_method_param_past_floor() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A #[decycle] trait carrying an associated type: the CYCLE itself recurses only through
-// plain-`usize`-typed methods (the cross-edge call never touches `Self::Out`, which is the
-// known-unsupported shape — a cross-edge call whose RESULT is a sibling's associated type
-// can't normalize under a generic Rank, E0369/E0277). The `Self::Out`-returning method is
-// separate and is only ever called from OUTSIDE the module, at a concrete, already-resolved
-// `Self` — no generic Rank involved — which is unaffected and must keep working, driven past
-// the floor on the plain-typed side.
+// A trait with an associated type. The cycle recurses only through `usize` methods, because a
+// cross edge returning a sibling's associated type does not normalize under a generic rank
+// (E0369/E0277). `make` is called only from outside the module, at a concrete `Self`.
 // ---------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 2)]
@@ -864,11 +840,9 @@ mod assoc_carrying_m {
 #[test]
 fn assoc_carrying_trait_plain_recursion_past_floor_and_outside_assoc_call() {
     use assoc_carrying_m::Ca;
-    // Plain-typed recursion, driven well past the floor (the associated-type machinery
-    // costs noticeably more stack per frame than a plain cycle, so this stays well short of
-    // `deep_recursion_default_level`'s 20000 to avoid overflowing a test thread's stack).
+    // Associated types cost more stack per frame, so the depth is lower than 20000.
     assert_eq!(assoc_carrying_m::A.step(2000), 2000);
-    // The `Self::Out`-returning method, called from OUTSIDE the module.
+    // Called from outside the module.
     let out: usize = assoc_carrying_m::A.make();
     assert_eq!(out, 1);
 }

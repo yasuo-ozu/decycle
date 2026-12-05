@@ -1,4 +1,4 @@
-//! see document for [`decycle`](https://docs.rs/decycle) crate.
+//! The proc macros of the [`decycle`](https://docs.rs/decycle) crate. See its documentation.
 
 use decycle_impl::proc_macro_error::*;
 use proc_macro::{Span, TokenStream};
@@ -6,24 +6,24 @@ use syn::parse::{Parse, ParseStream};
 use syn::*;
 use template_quote::quote;
 
-use decycle_impl::process_module;
-use decycle_impl::process_module_structural;
 use decycle_impl::{check_trait, check_trait_structural};
+use decycle_impl::{process_module, process_module_at};
+use decycle_impl::{process_module_structural, process_module_structural_at};
 
 struct Args {
     decycle: Option<Path>,
     recurse_level: Option<usize>,
     support_infinite_cycle: Option<bool>,
     structural: bool,
-    /// First repeated keyword seen: the SECOND occurrence's span, plus the keyword name. A repeat
-    /// used to silently last-win; it is now rejected — but only AFTER the item is processed and
-    /// `set_dummy` holds a valid expansion, so the abort does not cascade (see `reject_duplicate`).
+    /// `module = path`, checked by `decycle_impl::module_path_error`.
+    module: Option<Path>,
+    /// The first repeated keyword: the span of its second occurrence, and its name. It is rejected
+    /// only after the item is processed (see `reject_duplicate`).
     duplicate: Option<(proc_macro2::Span, &'static str)>,
 }
 
 impl Args {
-    /// Record a repeated keyword (keeping the FIRST value, purely so parsing can finish — the
-    /// duplicate is rejected before any of it matters).
+    /// Records a repeated keyword. The first value is kept only so that parsing can finish.
     fn note_duplicate(&mut self, span: proc_macro2::Span, name: &'static str) {
         if self.duplicate.is_none() {
             self.duplicate = Some((span, name));
@@ -38,6 +38,7 @@ impl Parse for Args {
             recurse_level: None,
             support_infinite_cycle: None,
             structural: false,
+            module: None,
             duplicate: None,
         };
         syn::custom_keyword!(decycle);
@@ -47,6 +48,7 @@ impl Parse for Args {
         syn::custom_keyword!(recurse_level);
         syn::custom_keyword!(support_infinite_cycle);
         syn::custom_keyword!(structural);
+        syn::custom_keyword!(module);
         while !input.is_empty() {
             let lookahead = input.lookahead1();
             if lookahead.peek(structural) {
@@ -85,6 +87,15 @@ impl Parse for Args {
                     "`alter_macro_name` was an option of `#[decycle]` on a trait, which was removed in 0.6";
                     help = "nothing replaces it: `#[decycle] use` the trait by its own name"
                 )
+            } else if lookahead.peek(module) {
+                let kw: module = input.parse()?;
+                input.parse::<Token![=]>()?;
+                let value = input.parse()?;
+                if args.module.is_some() {
+                    args.note_duplicate(kw.span, "module");
+                } else {
+                    args.module = Some(value);
+                }
             } else if lookahead.peek(recurse_level) {
                 let kw: recurse_level = input.parse()?;
                 input.parse::<Token![=]>()?;
@@ -106,7 +117,7 @@ impl Parse for Args {
             } else {
                 abort!(
                     input.span(),
-                    "keyword arguments should be one of 'decycle', 'recurse_level', 'support_infinite_cycle', 'structural'"
+                    "keyword arguments should be one of 'decycle', 'module', 'recurse_level', 'support_infinite_cycle', 'structural'"
                 )
             }
             if input.parse::<Token![,]>().is_err() {
@@ -117,50 +128,43 @@ impl Parse for Args {
     }
 }
 
-/// Reject the first repeated keyword argument, pointing at its SECOND occurrence.
-///
-/// Called only after `set_dummy` holds the processed item, so the abort emits exactly one error —
-/// the same no-cascade ordering the unsupported-argument rejections already follow.
+/// Rejects the first repeated keyword argument, at its second occurrence. Called only after
+/// `set_dummy` holds the processed item, so the abort gives exactly one error.
 fn reject_duplicate(args: &Args) {
     if let Some((span, name)) = &args.duplicate {
         abort!(span, "duplicate argument '{}'", name);
     }
 }
 
-/// The span of a still-pending `#[decycle]` attribute on the item itself — the shape left behind
-/// when `#[decycle]` is written TWICE on one item: attribute macros expand outermost-first, so the
-/// outer invocation sees the inner attribute verbatim in the item's `attrs`. Letting it through
-/// used to fail incomprehensibly later (the inner expansion trips over the outer's generated
-/// paths on a module, and redefines names on a trait — E0252 with an unusable rustc suggestion).
+/// The span of a `#[decycle]` attribute still on the item itself, when `#[decycle]` is written
+/// twice. Attribute macros expand outermost first, so the outer one sees the inner one in `attrs`.
+/// Caught here because the inner expansion would fail later with confusing errors.
 ///
-/// Matches the same spellings `decycle_impl::is_decycle_attribute` accepts on inner items: bare
-/// `#[decycle]`, or two-segment `#[<crate>::decycle]` where `<crate>` is `decycle` or the leading
-/// segment of the `decycle = …` path argument.
+/// Matched like a marker on an inner item (`decycle_impl::names_decycle_attribute`): bare
+/// `#[decycle]`, or `#[<crate>::decycle]` where `<crate>` is `decycle` or the first segment of the
+/// `decycle = …` argument.
 fn pending_decycle_attr(attrs: &[Attribute], decycle_path: &Path) -> Option<proc_macro2::Span> {
-    let decycle_crate = decycle_path.segments.first().map(|seg| &seg.ident);
-    attrs.iter().find_map(|attr| {
-        let path = attr.path();
-        let matched = path.is_ident("decycle")
-            || (path.segments.len() == 2
-                && (path.segments[0].ident == "decycle"
-                    || Some(&path.segments[0].ident) == decycle_crate)
-                && path.segments[1].ident == "decycle");
-        matched.then(|| syn::spanned::Spanned::span(attr))
-    })
+    // A parsed path has a first segment; without one only `decycle` names the crate.
+    let decycle = Ident::new("decycle", proc_macro2::Span::call_site());
+    let decycle_crate = decycle_path
+        .segments
+        .first()
+        .map_or(&decycle, |seg| &seg.ident);
+    attrs
+        .iter()
+        .find(|attr| decycle_impl::names_decycle_attribute(attr, Some(decycle_crate)))
+        .map(syn::spanned::Spanned::span)
 }
 
-/// Is `attr` a `#[decycle]` marker, in either spelling: bare, or two-segment `<x>::decycle`? The
-/// args are not known where this is used, so `<x>` is not tied to one crate name.
+/// Whether `attr` is a `#[decycle]` marker, bare or `<x>::decycle`. The args are not parsed yet
+/// where this is used, so `<x>` may be any crate name.
 fn names_decycle(attr: &Attribute) -> bool {
-    let path = attr.path();
-    path.is_ident("decycle") || (path.segments.len() == 2 && path.segments[1].ident == "decycle")
+    decycle_impl::names_decycle_attribute(attr, None)
 }
 
-/// Drop the `#[decycle]` markers from the direct items of `module`, for the dummy set before the
-/// arguments are parsed.
-///
-/// Without it, an abort while parsing the arguments leaves the markers in the dummy, where each
-/// one adds a "cannot find attribute `decycle`" error to the one the user needs to see.
+/// Removes the `#[decycle]` markers from the direct items of `module`, for the dummy set before the
+/// arguments are parsed. Otherwise an abort while parsing them would leave the markers in the
+/// dummy, each adding a "cannot find attribute `decycle`" error.
 fn strip_inner_decycle_attrs(module: &mut ItemMod) {
     if let Some((_, items)) = module.content.as_mut() {
         for item in items {
@@ -190,22 +194,22 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
         _ => input.clone().into(),
     });
     let args = parse_macro_input!(attr as Args);
-    let decycle_path = args.decycle.clone().unwrap_or_else(|| parse_quote!(::decycle));
+    let decycle_path = args
+        .decycle
+        .clone()
+        .unwrap_or_else(|| parse_quote!(::decycle));
 
     if let Some(module) = module {
-        // Applied twice? Abort here, where it can still be said plainly. The dummy is the raw
-        // input, whose remaining `#[decycle]` will expand the original module cleanly — so this
-        // stays a single error.
+        // Applied twice. The dummy is the raw input, whose remaining `#[decycle]` expands the
+        // module, so this stays a single error.
         if let Some(span) = pending_decycle_attr(&module.attrs, &decycle_path) {
             abort!(span, "#[decycle] is already applied to this module")
         }
-        // Fail closed up front, for BOTH engines, on an empty `#[decycle]` module: a bodyless
-        // `mod m;` or an empty `mod m {}` has nothing to expand.
+        // Both engines reject `mod m;` and `mod m {}`: there is nothing to expand.
         if module
             .content
             .as_ref()
-            // `map_or(true, …)`, not `is_none_or`: the latter is stable only since 1.82 and
-            // this crate's MSRV is 1.71.
+            // Not `is_none_or`: it needs Rust 1.82, and the MSRV is 1.71.
             .map_or(true, |(_, items)| items.is_empty())
         {
             abort!(
@@ -213,15 +217,28 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                 "#[decycle] requires an inline module with at least one item"
             )
         }
+        // An invalid `module = path` is reported after the module is expanded without it. Then the
+        // dummy is a valid expansion and the error stays alone (the raw module would add an
+        // `E0275` per cyclic bound).
+        let module_path_error = args
+            .module
+            .as_ref()
+            .and_then(|path| decycle_impl::module_path_error(path, &module.ident));
+        let module_path = args.module.as_ref().filter(|_| module_path_error.is_none());
         let ret = if args.structural {
-            // The structural unroll has no rank floor, so the depth/infinite knobs don't apply.
+            // The structural engine has no ranks, so these options do not apply.
             if args.recurse_level.is_some() || args.support_infinite_cycle.is_some() {
                 abort!(
                     Span::call_site(),
                     "recurse_level / support_infinite_cycle are not supported with `structural`"
                 )
             }
-            process_module_structural(module, &decycle_path)
+            match module_path {
+                Some(module_path) => {
+                    process_module_structural_at(module, module_path, &decycle_path)
+                }
+                None => process_module_structural(module, &decycle_path),
+            }
         } else {
             let recurse_level = args.recurse_level.unwrap_or(10);
             if recurse_level == 0 {
@@ -232,11 +249,25 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                 )
             }
             let support_infinite_cycle = args.support_infinite_cycle.unwrap_or(true);
-            process_module(module, &decycle_path, recurse_level, support_infinite_cycle)
+            match module_path {
+                Some(module_path) => process_module_at(
+                    module,
+                    module_path,
+                    &decycle_path,
+                    recurse_level,
+                    support_infinite_cycle,
+                ),
+                None => {
+                    process_module(module, &decycle_path, recurse_level, support_infinite_cycle)
+                }
+            }
         };
-        // Process FIRST so the dummy fallback is the (valid) expanded module, THEN reject unsupported
-        // args — matching the original ordering so an unsupported-arg abort doesn't cascade.
+        // Process first, so the dummy is the valid expanded module. Then reject bad arguments:
+        // their abort does not cascade.
         set_dummy(quote!(#ret));
+        if let Some(err) = module_path_error {
+            abort!(err.at, "{}", err.message; help = "{}", err.help)
+        }
         reject_duplicate(&args);
         ret.into()
     } else if let Ok(item_trait) = parse::<ItemTrait>(input.clone()) {
@@ -251,6 +282,8 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
             Some("recurse_level")
         } else if args.support_infinite_cycle.is_some() {
             Some("support_infinite_cycle")
+        } else if args.module.is_some() {
+            Some("module")
         } else {
             None
         };
@@ -262,9 +295,9 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
             )
         }
         reject_duplicate(&args);
-        // A trait outside a `#[decycle] mod` is announced, so that a `#[decycle] use` (in this crate
-        // or another) can carry it into a module. The std prelude names (`Option`, `String`,
-        // `Clone`, ..) stay accepted, as they were before the trait was announced.
+        // A trait outside a `#[decycle] mod` is announced, so that a `#[decycle] use` in any crate
+        // can bring it into a module. `allow_std_prelude` keeps std prelude names (`Option`,
+        // `Clone`, ..) working.
         let item = proc_macro2::TokenStream::from(input);
         quote! {
             #[#decycle_path::announce::announce(announce = #decycle_path::announce, allow_std_prelude = true)]
@@ -302,17 +335,15 @@ pub fn __finalize(input: TokenStream) -> TokenStream {
     decycle_impl::finalize::finalize(args).into()
 }
 
-/// The implementation of `decycle::check`: validates a trait at its definition (see the docs of
-/// `decycle::check`). `#[announce(.., decycle::check)]` calls it once, with the attribute query, and
-/// `announce::check::checker` answers the query and runs the check, with the arguments (none, or
-/// `structural`), on the trait as written there (`#[cfg]` inside it is not evaluated yet). It cannot
-/// be called by hand.
+/// `#[announce(.., decycle::check)]` calls this once, through `announce::check::checker`, with the
+/// arguments (none, or `structural`). It sees the trait as written: `#[cfg]` inside it is not
+/// evaluated yet. It cannot be called by hand.
 #[proc_macro_error]
 #[proc_macro]
 pub fn check(input: TokenStream) -> TokenStream {
     let input: proc_macro2::TokenStream = input.into();
-    // An `abort!` in the check must not lose announce's query: with the query as the dummy, the
-    // item and its trampoline are still emitted, next to the errors.
+    // With announce's query answered as the dummy, an `abort!` in the check still emits the item
+    // and its trampoline next to the error.
     if let Ok(query) = parse2::<announce::format::Input>(input.clone()) {
         set_dummy(query.answer(&[]));
     }
@@ -328,8 +359,7 @@ pub fn check(input: TokenStream) -> TokenStream {
                 Ok(proc_macro2::TokenStream::new())
             }
             other => Err(Error::new(
-                // The first token of the item (a single token, so that the position does not depend
-                // on whether the compiler can join spans).
+                // The item's first token: one token, so the position does not need span joining.
                 template_quote::ToTokens::to_token_stream(other)
                     .into_iter()
                     .next()
@@ -341,17 +371,19 @@ pub fn check(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// The arguments of `decycle::check(..)`: nothing (the rules of the default ranked engine), or
-/// `structural` (the rules of `#[decycle(structural)]`). Returns whether it was `structural`.
+/// Parses the arguments of `decycle::check(..)`: none (the ranked engine's rules) or `structural`.
+/// Returns whether it was `structural`.
 fn parse_check_args(args: &proc_macro2::TokenStream) -> Result<bool> {
     if args.is_empty() {
         return Ok(false);
     }
     syn::custom_keyword!(structural);
-    syn::parse2::<structural>(args.clone()).map(|_| true).map_err(|e| {
-        Error::new(
+    syn::parse2::<structural>(args.clone())
+        .map(|_| true)
+        .map_err(|e| {
+            Error::new(
             e.span(),
             "`decycle::check` takes no argument, or `structural` (`decycle::check(structural)`)",
         )
-    })
+        })
 }

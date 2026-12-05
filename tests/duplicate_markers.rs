@@ -1,7 +1,6 @@
-//! A `#[decycle]` marker is a flag: an item marked twice (as a macro that marks the items it emits
-//! can leave one the user marked already) is marked once, in both engines. The ranked engine used to
-//! take only the first marker and re-emit the second, which then failed as an unknown attribute
-//! (or, with `decycle` imported into the module, announced the trait).
+//! A `#[decycle]` marker is a flag. An item marked twice (a macro that marks the items it emits
+//! may mark one the user already marked) is marked once, in both engines. A re-emitted second
+//! marker would fail as an unknown attribute.
 
 mod ext {
     // Announced, so that the ranked engine can carry it into a module through `#[decycle] use`.

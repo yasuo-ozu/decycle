@@ -1,14 +1,11 @@
-//! A cycle that travels through a container which IMPLEMENTS the cyclic trait itself.
+//! A cycle through a container that implements the cyclic trait itself.
 //!
-//! `Expr: Tr` is stated as `Wrap<Stmt>: Tr`, and `Wrap` carries a blanket `impl<T: Tr> Tr for
-//! Wrap<T>`, so the obligation walks `Expr -> Wrap<Stmt> -> Stmt -> Wrap<Expr> -> Expr` and
-//! overflows (E0275: "required for `Wrap<Stmt>` to implement `Tr`") without decycle. The structural
-//! engine breaks it, and this file pins that it does — it compiles and it runs.
+//! `Expr: Tr` is stated as `Wrap<Stmt>: Tr`, and `Wrap` has a blanket `impl<T: Tr> Tr for
+//! Wrap<T>`. So the obligation walks `Expr -> Wrap<Stmt> -> Stmt -> Wrap<Expr> -> Expr` and
+//! overflows (E0275) without decycle. The structural engine breaks it, so this compiles and runs.
 //!
-//! It is the working program behind `decycle-impl/tests/analysis_regressions.rs`, whose obligation
-//! graph used to come back ACYCLIC for exactly this module: `Wrap` is a participant in its own
-//! right, and a bound whose head was a participant swallowed the nested `Stmt`/`Expr` endpoints —
-//! so `cyclic_subgraph` had nothing to hand an engine and the graph-fed run emitted no terminators.
+//! It is the program behind the obligation-graph unit tests (`decycle-impl/src/analysis`). `Wrap`
+//! is a participant itself, and its bound must keep the nested `Stmt`/`Expr` endpoints.
 
 #[decycle::decycle(structural)]
 mod structural {
@@ -57,10 +54,9 @@ mod structural {
     }
 }
 
-// NOTE: only the STRUCTURAL engine is exercised here. The same module under the default ranked
-// engine still overflows (`Wrap<Expr>: TrRanked<()>`): the blanket `impl<T: Tr> Tr for Wrap<T>` is
-// not itself rank-lowered, so the rank chain runs through an un-lowered link. That is a pre-existing
-// ranked-engine limitation, unrelated to the obligation graph this file backs, and left as is.
+// Only the structural engine is tested here. Under the ranked engine the same module overflows
+// (`Wrap<Expr>: TrRanked<()>`): the blanket `impl<T: Tr> Tr for Wrap<T>` is not rank-lowered, so
+// the rank chain runs through a link that is not lowered.
 
 macro_rules! check {
     ($m:ident) => {{

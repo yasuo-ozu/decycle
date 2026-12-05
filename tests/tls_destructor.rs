@@ -1,20 +1,14 @@
-//! Pins the thread-local-destructor tolerance of the re-entry registry.
+//! Pins that the re-entry registry tolerates thread-local destructors.
 //!
-//! The registry is a `thread_local!`, so a decycled call made from *another* thread-local's `Drop`
-//! can run after the registry has already been torn down for that thread. `LocalKey::with` panics
-//! with `AccessError` in that window, and a panic escaping a TLS destructor **aborts the process**
-//! — no unwinding, no test failure, just a dead test binary. Every registry access therefore uses
-//! `try_with` and degrades to the ordinary fail-closed panic instead (`lib.rs`, `register` /
-//! `lookup` / `Registration::drop`).
+//! The registry is a `thread_local!`. A decycled call from another thread-local's `Drop` can run
+//! after the registry is gone for that thread. `LocalKey::with` panics then, and a panic out of a
+//! TLS destructor aborts the process. So every registry access (`register`, `lookup`,
+//! `Registration::drop`) uses `try_with` and falls back to the normal fail-closed panic.
 //!
-//! That fix shipped with no test at all: flipping any `try_with` back to `with` went unnoticed by
-//! the whole suite. This test covers it.
-//!
-//! Destructor ordering is the thing that makes the window reachable. Destructors run in reverse
-//! order of *initialisation*, so the thread below touches `BOMB` first and makes its decycled call
-//! second — leaving the registry to be destroyed first, and `BOMB::drop` to run against a dead one.
-//! Ordering is not a language guarantee, so the test accepts either outcome: what it actually
-//! asserts is that the destructor completed and the process survived.
+//! Destructors run in reverse order of initialization. The thread below touches `BOMB` first and
+//! makes its decycled call second, so the registry is destroyed first. This order is not
+//! guaranteed, so the test accepts either outcome. It checks that the destructor finished and
+//! the process survived.
 
 use decycle::decycle;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,8 +60,7 @@ struct Bomb;
 
 impl Drop for Bomb {
     fn drop(&mut self) {
-        // A depth of 30 is past the default `recurse_level = 10`, so this reaches the floor and
-        // performs a real registry lookup rather than staying inside the inductive ranks.
+        // Depth 30 is past the default `recurse_level = 10`, so this does a real registry lookup.
         let r = std::panic::catch_unwind(|| {
             use m::Ev;
             m::A.ev(30)
@@ -102,15 +95,13 @@ fn decycled_call_from_a_tls_destructor_does_not_abort() {
     });
     h.join().expect("worker thread panicked");
 
-    // Reaching this line at all is most of the point: had the destructor's panic escaped, the
-    // process would have aborted and this binary would never report a result.
+    // Reaching this line is most of the point: an escaped destructor panic aborts the process.
     let outcome = OUTCOME.load(Ordering::SeqCst);
     let msg = MESSAGE.lock().unwrap().clone();
     assert_ne!(outcome, 0, "the thread-local destructor never ran");
 
-    // With the observed ordering the registry is already gone, so the call fails closed. That it
-    // fails with *decycle's* message is the actual pin: `with` in place of `try_with` would
-    // surface std's `AccessError` from inside the destructor instead.
+    // The registry is already gone, so the call fails closed. It must fail with decycle's
+    // message: `with` instead of `try_with` would give std's `AccessError`.
     if outcome == 2 {
         assert!(
             msg.contains("decycle: re-entry fn not registered"),

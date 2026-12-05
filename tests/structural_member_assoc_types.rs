@@ -1,10 +1,9 @@
 //! In a structural body, another member's associated type is the one its impl defines.
 //!
 //! The engine keeps a bare cyclic bound (`Stmt<S>: Tr<A>`) as a where-clause on the impl that runs
-//! the body, and a where-clause hides the member's impl: `<Stmt<S> as Tr<A>>::Error` was an opaque
-//! projection there, so a body needing it to equal its own error failed (`E0277`, "`?` couldn't
-//! convert the error"). The kept bound now states the member's associated types
-//! (`Stmt<S>: Tr<A, Error = ..>`), as callers had to write by hand.
+//! the body. A where-clause hides the member's impl, so the kept bound states the member's
+//! associated types (`Stmt<S>: Tr<A, Error = ..>`). Without them, `<Stmt<S> as Tr<A>>::Error` is
+//! opaque in the body, and `?` cannot convert it (`E0277`).
 #![allow(dead_code)]
 
 use decycle::decycle;
@@ -38,7 +37,7 @@ impl Tr<char> for Leaf {
 }
 
 /// Each member's error is the leaf's, and each body converts the other member's error into its own
-/// with `?`. The calls use the bare trait name and method syntax alike.
+/// with `?`. The calls use both the bare trait name and method syntax.
 #[decycle(structural)]
 pub mod issue {
     use super::Leaf;
@@ -126,7 +125,7 @@ pub mod renamed {
     }
 }
 
-/// The binding written by hand, the workaround callers used: it is kept as written, not doubled.
+/// A binding written by hand is kept as written, not added twice.
 #[decycle(structural)]
 pub mod hand_written {
     use super::Leaf;

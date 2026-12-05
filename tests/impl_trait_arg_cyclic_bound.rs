@@ -1,24 +1,18 @@
-//! Input-position `impl Trait` in `#[decycle]` trait methods, desugared to method generics on
-//! the ranked traits. The headline case here is an `impl Trait` argument whose bound names a
-//! *cyclic* (`#[decycle]`) trait defined in the same module — e.g. `fn sink(&self, other: impl
-//! Feed, ..)` where `Feed` is decycled. That used to fail (E0276 "impl has stricter requirements
-//! than trait" + E0277 `ImplTrait0: Feed` unsatisfied): the desugared method-generic bound was
-//! rank-lowered to `FeedRanked<Rank>` in the inductive impl but kept public on the ranked trait
-//! definition, and the argument (a value from outside the cycle) can satisfy neither a
-//! rank-indexed bound (the same value is threaded through every rank) nor the public trait once
-//! the `shadowing_module` dummy shadows the bare name. It now keeps the PUBLIC-trait bound
-//! consistently across the ranked trait definition, the inductive impls, the leaf impls, and the
-//! re-entry fn.
+//! Argument-position `impl Trait` in `#[decycle]` trait methods, desugared to method generics on
+//! the ranked traits. The main case is an `impl Trait` argument bounded by a cyclic trait of the
+//! same module, as in `fn sink(&self, other: impl Feed, ..)`. The argument comes from outside the
+//! cycle, so it cannot meet a rank-indexed bound. So the bound stays on the public trait in the
+//! ranked trait, the inductive and leaf impls, and the re-entry fn (else E0276 and E0277).
 //!
-//! Non-cyclic `impl Trait` bounds (`impl Fn(..)`, HRTB, multiple params, bounded mode) already
-//! worked; the guards here keep them working.
+//! Non-cyclic `impl Trait` bounds (`impl Fn(..)`, HRTB, several params, bounded mode) are
+//! covered too.
 
 #![allow(dead_code)]
 use decycle::decycle;
 
 // -------------------------------------------------------------------------------------------
-// Headline: `impl CyclicTrait` argument, unbounded mode, driven PAST the floor (exercises the
-// leaf + full-height re-entry paths, which carry the desugared method generic too).
+// An `impl CyclicTrait` argument, driven past the floor. The leaf and re-entry paths carry the
+// desugared method generic too.
 // -------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 3)]
@@ -93,8 +87,7 @@ fn impl_cyclic_trait_arg_past_floor() {
 }
 
 // -------------------------------------------------------------------------------------------
-// `impl CyclicTrait` where the cyclic trait is GENERIC (`impl Feed<u8>`): the bound's own
-// type argument must survive qualification untouched.
+// A generic cyclic trait (`impl Feed<u8>`): the bound's own type argument must stay as written.
 // -------------------------------------------------------------------------------------------
 
 #[decycle(recurse_level = 2)]
@@ -157,15 +150,18 @@ mod generic_cyclic_bound_m {
 fn impl_generic_cyclic_trait_arg_past_floor() {
     use generic_cyclic_bound_m::Sink as _;
     // 15 "+1" on unwind, then other (B).feed(1) = 1 + 1 = 2.
-    assert_eq!(generic_cyclic_bound_m::A.sink(generic_cyclic_bound_m::B, 15), 17);
+    assert_eq!(
+        generic_cyclic_bound_m::A.sink(generic_cyclic_bound_m::B, 15),
+        17
+    );
 }
 
 // -------------------------------------------------------------------------------------------
-// Regression guards: non-cyclic `impl Trait` bounds keep working.
+// Non-cyclic `impl Trait` bounds.
 // -------------------------------------------------------------------------------------------
 
-// Bounded mode (`support_infinite_cycle = false`): no runtime machinery, `impl Fn` still
-// desugars to a method generic and delegates within the limit.
+// Bounded mode (`support_infinite_cycle = false`): `impl Fn` still desugars to a method generic
+// and delegates within the limit.
 #[decycle(recurse_level = 8, support_infinite_cycle = false)]
 mod bounded_m {
     #[decycle]

@@ -1,0 +1,199 @@
+//! How a `#[decycle]` module names its own items, as both engines and `crate::analysis` read it.
+//!
+//! A cycle participant (a routed trait, or a type implementing one) is named by its bare name or
+//! its no-op `self::` form. Any other path (`crate::m::Term`, `super::Term`, `::Term`) names the
+//! item itself. That is the opt-out: such a path takes no part in the cycle.
+
+use std::collections::HashSet;
+use syn::visit::Visit;
+use syn::{
+    Generics, Ident, ItemTrait, Path, PathArguments, PredicateType, TraitBound, TraitItem,
+    TraitItemFn, Type, TypeParamBound, TypePath, UseGlob, UseTree, WherePredicate,
+};
+
+/// Strip a leading `self` segment (`self::Trait::method` -> `Trait::method`), so a
+/// `self::`-qualified name reads like the bare name. A leading `self` is always a no-op prefix.
+pub(crate) fn strip_leading_self(path: &mut Path) {
+    if path.leading_colon.is_none()
+        && path.segments.len() > 1
+        && path.segments[0].ident == "self"
+        && matches!(path.segments[0].arguments, PathArguments::None)
+    {
+        path.segments = path.segments.iter().skip(1).cloned().collect();
+    }
+}
+
+/// The ident `path` names a cycle participant by: its bare name (`Tr`) or `self::Tr`. Any other
+/// path (`crate::m::Tr`, `super::Term`, `::Tr`) is the opt-out and gives `None`.
+pub(crate) fn bare_ident(path: &Path) -> Option<&Ident> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
+    let mut segments = path.segments.iter();
+    let first = segments.next()?;
+    match (segments.next(), segments.next()) {
+        (None, _) => Some(&first.ident),
+        (Some(second), None)
+            if first.ident == "self" && matches!(first.arguments, PathArguments::None) =>
+        {
+            Some(&second.ident)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `bound` is a trait bound naming one of `routed` by its bare name.
+pub(crate) fn is_routed_bound(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
+    let TypeParamBound::Trait(TraitBound { path, .. }) = bound else {
+        return false;
+    };
+    bare_ident(path).is_some_and(|ident| routed.contains(ident))
+}
+
+/// The head ident of a type, only when it is spelled as a module-local item: a bare name or its
+/// `self::` form. `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
+///
+/// Use it to compare a head against the module's own idents. The last segment would confuse
+/// `crate::other::B` with the local `B`.
+pub(crate) fn local_type_head_ident(ty: &Type) -> Option<Ident> {
+    match ty {
+        Type::Path(TypePath { qself: None, path }) => bare_ident(path).cloned(),
+        _ => None,
+    }
+}
+
+/// Whether `path` names one of `names` as a module-local item (bare or `self::`).
+pub(crate) fn path_names_local_ident(path: &Path, names: &HashSet<Ident>) -> bool {
+    bare_ident(path).is_some_and(|ident| names.contains(ident))
+}
+
+/// Collects every path naming a participant (`is_participant`) by its bare name, outermost first.
+/// Arguments of every path are visited too, so a member inside a foreign wrapper
+/// (`crate::other::Wrap<Stmt>`) or inside another member (`Stmt<Expr>`) is found.
+pub(crate) struct BareNamed<'p, 'ast> {
+    is_participant: &'p dyn Fn(&Ident) -> bool,
+    pub(crate) found: Vec<&'ast TypePath>,
+}
+
+impl<'p> BareNamed<'p, '_> {
+    pub(crate) fn new(is_participant: &'p dyn Fn(&Ident) -> bool) -> Self {
+        BareNamed {
+            is_participant,
+            found: Vec::new(),
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for BareNamed<'_, 'ast> {
+    fn visit_type_path(&mut self, tp: &'ast TypePath) {
+        if tp.qself.is_none() && bare_ident(&tp.path).is_some_and(|i| (self.is_participant)(i)) {
+            self.found.push(tp);
+        }
+        syn::visit::visit_type_path(self, tp);
+    }
+}
+
+/// The paths inside `ty` naming a participant, outermost first.
+pub(crate) fn bare_named_in<'ast>(
+    ty: &'ast Type,
+    is_participant: &dyn Fn(&Ident) -> bool,
+) -> Vec<&'ast TypePath> {
+    let mut v = BareNamed::new(is_participant);
+    v.visit_type(ty);
+    v.found
+}
+
+/// Whether `ty`, or any type inside it, satisfies `pred`.
+pub(crate) fn type_has(ty: &Type, pred: &dyn Fn(&Type) -> bool) -> bool {
+    struct Find<'p>(&'p dyn Fn(&Type) -> bool, bool);
+    impl<'ast> Visit<'ast> for Find<'_> {
+        fn visit_type(&mut self, ty: &'ast Type) {
+            self.1 |= (self.0)(ty);
+            syn::visit::visit_type(self, ty);
+        }
+    }
+    let mut find = Find(pred, false);
+    find.visit_type(ty);
+    find.1
+}
+
+/// The predicates of `generics`' `where`-clause, in order.
+pub(crate) fn where_predicates(generics: &Generics) -> impl Iterator<Item = &WherePredicate> {
+    generics.where_clause.iter().flat_map(|wc| &wc.predicates)
+}
+
+/// The type predicates of `generics`' `where` clause (`T: Bound`, `for<'a> X<'a>: Bound`).
+pub(crate) fn type_predicates(generics: &Generics) -> impl Iterator<Item = &PredicateType> {
+    where_predicates(generics).filter_map(|pred| match pred {
+        WherePredicate::Type(pt) => Some(pt),
+        _ => None,
+    })
+}
+
+/// The methods of `trait_`, in order.
+pub(crate) fn trait_fns(trait_: &ItemTrait) -> impl Iterator<Item = &TraitItemFn> {
+    trait_.items.iter().filter_map(|item| match item {
+        TraitItem::Fn(tf) => Some(tf),
+        _ => None,
+    })
+}
+
+/// The idents of `generics`' type parameters. A bound on one targets the parameter, never a
+/// participant it may shadow.
+pub(crate) fn type_param_idents(generics: &Generics) -> HashSet<Ident> {
+    generics.type_params().map(|t| t.ident.clone()).collect()
+}
+
+/// See through `(T)` and the invisible groups a macro-expanded type can be wrapped in.
+pub(crate) fn strip_parens(ty: &Type) -> &Type {
+    match ty {
+        Type::Paren(p) => strip_parens(&p.elem),
+        Type::Group(g) => strip_parens(&g.elem),
+        other => other,
+    }
+}
+
+/// One name a `use` tree binds: `use a::T;` binds `T`, `use a::T as R;` binds `R` (for `T`), and a
+/// glob `use a::*;` binds no name of its own.
+pub(crate) enum UseLeaf<'a> {
+    Name(&'a Ident),
+    Rename {
+        original: &'a Ident,
+        local: &'a Ident,
+    },
+    Glob(&'a UseGlob),
+}
+
+impl<'a> UseLeaf<'a> {
+    /// The name the leaf binds in the module; none for a glob.
+    pub(crate) fn local(&self) -> Option<&'a Ident> {
+        match self {
+            UseLeaf::Name(ident) | UseLeaf::Rename { local: ident, .. } => Some(ident),
+            UseLeaf::Glob(_) => None,
+        }
+    }
+}
+
+/// The leaves of `tree`, in source order: what a `#[decycle] use` routes.
+pub(crate) fn use_leaves(tree: &UseTree) -> Vec<UseLeaf<'_>> {
+    fn walk<'a>(tree: &'a UseTree, out: &mut Vec<UseLeaf<'a>>) {
+        match tree {
+            UseTree::Path(p) => walk(&p.tree, out),
+            UseTree::Name(n) => out.push(UseLeaf::Name(&n.ident)),
+            UseTree::Rename(r) => out.push(UseLeaf::Rename {
+                original: &r.ident,
+                local: &r.rename,
+            }),
+            UseTree::Glob(g) => out.push(UseLeaf::Glob(g)),
+            UseTree::Group(g) => g.items.iter().for_each(|t| walk(t, out)),
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, &mut out);
+    out
+}
+
+/// The names `tree` binds, in source order. A glob binds none.
+pub(crate) fn use_names(tree: &UseTree) -> impl Iterator<Item = &Ident> {
+    use_leaves(tree).into_iter().filter_map(|leaf| leaf.local())
+}

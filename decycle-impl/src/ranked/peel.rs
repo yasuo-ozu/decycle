@@ -17,19 +17,45 @@
 //! `Self` or an impl type parameter), are left as written. Only a member head's spelling is made
 //! bare (`self::Term` → `Term`): the impls are re-emitted two modules deeper, where only the bare
 //! name still names the member.
+//!
+//! **A wrapper the module implements is also kept whole.** When an impl taken over implements a
+//! wrapper's outer shape (`impl<X: Tr, Y: Tr> Tr for (X, Y)`), a call through the wrapper resolves
+//! through that impl's ranked copies. Only a bound on the whole wrapper fixes its rank. So the
+//! outermost such wrapper is kept next to the members: `(B, crate::other::Leaf): Tr` stays,
+//! besides `B: Tr`, as an edge. Its impl is in sight, so what it demands of the non-member parts
+//! is known and added as premises (`crate::other::Leaf: Tr` for the pair above). They follow from
+//! the bound through that impl, and the frame needs them to register bridges. `wrapper` decides
+//! whether the chain can be ranked; if not, it drops the bound again.
 
 use std::collections::HashSet;
 use syn::punctuated::Punctuated;
-use syn::{Ident, ItemImpl, Token, TraitBound, Type, TypeParamBound, TypePath, WherePredicate};
+use syn::{
+    GenericArgument, Ident, ItemImpl, PathArguments, Token, TraitBound, Type, TypeParamBound,
+    TypePath, WherePredicate,
+};
 use template_quote::quote;
 
+/// What the impl of a wrapper kept whole demands of its non-member parts.
+pub(crate) type WholePremises<'a> = dyn Fn(&Type, &TypeParamBound) -> Vec<(Type, TraitBound)> + 'a;
+
 /// Rewrite every peelable cyclic bound of `item_impl` in place.
+///
+/// `keep_whole(ty, bound)` says whether an impl taken over implements the shape of `ty` (a wrapper
+/// around a member, in bare spelling) for `bound`. The outermost such wrapper is kept whole next
+/// to the members. `whole_premises(ty, bound)` gives what that impl demands of the non-member
+/// parts, which become premises beside it.
 pub(crate) fn peel_cyclic_bounds(
     item_impl: &mut ItemImpl,
     all_traits: &HashSet<Ident>,
     cycle_self_heads: &HashSet<Ident>,
     is_local_target: &dyn Fn(&Type) -> bool,
+    keep_whole: &dyn Fn(&Type, &TypeParamBound) -> bool,
+    whole_premises: &WholePremises<'_>,
 ) {
+    // A type parameter that shadows a member's name would read as the member below.
+    let shadows_member = crate::names::type_param_idents(&item_impl.generics)
+        .iter()
+        .any(|p| cycle_self_heads.contains(p));
     let Some(where_clause) = &mut item_impl.generics.where_clause else {
         return;
     };
@@ -100,6 +126,24 @@ pub(crate) fn peel_cyclic_bounds(
         for target in targets {
             push(syn::parse_quote!(#binder #target: #(#cyclic)+*), &mut out);
         }
+        // Keep the outermost wrapper an impl taken over implements, for each bound.
+        if !shadows_member {
+            for b in &cyclic {
+                let mut kept = Vec::new();
+                kept_wrappers(
+                    &pt.bounded_ty,
+                    cycle_self_heads,
+                    &|ty| keep_whole(ty, b),
+                    &mut kept,
+                );
+                for w in kept {
+                    for (part, tb) in whole_premises(&w, b) {
+                        push(syn::parse_quote!(#binder #part: #tb), &mut out);
+                    }
+                    push(syn::parse_quote!(#binder #w: #b), &mut out);
+                }
+            }
+        }
         // An unrelated bound (`T: Tr + Clone`) stays on the original type. Peeling it would move
         // a constraint onto a different type.
         if !other.is_empty() {
@@ -108,6 +152,84 @@ pub(crate) fn peel_cyclic_bounds(
         }
     }
     where_clause.predicates = out;
+}
+
+/// The outermost wrappers inside `ty` (itself included) that contain a member, are not one, and
+/// satisfy `keep`, each in bare spelling (`self::B` → `B`). Walks type arguments, tuple elements,
+/// referents, and array or slice elements. A wrapper that cannot be spelled the same two modules
+/// deeper (it mentions `Self`, or a relative path other than a member's `self::`) is not kept.
+fn kept_wrappers(
+    ty: &Type,
+    heads: &HashSet<Ident>,
+    keep: &dyn Fn(&Type) -> bool,
+    out: &mut Vec<Type>,
+) {
+    if cycle_types_within(ty, heads).is_empty() {
+        return;
+    }
+    if matches!(ty, Type::Path(TypePath { qself: None, path })
+        if crate::names::path_names_local_ident(path, heads))
+    {
+        return;
+    }
+    if let Some(bare) = bare_wrapper(ty, heads) {
+        if keep(&bare) {
+            out.push(bare);
+            return;
+        }
+    }
+    match ty {
+        Type::Path(TypePath { qself: None, path }) => {
+            for seg in &path.segments {
+                if let PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for arg in &args.args {
+                        if let GenericArgument::Type(t) = arg {
+                            kept_wrappers(t, heads, keep, out);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Tuple(t) => t
+            .elems
+            .iter()
+            .for_each(|e| kept_wrappers(e, heads, keep, out)),
+        Type::Reference(r) => kept_wrappers(&r.elem, heads, keep, out),
+        Type::Ptr(p) => kept_wrappers(&p.elem, heads, keep, out),
+        Type::Array(a) => kept_wrappers(&a.elem, heads, keep, out),
+        Type::Slice(s) => kept_wrappers(&s.elem, heads, keep, out),
+        Type::Paren(p) => kept_wrappers(&p.elem, heads, keep, out),
+        Type::Group(g) => kept_wrappers(&g.elem, heads, keep, out),
+        _ => {}
+    }
+}
+
+/// `ty` with every member's `self::` dropped, or `None` when it mentions `Self` or another
+/// relative path (`super::x`, `self::x` for a non-member), which `nesting` would re-spell.
+fn bare_wrapper(ty: &Type, heads: &HashSet<Ident>) -> Option<Type> {
+    struct Bare<'a> {
+        heads: &'a HashSet<Ident>,
+        ok: bool,
+    }
+    impl syn::visit_mut::VisitMut for Bare<'_> {
+        fn visit_path_mut(&mut self, path: &mut syn::Path) {
+            if crate::names::path_names_local_ident(path, self.heads) {
+                crate::names::strip_leading_self(path);
+            } else if path.leading_colon.is_none()
+                && path
+                    .segments
+                    .first()
+                    .is_some_and(|s| s.ident == "self" || s.ident == "super" || s.ident == "Self")
+            {
+                self.ok = false;
+            }
+            syn::visit_mut::visit_path_mut(self, path);
+        }
+    }
+    let mut t = ty.clone();
+    let mut v = Bare { heads, ok: true };
+    syn::visit_mut::VisitMut::visit_type_mut(&mut v, &mut t);
+    v.ok.then_some(t)
 }
 
 /// Every cycle member type anywhere inside `ty`, outermost first. A member found twice is listed

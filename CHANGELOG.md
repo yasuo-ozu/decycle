@@ -27,9 +27,9 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
 
 - **With `module = path`, the ranked engine reports an opt-out bound that closes a cycle.** This is
   a bound that names one of the module's structs, enums or unions by its path
-  (`where crate::m::C: Loop`, or a `super::` path to it). rustc used to report `E0275` on the
-  engine's internals (`A: …::LoopRanked…`). Now the error is at the bound, and rustc adds no
-  overflow errors of its own:
+  (`where crate::m::C: Loop`, or a `super::` path to it), directly or inside a wrapper the module
+  implements. rustc used to report `E0275` on the engine's internals (`A: …::LoopRanked…`). Now the
+  error is at the bound, and rustc adds no overflow errors of its own:
 
   ```text
   error: decycle: `crate::m::C` names `C` of this module by its path, so this bound is left as written, but `C`'s impl of `Loop` leads back to this impl (`A` → `C` → `A`): rustc cannot prove that cycle (E0275)
@@ -73,7 +73,9 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
     engines.
   - **Wrapped bounds, ranked:** a bound on a wrapper (`Vec<Box<Term>>: Loop`) still targets the
     bare members inside it. A member spelled by a path inside a wrapper (`(B, crate::m::C): Loop`)
-    is neither an edge nor a bound, so a body that calls `C` gets `E0283`.
+    is neither an edge nor a bound, so a body that calls `C` gets `E0283`. If the module
+    implements the wrapper, what its impl needs of the other parts becomes a premise (see
+    **Fixed**).
 - **The structural engine now always shares premises among the members of each cycle**, as the
   ranked engine does. Before, a member that reached a sibling whose impl alone needed `A: Clone`
   got `E0277`, unless a graph was supplied. Each impl in a cycle now gets the leaf premises of
@@ -165,6 +167,26 @@ This release breaks existing code (see **Changed** and **Removed**), so it will 
   pair call compiled on every solver, so it may now fail on stable too; it ran only if the call was
   never reached at the floor. Pin `self.base()` with a bound (`Self: Base`) or a call by path
   (`crate::m::Base::base(self)`). See the README for the pair.
+- **Ranked engine: a call through a wrapper whose parts are partly outside the cycle now works.**
+  Example: `impl Loop for A where (B, crate::other::Leaf): Loop`, with
+  `impl<X: Loop, Y: Loop> Loop for (X, Y)` in the module and `Leaf: Loop` outside it. The call
+  `(B, crate::other::Leaf).step(n)` panicked in 0.8.1 ("re-entry fn not registered"), and the
+  decoy twin above made it `E0283`. Now it runs: the engine keeps the wrapper as an edge, and
+  each type outside the cycle that the chain reaches gets a
+  ranked impl that forwards to the original trait. A cycle through a participating container
+  (`Wrap<Stmt>: Tr` with `impl<T: Tr> Tr for Wrap<T>`) also no longer overflows. Where a
+  forwarding impl could overlap another ranked impl, the call stays `E0283`. This is the case for
+  a part named by a `use .. as` rename, a type alias, a relative path or a path to a member; a
+  part the module spells two ways with the same last segment; and a part an impl of the module may
+  implement (`::std::vec::Vec<u8>` beside `impl<T: Loop> Loop for Vec<T>`; write `Vec<u8>`). A type
+  alias declared outside the module is not seen: if it and another path name one type, both get a
+  forwarding impl, and the build fails with `E0119`. A wrapper whose impl is outside the module is
+  still reached by path only.
+- **Ranked engine: a doc comment or string that names a wrapper's parameter no longer blocks the
+  call through the wrapper.** A wrapper whose associated item uses a parameter
+  (`type Out = X::Out;`) is not planned through, so a call through it is `E0283`. Text such as
+  `/// The pair of an X and a Y` used to count as a use. Now only identifiers count, also inside
+  macros.
 - **The ranked engine's expansion is now deterministic.** In a module with several `#[decycle]`
   traits, the generated items came out in a different order on each compilation, and so did the
   error an up-front check reported first. The items now follow the traits' declaration order.

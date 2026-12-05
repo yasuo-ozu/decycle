@@ -120,34 +120,45 @@ fn a_wrapper_whose_impl_bounds_its_argument_passes_on_the_premise() {
     assert_eq!(Term.size(&0u8, 100), 100);
 }
 
-// The same with a tuple whose impl bounds the member's element only. Structural only: the ranked
-// engine re-targets the bound `(Term, u8): Size<T>` at `Term`, so nothing pins the rank of the
-// call through the tuple there (`E0283`).
-under! { tuple_bounds_its_member_structural [structural] {
-    #[decycle]
-    pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
-    pub struct Term;
-    pub struct Expr;
-    impl<T, X: Size<T>, Y> Size<T> for (X, Y) {
-        fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
-    }
-    impl<T> Size<T> for Expr where (Term, u8): Size<T> {
-        fn size(&self, t: &T, n: u32) -> u32 {
-            if n == 0 { 0 } else { (Term, 0u8).size(t, n - 1) + 1 }
-        }
-    }
-    impl<T> Size<T> for Term where Expr: Size<T>, T: Clone {
-        fn size(&self, t: &T, n: u32) -> u32 {
-            if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
-        }
-    }
-} }
+// The same with a tuple whose impl bounds the member's element only, under both engines.
+macro_rules! tuple_bounds_its_member {
+    ($name:ident $(, $engine:ident)?) => {
+        under! { $name [$($engine)?] {
+            #[decycle]
+            pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
+            pub struct Term;
+            pub struct Expr;
+            impl<T, X: Size<T>, Y> Size<T> for (X, Y) {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
+            }
+            impl<T> Size<T> for Expr where (Term, u8): Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { (Term, 0u8).size(t, n - 1) + 1 }
+                }
+            }
+            impl<T> Size<T> for Term where Expr: Size<T>, T: Clone {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
+                }
+            }
+        } }
+    };
+}
+tuple_bounds_its_member!(tuple_bounds_its_member_ranked);
+tuple_bounds_its_member!(tuple_bounds_its_member_structural, structural);
 
 #[test]
 fn a_tuple_whose_impl_bounds_the_member_passes_on_the_premise() {
-    use tuple_bounds_its_member_structural::*;
-    assert_eq!(Expr.size(&0u8, 100), 100);
-    assert_eq!(Term.size(&0u8, 100), 100);
+    {
+        use tuple_bounds_its_member_ranked::*;
+        assert_eq!(Expr.size(&0u8, 100), 100);
+        assert_eq!(Term.size(&0u8, 100), 100);
+    }
+    {
+        use tuple_bounds_its_member_structural::*;
+        assert_eq!(Expr.size(&0u8, 100), 100);
+        assert_eq!(Term.size(&0u8, 100), 100);
+    }
 }
 
 /// A wrapper whose impl is outside the module: taken to need its member.

@@ -1,3 +1,4 @@
+use crate::generics_fmt::type_const_idents;
 use crate::helper::type_head_ident;
 use crate::names::{use_leaves, UseLeaf};
 use proc_macro2::Span;
@@ -243,7 +244,8 @@ fn is_bare_trait_pred(pred: &WherePredicate, routed_traits: &HashSet<Ident>) -> 
 }
 
 /// Does the ranked chain descend the predicate's bounded type? True for `Self`, an impl type
-/// parameter, or a participant head. This is the same test as `finalize::remove_cyclic_bounds`.
+/// parameter, a participant head, or a wrapper naming a participant by its bare name. This is the
+/// same test as `finalize::remove_cyclic_bounds`.
 fn targets_participant(
     pred: &WherePredicate,
     heads: &HashSet<Ident>,
@@ -260,6 +262,7 @@ fn targets_participant(
         }
     }
     crate::helper::type_head_ident(&pt.bounded_ty).is_some_and(|h| heads.contains(&h))
+        || crate::names::names_bare(&pt.bounded_ty, heads)
 }
 
 /// The cyclic bounds of `im`: each edge naming a routed trait on an adopted head, with the impls
@@ -314,6 +317,39 @@ fn ranked_cycle_edges(
         }
     }
     out
+}
+
+/// In the bounded types of `im`'s where-predicates, spell each bare name in `renamed` as
+/// `self::Name`, unless one of `im`'s generic parameters shadows it.
+fn spell_renamed_relative(im: &mut ItemImpl, renamed: &HashSet<Ident>) {
+    use syn::visit_mut::VisitMut;
+    struct Spell<'a> {
+        renamed: &'a HashSet<Ident>,
+    }
+    impl VisitMut for Spell<'_> {
+        fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+            if tp.qself.is_none()
+                && tp.path.leading_colon.is_none()
+                && tp.path.segments.len() == 1
+                && self.renamed.contains(&tp.path.segments[0].ident)
+            {
+                let span = tp.path.segments[0].ident.span();
+                tp.path
+                    .segments
+                    .insert(0, PathSegment::from(Ident::new("self", span)));
+            }
+            syn::visit_mut::visit_type_path_mut(self, tp);
+        }
+    }
+    let shadowed: HashSet<Ident> = type_const_idents(&im.generics).into_iter().collect();
+    let renamed: HashSet<Ident> = renamed.difference(&shadowed).cloned().collect();
+    if let Some(wc) = &mut im.generics.where_clause {
+        for pred in wc.predicates.iter_mut() {
+            if let WherePredicate::Type(pt) = pred {
+                Spell { renamed: &renamed }.visit_type_mut(&mut pt.bounded_ty);
+            }
+        }
+    }
 }
 
 /// For each impl of one routed trait, the siblings whose premises it may inherit in the by-name
@@ -581,14 +617,67 @@ fn process_module_inner(
             adopts(im).then(|| type_head_ident(&im.self_ty)).flatten()
         })
         .collect();
+    // A type alias or `use .. as` rename may name a cycle member (`type L = B;`). In adopted
+    // bounds it is spelled `self::L`, which `nesting` lifts. Then `peel` keeps no wrapper around
+    // it and `finalize::wrapper` gives it no bridge, which would clash with the member's own
+    // ranked impls (E0119).
+    let renamed: HashSet<Ident> = contents
+        .iter()
+        .flat_map(|item| match item {
+            Item::Type(t) => vec![t.ident.clone()],
+            Item::Use(u) => use_leaves(&u.tree)
+                .into_iter()
+                .filter_map(|leaf| match leaf {
+                    UseLeaf::Rename { local, .. } => Some(local.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .filter(|ident| !cycle_self_heads.contains(ident))
+        .collect();
+    if !renamed.is_empty() {
+        for item in contents.iter_mut() {
+            if let Item::Impl(im) = item {
+                if adopts(im) {
+                    spell_renamed_relative(im, &renamed);
+                }
+            }
+        }
+    }
     // Peel wrapped cyclic bounds (`Vec<Box<Stmt>>: Tr` to `Stmt: Tr`) before validating, so
-    // validation rejects only heads that cannot be ranked.
+    // validation rejects only heads that cannot be ranked. A wrapper that an adopted impl
+    // implements is also kept whole.
+    let adopted: Vec<ItemImpl> = contents
+        .iter()
+        .filter_map(|item| match item {
+            Item::Impl(im) if adopts(im) => Some(im.clone()),
+            _ => None,
+        })
+        .collect();
+    let keep_whole = |ty: &Type, bound: &TypeParamBound| {
+        crate::ranked::finalize::wrapper::shape_matches(&adopted, ty, bound)
+    };
+    let whole_premises = |ty: &Type, bound: &TypeParamBound| {
+        crate::ranked::finalize::wrapper::kept_whole_premises(
+            &adopted,
+            ty,
+            bound,
+            &all_traits,
+            &cycle_self_heads,
+        )
+    };
     for item in contents.iter_mut() {
         if let Item::Impl(im) = item {
             let impl_type_params = crate::names::type_param_idents(&im.generics);
-            crate::ranked::peel::peel_cyclic_bounds(im, &all_traits, &cycle_self_heads, &|ty| {
-                is_local_impl_bound_target(ty, &impl_type_params)
-            });
+            crate::ranked::peel::peel_cyclic_bounds(
+                im,
+                &all_traits,
+                &cycle_self_heads,
+                &|ty| is_local_impl_bound_target(ty, &impl_type_params),
+                &keep_whole,
+                &whole_premises,
+            );
         }
     }
     for item in contents.iter() {

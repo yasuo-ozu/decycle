@@ -103,6 +103,15 @@ pub(crate) fn bare_named_in<'ast>(
     v.found
 }
 
+/// Whether `ty` names one of `names` by its bare name anywhere inside it.
+///
+/// After the ranked engine's peel, a routed bound whose target contains a cycle member but is not
+/// headed by one is a wrapper kept whole (`(B, Leaf): Loop`). It is an edge, like a bound on a
+/// member.
+pub(crate) fn names_bare(ty: &Type, names: &HashSet<Ident>) -> bool {
+    !bare_named_in(ty, &|i| names.contains(i)).is_empty()
+}
+
 /// Whether `ty`, or any type inside it, satisfies `pred`.
 pub(crate) fn type_has(ty: &Type, pred: &dyn Fn(&Type) -> bool) -> bool {
     struct Find<'p>(&'p dyn Fn(&Type) -> bool, bool);

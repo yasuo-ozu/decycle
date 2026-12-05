@@ -54,9 +54,8 @@ mod structural {
     }
 }
 
-// Only the structural engine is tested here. Under the ranked engine the same module overflows
-// (`Wrap<Expr>: TrRanked<()>`): the blanket `impl<T: Tr> Tr for Wrap<T>` is not rank-lowered, so
-// the rank chain runs through a link that is not lowered.
+// Only the structural engine is tested here. The bodies below call `Stmt` and `Expr` directly,
+// with no bound naming them, which the ranked engine cannot resolve at a rank.
 
 macro_rules! check {
     ($m:ident) => {{

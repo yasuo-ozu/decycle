@@ -12,8 +12,9 @@ authors = ["Yasuo Ozu <yasuo@ozu.email>"]
 # Without this the published tarball is ~815 KB, of which ~729 KB is the logo — which is never read
 # at build time, since the crate docs link it by URL. The test suite and CI config are likewise not
 # something a consumer compiles. (`tests/*` holds path dev-dependencies; cargo strips path-only
-# dev-deps from the published manifest, so leaving their sources out is fine.)
-exclude = ["decycle.png", "tests/", ".github/"]
+# dev-deps from the published manifest, so leaving their sources out is fine.) ISSUES.md is a local,
+# untracked notes file; it must never ship, even when it is present.
+exclude = ["decycle.png", "tests/", ".github/", "ISSUES.md"]
 
 [lib]
 path = "lib.rs"

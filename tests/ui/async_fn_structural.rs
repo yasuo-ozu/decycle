@@ -1,6 +1,6 @@
-//! `async fn` in a `#[decycle(structural)]` cycle is rejected up-front. Its returned `impl Future` is
-//! an opaque type the layout cast can't reinterpret — the dispatch would `transmute_copy` an un-polled
-//! future (silent UB when its size happens to equal the return type's). Fail closed with a clear error.
+// `async fn` in a `#[decycle(structural)]` cycle is rejected up-front. Its returned `impl Future` is
+// an opaque type the layout cast can't reinterpret — the dispatch would `transmute_copy` an un-polled
+// future (silent UB when its size happens to equal the return type's). Fail closed with a clear error.
 use decycle::decycle;
 
 #[decycle(structural)]

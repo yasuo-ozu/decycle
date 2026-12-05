@@ -1,7 +1,7 @@
-//! Every opt-out bound on a cycle is reported, each at its own bound with its own chain: a cycle
-//! whose two edges are both spelled by a path, and an impl bounding itself by its path. An opt-out
-//! whose impl does not lead back (`crate::m::Leaf`), and one that reaches a cycle nothing leads back
-//! from (`D`'s), are not.
+// Every opt-out bound on a cycle is reported, each at its own bound with its own chain: a cycle
+// whose two edges are both spelled by a path, and an impl bounding itself by its path. An opt-out
+// whose impl does not lead back (`crate::m::Leaf`), and one that reaches a cycle nothing leads back
+// from (`D`'s), are not.
 #[decycle::decycle(module = crate::m)]
 pub mod m {
     #[decycle]

@@ -1,5 +1,5 @@
-//! `module` may be given once; the duplicate is rejected like any other repeated argument, pointing
-//! at the second occurrence.
+// `module` may be given once; the duplicate is rejected like any other repeated argument, pointing
+// at the second occurrence.
 #[decycle::decycle(structural, module = crate::m, module = crate::m)]
 mod m {
     #[decycle]

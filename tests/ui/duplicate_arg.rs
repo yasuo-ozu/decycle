@@ -1,6 +1,6 @@
-//! A repeated keyword argument used to silently LAST-WIN (`recurse_level = 5, recurse_level = 2`
-//! compiled with the limit at 2). Now the duplicate is rejected, pointing at the second
-//! occurrence.
+// A repeated keyword argument used to silently LAST-WIN (`recurse_level = 5, recurse_level = 2`
+// compiled with the limit at 2). Now the duplicate is rejected, pointing at the second
+// occurrence.
 #[decycle::decycle(recurse_level = 5, recurse_level = 2)]
 mod m {
     #[decycle]

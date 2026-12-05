@@ -1,12 +1,12 @@
-//! The genuine growth the old argument mapping HID: a UFCS call made from a method that has a
-//! receiver.
-//!
-//! `<B as Eval>::eval(&B, &mut src, depth - 1)` passes the receiver as `args[0]`, so its arguments
-//! line up one-to-one with the callee's inputs. The scan instead started at
-//! `base = usize::from(has_receiver)`, i.e. 1 — checking `&B` against the by-value parameter's slot
-//! and `&mut src` against `depth`'s — so this file compiled past the pre-pass and blew up in
-//! monomorphisation exactly as `growth.rs` exists to prevent. It is now rejected with the same
-//! message as the receiver-less spelling in `value_generic_growth_ranked.rs`.
+// The genuine growth the old argument mapping HID: a UFCS call made from a method that has a
+// receiver.
+//
+// `<B as Eval>::eval(&B, &mut src, depth - 1)` passes the receiver as `args[0]`, so its arguments
+// line up one-to-one with the callee's inputs. The scan instead started at
+// `base = usize::from(has_receiver)`, i.e. 1 — checking `&B` against the by-value parameter's slot
+// and `&mut src` against `depth`'s — so this file compiled past the pre-pass and blew up in
+// monomorphisation exactly as `growth.rs` exists to prevent. It is now rejected with the same
+// message as the receiver-less spelling in `value_generic_growth_ranked.rs`.
 use decycle::decycle;
 
 pub trait Src {

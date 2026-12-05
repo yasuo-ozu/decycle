@@ -1,8 +1,8 @@
-//! A wrapper whose impl is OUTSIDE the module (`impl<X: Loop, Y: Loop> Loop for (X, Y)` next to it)
-//! has no ranked impl, so a call through it by a method in a re-emitted body finds no method: the
-//! bare name of a `#[decycle]` trait reaches only its cycle members there. It is reached by the
-//! trait's path (`<(B, Leaf) as crate::m::Loop>::step(..)`, `tests/wrapper_bridge.rs`). (A wrapper the
-//! module implements is kept ranked, and a call through it works.)
+// A wrapper whose impl is OUTSIDE the module (`impl<X: Loop, Y: Loop> Loop for (X, Y)` next to it)
+// has no ranked impl, so a call through it by a method in a re-emitted body finds no method: the
+// bare name of a `#[decycle]` trait reaches only its cycle members there. It is reached by the
+// trait's path (`<(B, Leaf) as crate::m::Loop>::step(..)`, `tests/wrapper_bridge.rs`). (A wrapper the
+// module implements is kept ranked, and a call through it works.)
 pub mod other {
     pub struct Leaf;
     impl crate::m::Loop for Leaf {

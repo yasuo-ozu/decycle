@@ -1,6 +1,6 @@
-//! L-m4: `check_assoc_type_self` used to only catch a bare `type Assoc = Self;` — a
-//! `Self` occurring anywhere in the assigned type (`Box<Self>`, `(Self,)`, …) recreates
-//! exactly the same infinite recursive definition and is now caught too.
+// L-m4: `check_assoc_type_self` used to only catch a bare `type Assoc = Self;` — a
+// `Self` occurring anywhere in the assigned type (`Box<Self>`, `(Self,)`, …) recreates
+// exactly the same infinite recursive definition and is now caught too.
 #[decycle::decycle]
 mod m {
     #[decycle]

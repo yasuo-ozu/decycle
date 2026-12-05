@@ -1,6 +1,6 @@
-//! In a module that is itself a submodule, `super::m::C` is a path to the module's own `C` too:
-//! `super` is resolved against the module path (`crate::outer::m`), so the overflow through it is
-//! reported like the one through `crate::outer::m::C`.
+// In a module that is itself a submodule, `super::m::C` is a path to the module's own `C` too:
+// `super` is resolved against the module path (`crate::outer::m`), so the overflow through it is
+// reported like the one through `crate::outer::m::C`.
 pub mod outer {
     #[decycle::decycle(module = crate::outer::m)]
     pub mod m {

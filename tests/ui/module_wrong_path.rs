@@ -1,6 +1,6 @@
-//! A `module` path that is well-formed but not this module's: `crate::a::r` names another module,
-//! which declares a `Leaf` too, so the qualified field `crate::a::r::Leaf` would quietly be the other
-//! module's. The path is checked against the module, with one error at the argument.
+// A `module` path that is well-formed but not this module's: `crate::a::r` names another module,
+// which declares a `Leaf` too, so the qualified field `crate::a::r::Leaf` would quietly be the other
+// module's. The path is checked against the module, with one error at the argument.
 pub mod a {
     pub mod r {
         pub struct Leaf;

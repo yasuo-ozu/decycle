@@ -1,6 +1,6 @@
-//! A type alias declared outside the module (`crate::aliases::L` for `crate::other::Leaf`) is not
-//! visible to decycle. One bound names the alias and another the real path, so each part gets its
-//! own forwarding impl of the ranked trait, and the two conflict (E0119). Write the type one way.
+// A type alias declared outside the module (`crate::aliases::L` for `crate::other::Leaf`) is not
+// visible to decycle. One bound names the alias and another the real path, so each part gets its
+// own forwarding impl of the ranked trait, and the two conflict (E0119). Write the type one way.
 pub mod other {
     pub struct Leaf;
     impl crate::m::Loop for Leaf {

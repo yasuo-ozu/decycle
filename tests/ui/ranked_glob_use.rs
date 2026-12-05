@@ -1,5 +1,5 @@
-//! A glob `#[decycle] use path::*;` can't name which traits are the cycle participants — reject it
-//! (an explicit `use path::Trait;` is required).
+// A glob `#[decycle] use path::*;` can't name which traits are the cycle participants — reject it
+// (an explicit `use path::Trait;` is required).
 use decycle::decycle;
 
 mod ext {

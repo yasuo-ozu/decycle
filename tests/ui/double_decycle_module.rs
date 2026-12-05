@@ -1,7 +1,7 @@
-//! `#[decycle]` twice on one module used to yield a nonsense diagnostic — the second expansion
-//! tripped over the first's generated paths ("paths with multiple super segments are not
-//! supported…" with no `super` in sight). The outer invocation now detects the still-pending
-//! inner attribute and says what actually happened.
+// `#[decycle]` twice on one module used to yield a nonsense diagnostic — the second expansion
+// tripped over the first's generated paths ("paths with multiple super segments are not
+// supported…" with no `super` in sight). The outer invocation now detects the still-pending
+// inner attribute and says what actually happened.
 #[decycle::decycle]
 #[decycle::decycle]
 mod m {

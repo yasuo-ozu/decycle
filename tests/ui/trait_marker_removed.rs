@@ -1,5 +1,5 @@
-//! `marker = path` (the type-leak interning anchor) was removed in 0.6 with the trait-side
-//! `#[decycle]`. Nothing replaces it: `#[announce]` requires the trait's paths to resolve everywhere.
+// `marker = path` (the type-leak interning anchor) was removed in 0.6 with the trait-side
+// `#[decycle]`. Nothing replaces it: `#[announce]` requires the trait's paths to resolve everywhere.
 pub struct Marker;
 
 #[decycle::decycle(marker = Marker)]

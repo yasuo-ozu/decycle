@@ -1,6 +1,6 @@
-//! A glob `#[decycle] use path::*;` names no trait, so it can't say which are the cycle
-//! participants: a `#[decycle(structural)]` module rejects it as the ranked engine does
-//! (`ranked_glob_use.rs`). It used to route nothing, silently.
+// A glob `#[decycle] use path::*;` names no trait, so it can't say which are the cycle
+// participants: a `#[decycle(structural)]` module rejects it as the ranked engine does
+// (`ranked_glob_use.rs`). It used to route nothing, silently.
 use decycle::decycle;
 
 mod ext {

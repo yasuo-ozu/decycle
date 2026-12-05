@@ -1,4 +1,4 @@
-//! `mock = path` moved to `#[announce(mock = path)]` when the trait-side `#[decycle]` was removed.
+// `mock = path` moved to `#[announce(mock = path)]` when the trait-side `#[decycle]` was removed.
 pub mod real {
     pub trait Size {
         fn size(&self) -> usize;

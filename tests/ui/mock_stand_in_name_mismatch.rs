@@ -1,6 +1,6 @@
-//! A stand-in named differently from its real trait, `#[decycle] use`d without an `as` rename: the
-//! module's `impl Size for ..` can only be matched under the real trait's name, so the stand-in is
-//! rejected by name. (It used to fail with an unrelated E0275, the cycle left unexpanded.)
+// A stand-in named differently from its real trait, `#[decycle] use`d without an `as` rename: the
+// module's `impl Size for ..` can only be matched under the real trait's name, so the stand-in is
+// rejected by name. (It used to fail with an unrelated E0275, the cycle left unexpanded.)
 pub mod real {
     pub trait Size {
         fn size(&self) -> usize;

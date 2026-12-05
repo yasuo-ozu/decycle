@@ -1,7 +1,7 @@
-//! The same rejection for a defaulted CONST parameter (`const N: usize = 4`): the rank argument
-//! is inserted into the written list either way, and `fingerprint_expr` folds the declared
-//! const params against the written args positionally — an omitted one would silently drop out
-//! of the registry key.
+// The same rejection for a defaulted CONST parameter (`const N: usize = 4`): the rank argument
+// is inserted into the written list either way, and `fingerprint_expr` folds the declared
+// const params against the written args positionally — an omitted one would silently drop out
+// of the registry key.
 #[decycle::decycle]
 mod m {
     #[decycle]

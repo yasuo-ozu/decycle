@@ -1,4 +1,4 @@
-//! A module path takes no generic arguments.
+// A module path takes no generic arguments.
 #[decycle::decycle(module = crate::m<u8>)]
 mod m {
     #[decycle]

@@ -1,8 +1,8 @@
-//! The structural forwarding assertion (a compile-time TYPE assertion): stripping a WRAPPED cyclic
-//! bound (`Box<Stmt>: Tr`) is only sound if the container forwards the trait — `for<X: Tr> Box<X>:
-//! Tr`. `Box` has no such blanket impl, so the assertion must FAIL with a legible `E0277` whose
-//! primary span is the user's own `where`-bound and whose `required by a bound in ...` note reads as
-//! guidance. Pinned here so that legibility (and the good span) can't silently regress.
+// The structural forwarding assertion (a compile-time TYPE assertion): stripping a WRAPPED cyclic
+// bound (`Box<Stmt>: Tr`) is only sound if the container forwards the trait — `for<X: Tr> Box<X>:
+// Tr`. `Box` has no such blanket impl, so the assertion must FAIL with a legible `E0277` whose
+// primary span is the user's own `where`-bound and whose `required by a bound in ...` note reads as
+// guidance. Pinned here so that legibility (and the good span) can't silently regress.
 use decycle::decycle;
 
 #[decycle(structural)]

@@ -1,5 +1,5 @@
-//! `module = path` must end in the name of the module it is on: the engines re-spell the module's
-//! types with it, so a path to another module would silently mean other types.
+// `module = path` must end in the name of the module it is on: the engines re-spell the module's
+// types with it, so a path to another module would silently mean other types.
 #[decycle::decycle(module = crate::other)]
 mod m {
     #[decycle]

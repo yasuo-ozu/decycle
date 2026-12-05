@@ -1,7 +1,7 @@
-//! A wrapped bound's part that names an own type by its path, in a wrapper the module implements:
-//! the module's `impl<X: Loop, Y: Loop> Loop for (X, Y)` demands `Loop` of both elements, so the
-//! peel keeps `crate::m::C: Loop` beside the edge `B: Loop`, and that premise is the opt-out. `C`'s
-//! impl leads back to `A`, so it overflows; the error is at the part.
+// A wrapped bound's part that names an own type by its path, in a wrapper the module implements:
+// the module's `impl<X: Loop, Y: Loop> Loop for (X, Y)` demands `Loop` of both elements, so the
+// peel keeps `crate::m::C: Loop` beside the edge `B: Loop`, and that premise is the opt-out. `C`'s
+// impl leads back to `A`, so it overflows; the error is at the part.
 #[decycle::decycle(module = crate::m)]
 pub mod m {
     #[decycle]

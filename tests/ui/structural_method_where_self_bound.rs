@@ -1,11 +1,11 @@
-//! The `where`-clause spelling of `tests/ui/structural_method_generic_self_bound.rs`, plus the case
-//! where only the trait's DECLARATION mentions `Self`: the impl writes the bound concretely
-//! (`F: Fn(&A)`), which cannot satisfy the terminator's copy either. Both are rejected by reading
-//! the declaration alongside the impl.
-//!
-//! (`where Self: Sized` — a method-level predicate that *bounds* `Self` rather than mentioning it in
-//! a bound — is deliberately still allowed; `keep` below is here so the rejection has to walk past
-//! it, and `structural_fix_regressions.rs` pins that such a method still compiles and runs.)
+// The `where`-clause spelling of `tests/ui/structural_method_generic_self_bound.rs`, plus the case
+// where only the trait's DECLARATION mentions `Self`: the impl writes the bound concretely
+// (`F: Fn(&A)`), which cannot satisfy the terminator's copy either. Both are rejected by reading
+// the declaration alongside the impl.
+//
+// (`where Self: Sized` — a method-level predicate that *bounds* `Self` rather than mentioning it in
+// a bound — is deliberately still allowed; `keep` below is here so the rejection has to walk past
+// it, and `structural_fix_regressions.rs` pins that such a method still compiles and runs.)
 use decycle::decycle;
 
 #[decycle(structural)]

@@ -1,5 +1,5 @@
-//! Every `#[decycle]` marker of an item is checked, a second one too: an argument list on it is
-//! rejected by the structural engine, as before.
+// Every `#[decycle]` marker of an item is checked, a second one too: an argument list on it is
+// rejected by the structural engine, as before.
 use decycle::decycle;
 
 #[decycle(structural)]

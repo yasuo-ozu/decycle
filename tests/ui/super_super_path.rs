@@ -1,6 +1,6 @@
-//! L-M6: a `super::super::…`-rooted path written by the user inside a `#[decycle]`
-//! module breaks once `finalize` re-emits the module's items nested inside
-//! `shadowing_module`/`shadowing_module::ranked_traits` — rejected outright instead.
+// L-M6: a `super::super::…`-rooted path written by the user inside a `#[decycle]`
+// module breaks once `finalize` re-emits the module's items nested inside
+// `shadowing_module`/`shadowing_module::ranked_traits` — rejected outright instead.
 mod outer {
     pub mod inner {
         #[decycle::decycle]

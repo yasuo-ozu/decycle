@@ -1,6 +1,6 @@
-//! Return-position `impl Trait` in a `#[decycle(structural)]` trait method is a HARD ERROR — an
-//! opaque return type the layout cast can't reinterpret (the same soundness class as `async fn`).
-//! Rejected up-front, with the help pointing at an associated type.
+// Return-position `impl Trait` in a `#[decycle(structural)]` trait method is a HARD ERROR — an
+// opaque return type the layout cast can't reinterpret (the same soundness class as `async fn`).
+// Rejected up-front, with the help pointing at an associated type.
 use decycle::decycle;
 
 #[decycle(structural)]

@@ -1,5 +1,5 @@
-//! A `#[decycle]` module whose trait carries no `#[decycle]` (and there is no `#[decycle] use`) has
-//! nothing marking a cycle participant — fail closed instead of silently expanding to a no-op.
+// A `#[decycle]` module whose trait carries no `#[decycle]` (and there is no `#[decycle] use`) has
+// nothing marking a cycle participant — fail closed instead of silently expanding to a no-op.
 use decycle::decycle;
 
 #[decycle]

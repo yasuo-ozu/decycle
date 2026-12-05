@@ -1,6 +1,6 @@
-//! L-m2: an unsupported item (here, a macro invocation) inside an impl of a #[decycle]
-//! trait used to reach an `unimplemented!()`/panic in the macro itself; it's a clean
-//! `abort!` now.
+// L-m2: an unsupported item (here, a macro invocation) inside an impl of a #[decycle]
+// trait used to reach an `unimplemented!()`/panic in the macro itself; it's a clean
+// `abort!` now.
 #[decycle::decycle]
 mod m {
     #[decycle]

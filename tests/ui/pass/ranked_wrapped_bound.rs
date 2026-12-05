@@ -11,6 +11,11 @@
 //! requires the container to genuinely forward the trait (`for<X: Tr> Box<X>: Tr`), because
 //! structural *strips* the bound and needs the forwarding impl to stay sound. Ranked does not strip
 //! it, it re-targets it, so no blanket impl is involved.
+
+// This program only has to compile, so nothing constructs a `Stmt`; it is linted as a test target
+// (`clippy --all-targets -D warnings`), where that would be an error.
+#![allow(dead_code)]
+
 use decycle::decycle;
 
 #[decycle]

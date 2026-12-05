@@ -1,5 +1,5 @@
-//! `recurse_level = 0` is rejected: the delegating impl would dispatch straight to the
-//! rank floor, which no frame can ever have registered.
+// `recurse_level = 0` is rejected: the delegating impl would dispatch straight to the
+// rank floor, which no frame can ever have registered.
 #[decycle::decycle(recurse_level = 0)]
 mod m {
     #[decycle]

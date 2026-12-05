@@ -271,7 +271,7 @@ pub(crate) fn arg_ident(ix: usize, seed: u64) -> proc_macro2::Ident {
 /// also differ per module.
 ///
 /// The seed is hashed with [`identity_to_u64`] (FNV-1a), not `DefaultHasher`: std does not keep
-/// that stable across releases, so generated names, and UI snapshots that show them, could change
+/// that stable across releases, so generated names, and diagnostics that show them, could change
 /// with the toolchain.
 pub(crate) fn name_suffix(seed: u64) -> String {
     format!("{seed:016x}")

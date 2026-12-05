@@ -1,5 +1,5 @@
-//! Every `#[decycle]` marker of an item is checked, a second one too: an argument list on it is
-//! rejected by the ranked engine, which used to check only the first.
+// Every `#[decycle]` marker of an item is checked, a second one too: an argument list on it is
+// rejected by the ranked engine, which used to check only the first.
 use decycle::decycle;
 
 #[decycle]

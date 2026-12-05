@@ -1,5 +1,5 @@
-//! A `module` path that names no module: one error at the argument, not one per qualified name
-//! (each `crate::nowhere::r::X` fails on the same `nowhere` token of the argument).
+// A `module` path that names no module: one error at the argument, not one per qualified name
+// (each `crate::nowhere::r::X` fails on the same `nowhere` token of the argument).
 #[decycle::decycle(module = crate::nowhere::r)]
 pub mod r {
     #[decycle]

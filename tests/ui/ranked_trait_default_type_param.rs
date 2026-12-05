@@ -1,10 +1,10 @@
-//! A `#[decycle]` trait may not declare a DEFAULT for one of its own generic parameters.
-//!
-//! Every use site's written argument list has to match the declaration one-for-one (decycle only
-//! inserts the synthesized rank into whatever the user wrote), so an omitted defaulted argument —
-//! `impl Ca for A` below — used to expand to a rank-lowered path with too few arguments and
-//! produce an E0107 cascade naming decycle's own generated internals (`Rank8909…`, the `__Mk`
-//! marker, the `__Fp` alias). Rejected up front instead, with the one-line fix in the message.
+// A `#[decycle]` trait may not declare a DEFAULT for one of its own generic parameters.
+//
+// Every use site's written argument list has to match the declaration one-for-one (decycle only
+// inserts the synthesized rank into whatever the user wrote), so an omitted defaulted argument —
+// `impl Ca for A` below — used to expand to a rank-lowered path with too few arguments and
+// produce an E0107 cascade naming decycle's own generated internals (`Rank8909…`, the `__Mk`
+// marker, the `__Fp` alias). Rejected up front instead, with the one-line fix in the message.
 #[decycle::decycle]
 mod m {
     #[decycle]

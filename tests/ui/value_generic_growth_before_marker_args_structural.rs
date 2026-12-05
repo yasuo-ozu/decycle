@@ -1,7 +1,7 @@
-//! A module with both a value-generic growth and a marker with arguments reports the growth. The
-//! growth pre-pass runs before the structural engine takes the markers, and it no longer checks
-//! them on its way: their `takes no arguments` is the engine's to report, after it. It was reported
-//! first, and the growth (`value_generic_growth_structural.rs`) not at all.
+// A module with both a value-generic growth and a marker with arguments reports the growth. The
+// growth pre-pass runs before the structural engine takes the markers, and it no longer checks
+// them on its way: their `takes no arguments` is the engine's to report, after it. It was reported
+// first, and the growth (`value_generic_growth_structural.rs`) not at all.
 use decycle::decycle;
 
 pub trait Src {

@@ -1,7 +1,7 @@
-//! An argument-position `impl Trait` that mentions `Self` is rejected wherever it sits in the
-//! argument's type, a generic argument (`Option<impl Fn(&Self)>`) included, as at the top
-//! (`structural_impl_fn_self_arg.rs`): its cast target `Option<impl Fn(&__Term)>` is unnameable.
-//! Only references, pointers, arrays, slices and tuples used to be searched.
+// An argument-position `impl Trait` that mentions `Self` is rejected wherever it sits in the
+// argument's type, a generic argument (`Option<impl Fn(&Self)>`) included, as at the top
+// (`structural_impl_fn_self_arg.rs`): its cast target `Option<impl Fn(&__Term)>` is unnameable.
+// Only references, pointers, arrays, slices and tuples used to be searched.
 use decycle::decycle;
 
 #[decycle(structural)]

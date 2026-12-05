@@ -1,10 +1,10 @@
-//! An INNER `#[decycle]` marker takes no arguments — and every argument here used to be discarded
-//! in silence, including ones that are hard errors on the outer attribute. The worst of them is
-//! `structural`: written on the trait instead of on the `mod`, the user asked for the structural
-//! engine, got no diagnostic at all, and was quietly handed the ranked one.
-//!
-//! (`recurse_level = 0`, a `decycle` path and an unknown keyword are in the same list to show that
-//! none of them is read either; each is a clean abort or is read from the `mod` at the top level.)
+// An INNER `#[decycle]` marker takes no arguments — and every argument here used to be discarded
+// in silence, including ones that are hard errors on the outer attribute. The worst of them is
+// `structural`: written on the trait instead of on the `mod`, the user asked for the structural
+// engine, got no diagnostic at all, and was quietly handed the ranked one.
+//
+// (`recurse_level = 0`, a `decycle` path and an unknown keyword are in the same list to show that
+// none of them is read either; each is a clean abort or is read from the `mod` at the top level.)
 use decycle::decycle;
 
 #[decycle]

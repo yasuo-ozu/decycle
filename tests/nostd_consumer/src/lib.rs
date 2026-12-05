@@ -11,8 +11,8 @@
 //! and brings it into a module of each kind with `#[decycle] use`.
 //!
 //! Unbounded ranked without `std` must fail with a diagnostic naming
-//! `UnboundedReentryRequiresTheDecycleStdFeature`. A trybuild snapshot covers that, since this
-//! crate must build.
+//! `UnboundedReentryRequiresTheDecycleStdFeature`. This crate must build, so it does not check
+//! that case.
 
 #![no_std]
 

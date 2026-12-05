@@ -399,10 +399,22 @@ fn subst_bare_self_in_type(ty: &Type, self_ty: &Type) -> Type {
     t
 }
 
+/// What the methods of a leaf impl (`impl XxxRanked<rank> for T`, [`emit_impl_items_leaf`]) do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafBody {
+    /// The floor with `support_infinite_cycle`: re-enter the original impl at full height through
+    /// the fn pointer the registry holds.
+    Reentry,
+    /// The floor without it: `unimplemented!("decycle: cycle limit reached")`.
+    Limit,
+    /// The twin of a floor at [`decoy_rank`], which no call resolves to: `unreachable!`.
+    Decoy,
+}
+
 fn emit_impl_items_leaf(
     impl_: &ItemImpl,
     trait_: &ItemTrait,
-    support_infinite_cycle: bool,
+    body: LeafBody,
     decycle: &Path,
 ) -> TokenStream {
     let mut output = TokenStream::new();
@@ -450,14 +462,14 @@ fn emit_impl_items_leaf(
                 let mut sig = sig.clone();
                 // Don't replace Self — the leaf impl is for Wrapper<SelfTy>,
                 // so Self should resolve to Wrapper<SelfTy> to match the ranked trait.
-                // Only desugar impl Trait (pass Self as replacement = no-op for Self).
-                replace_self_and_desugar_impl_trait(&mut sig, &parse_quote!(Self));
+                // Only desugar impl Trait; the user's `Self` keeps its span.
+                desugar_impl_trait_inputs(&mut sig);
 
                 for (param_ix, input) in sig.inputs.iter_mut().enumerate() {
                     input.reduce_pat(param_ix);
                 }
 
-                if support_infinite_cycle {
+                if body == LeafBody::Reentry {
                     // Call-argument position: `variable()` emits only the bare ident for a
                     // `Pat::Ident` (dropping `mut`/`by_ref`/subpatterns, which aren't valid
                     // expression syntax), matching the delegate path's `FnArgScheme::variable`
@@ -548,10 +560,16 @@ fn emit_impl_items_leaf(
                             }
                         }
                     });
-                } else {
+                } else if body == LeafBody::Limit {
                     output.extend(quote! {
                         #defaultness #sig {
                             ::core::unimplemented!("decycle: cycle limit reached")
+                        }
+                    });
+                } else {
+                    output.extend(quote! {
+                        #defaultness #sig {
+                            ::core::unreachable!("decycle: the decoy rank is never selected")
                         }
                     });
                 }
@@ -726,11 +744,6 @@ fn desugar_impl_trait_inputs(sig: &mut Signature) {
     }
 }
 
-fn replace_self_and_desugar_impl_trait(sig: &mut Signature, base_self_ty: &Type) {
-    replace_self(sig, base_self_ty);
-    desugar_impl_trait_inputs(sig);
-}
-
 /// Within input-position `impl Trait` bounds only, qualify a bare bound naming a `#[decycle]`
 /// trait with `super::` so it resolves to the PUBLIC trait (defined in the user module — the
 /// parent of `shadowing_module`) instead of the empty dummy trait that `shadowing_module`
@@ -788,7 +801,7 @@ fn process_trait_item_for_ranked(item: &TraitItem) -> TraitItem {
         // like an impl of the original trait would — stripping it here made every
         // defaulted method abstract on the ranked trait, so an impl omitting it hit
         // E0046 even though the original trait supplies a default.
-        replace_self_and_desugar_impl_trait(sig, &parse_quote!(Self));
+        desugar_impl_trait_inputs(sig);
     }
     item
 }
@@ -1127,7 +1140,12 @@ impl syn::visit_mut::VisitMut for RenameLifetimes<'_> {
 /// The impl's cyclic `where`-predicates for every single-segment decycle-trait bound whose
 /// target is not a bare type parameter of the impl (a bare-param target's *original*-trait
 /// obligation is not provable inside the rank-rewritten impl, so such bounds are skipped —
-/// their non-generic-method coverage then relies on rule 1 of the callee's own frames). C1: a
+/// their non-generic-method coverage then relies on rule 1 of the callee's own frames). A bound
+/// whose target is no participant at all (`crate::other::Leaf: Cb`, `u8: Cb`: no impl taken over
+/// has that head) is skipped too: it is a premise on the original trait, which
+/// `remove_cyclic_bounds` keeps as a side bound, not an edge. Walked as an edge, it found no impl
+/// to descend into, so `reachable_side_bounds_ok` failed for every impl reaching it, their
+/// re-entry fns went unregistered, and a recursion past the floor panicked at run time. C1: a
 /// `for<'a> B<'a>: Cb` (or `B: for<'a> Cb<'a>`) HRTB binder is fresh-renamed and carried on the
 /// returned `CyclicBound` so `build_shared_registrations` can declare it at the register-once
 /// fn instead of silently dropping it (which previously left `'a` undeclared → E0261).
@@ -1163,6 +1181,7 @@ fn cyclic_where_bounds(
     let Some(wc) = &impl_.generics.where_clause else {
         return out;
     };
+    let self_heads = cycle_self_heads(replacing_table);
     let mut hr_counter = 0usize; // distinct fresh names across all HRTB bounds of this impl
     for pred in &wc.predicates {
         let WherePredicate::Type(pt) = pred else {
@@ -1172,6 +1191,15 @@ fn cyclic_where_bounds(
             if path.segments.len() == 1 && param_idents.contains(&path.segments[0].ident) {
                 continue;
             }
+        }
+        // A premise, not an edge (see the doc comment): the same test as `remove_cyclic_bounds`.
+        let is_self_target = matches!(&pt.bounded_ty, Type::Path(TypePath { qself: None, path })
+            if path.is_ident("Self"));
+        if !is_self_target
+            && !crate::helper::type_head_ident(&pt.bounded_ty)
+                .is_some_and(|h| self_heads.contains(&h))
+        {
+            continue;
         }
         for b in &pt.bounds {
             let TypeParamBound::Trait(tb) = b else {
@@ -2070,7 +2098,8 @@ struct NormSig {
 fn normalize_reentry_sig(tf: &TraitItemFn, s_ty: &Type, trait_path_full: &Path) -> NormSig {
     let orig_sig = &tf.sig;
     let mut sig = orig_sig.clone();
-    replace_self_and_desugar_impl_trait(&mut sig, s_ty);
+    replace_self(&mut sig, s_ty);
+    desugar_impl_trait_inputs(&mut sig);
     for (ix, input) in sig.inputs.iter_mut().enumerate() {
         input.reduce_pat(ix);
     }
@@ -3253,6 +3282,33 @@ fn floor_rank() -> Type {
     parse_quote!(())
 }
 
+/// The ident of the decoy rank, an uninhabited `pub enum Decoy<suffix> {}` declared in
+/// `ranked_traits` beside the ranked traits.
+fn decoy_rank_name() -> Ident {
+    name!("Decoy")
+}
+
+/// The decoy rank, spelled from inside `ranked_traits`. Every floor impl (`impl XxxRanked<()> for
+/// T`) gets a twin at this rank with the same `#[cfg]`s, generics, where-clause and associated
+/// items, and with `unreachable!` method bodies ([`LeafBody::Decoy`]).
+///
+/// The twin keeps the floor from being selected by elimination. A call whose rank nothing pins
+/// leaves the rank to inference: `self.base()` in an impl of another trait with no `Self: Base`
+/// bound, or `(B, crate::other::Leaf).step(..)` through a pair impl of the module whose `Leaf` has
+/// no ranked impl. Where the step impl (`XxxRanked<(R,)>`) is ruled out, the floor used to be the
+/// one impl left, so the call compiled against it and failed at run time, though no frame had
+/// registered anything for it: "re-entry fn not registered", or "cycle limit reached" when bounded.
+/// Every solver rules the step impl out for the pair; for `self.base()` the old solver reports
+/// `E0283` on its own, but the next-generation one rules it out through the caller's where-bounds.
+/// With the twin, two impls are left, which every solver reports as `E0283` at the call. A rank
+/// that is pinned (by a where-bound, or the `Self: XxxRanked<..>` bounds decycle emits) is
+/// unaffected: no rank decycle spells, `()` or `(R,)`, unifies with the decoy, and nothing outside
+/// the generated module names it.
+fn decoy_rank() -> Type {
+    let decoy = decoy_rank_name();
+    parse_quote!(#decoy)
+}
+
 /// One rank step: `rank_succ(&R) = (R,)`. Compose it to spell concrete ranks the same way decycle
 /// does. Semver-committed.
 fn rank_succ(rank: &Type) -> Type {
@@ -3396,16 +3452,36 @@ fn type_contains_self(ty: &Type) -> bool {
     finder.0
 }
 
+/// The entries of `replacing_table` in the order the traits are declared (`traits`, the module's
+/// own order, then the `#[decycle] use`s'). Every iteration that emits tokens, or picks which of
+/// several errors is reported, goes through this rather than through the `HashMap`, whose order is
+/// randomized per process: iterating the map made the expansion of one module differ between
+/// compilations (the items of `ranked_traits` and `shadowing_module`, and the Final impls, in
+/// another order each time), which defeats reproducible builds and incremental compilation, and
+/// made two expansions of the same module within one process differ too.
+fn in_declaration_order<'a>(
+    traits: &[ItemTrait],
+    replacing_table: &'a HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
+) -> Vec<&'a (ItemTrait, usize, Vec<ItemImpl>)> {
+    let mut seen = std::collections::HashSet::new();
+    traits
+        .iter()
+        .filter(|trait_| seen.insert(trait_.ident.clone()))
+        .filter_map(|trait_| replacing_table.get(&trait_.ident))
+        .collect()
+}
+
 /// Check for `type Assoc = Self;` in impl blocks where the trait's associated type
 /// has a bound referencing a `#[decycle]` trait. This creates an infinite recursive
 /// definition because the ranked trait's associated type bound refers to the original
 /// trait, causing a cycle through the Final impl.
-fn check_assoc_type_self(
-    replacing_table: &HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
-) {
-    let decycle_idents: std::collections::HashSet<&Ident> = replacing_table.keys().collect();
+fn check_assoc_type_self(in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)]) {
+    let decycle_idents: std::collections::HashSet<&Ident> = in_order
+        .iter()
+        .map(|(trait_, _, _)| &trait_.ident)
+        .collect();
 
-    for (trait_, _, impls) in replacing_table.values() {
+    for (trait_, _, impls) in in_order.iter().copied() {
         for trait_item in &trait_.items {
             let TraitItem::Type(TraitItemType {
                 ident: assoc_ident,
@@ -3481,10 +3557,8 @@ fn check_assoc_type_self(
 /// (impl headers, where-predicates, `impl Trait` bounds, supertraits, and paths inside user
 /// bodies) — the last of which decycle deliberately never reads. Rejecting the declaration is the
 /// honest boundary; the workaround is one line (drop the default, spell the argument).
-fn check_no_defaulted_trait_generics(
-    replacing_table: &HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
-) {
-    for (trait_, _, _) in replacing_table.values() {
+fn check_no_defaulted_trait_generics(in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)]) {
+    for (trait_, _, _) in in_order.iter().copied() {
         check_no_defaulted_generics_of(trait_);
     }
 }
@@ -3569,12 +3643,13 @@ pub fn check_trait_structural(trait_: &ItemTrait) {
 /// supertrait bound resolves to the shadowed dummy trait, not the ranked one). Short-term:
 /// reject it outright rather than emit something that fails downstream with a confusing
 /// error.
-fn check_no_decycle_supertraits(
-    replacing_table: &HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>,
-) {
-    let decycle_idents: std::collections::HashSet<&Ident> = replacing_table.keys().collect();
+fn check_no_decycle_supertraits(in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)]) {
+    let decycle_idents: std::collections::HashSet<&Ident> = in_order
+        .iter()
+        .map(|(trait_, _, _)| &trait_.ident)
+        .collect();
 
-    for (trait_, _, _) in replacing_table.values() {
+    for (trait_, _, _) in in_order.iter().copied() {
         for bound in &trait_.supertraits {
             let TypeParamBound::Trait(TraitBound { path, .. }) = bound else {
                 continue;
@@ -3740,9 +3815,9 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         })
         .collect();
 
-    check_assoc_type_self(&replacing_table);
-    check_no_decycle_supertraits(&replacing_table);
-    check_no_defaulted_trait_generics(&replacing_table);
+    check_assoc_type_self(&in_declaration_order(&traits, &replacing_table));
+    check_no_decycle_supertraits(&in_declaration_order(&traits, &replacing_table));
+    check_no_defaulted_trait_generics(&in_declaration_order(&traits, &replacing_table));
 
     // C2: enroll each foreign-typed but in-module-impl'd concrete impl (e.g.
     // `impl __UnparseDyn for Group<Substruct,O,C>`) into its trait's ranked set. The
@@ -3811,6 +3886,15 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
 
     let _output = TokenStream::new();
     let initial_rank = initial_rank(args.recurse_level);
+    // What the floor's methods do; its decoy twin's are `LeafBody::Decoy` either way.
+    let floor_body = if args.support_infinite_cycle {
+        LeafBody::Reentry
+    } else {
+        LeafBody::Limit
+    };
+
+    // Every iteration below that emits tokens goes through `in_order`, never the `HashMap`.
+    let in_order = in_declaration_order(&traits, &replacing_table);
 
     // Build the TraitReplacer table: maps trait ident → (rank_loc, ranked_path)
     let trait_replacer_table: HashMap<Ident, (usize, Path)> = replacing_table
@@ -3837,7 +3921,12 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                 #[allow(unused)]
                 use super::super::*;
 
-                #(for (trait_, rank_loc, impls) in replacing_table.values()) {
+                // The rank of each floor's twin (see `decoy_rank`).
+                #[allow(unused)]
+                #[doc(hidden)]
+                pub enum #{decoy_rank_name()} {}
+
+                #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
 
                     // pub trait MyTraitRanked<'a, Rank, T>
                     //
@@ -3875,13 +3964,20 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                             // unused in this copy — self-allow for downstream `#![deny(warnings)]`.)
                             // Replicate the source impl's `#[cfg]`s so a cfg-gated impl's leaf strips
                             // with it instead of referencing a removed self type (E0412).
-                            #(for a in &crate::extract_cfg_attrs(&impl_.attrs)) { #a }
-                            #[allow(unused_variables, unused_mut)]
-                            impl #{impl_.generics.impl_generics()}
-                            #{name!("{}Ranked", &trait_.ident)}
-                            #{impl_.trait_.as_ref().unwrap().1.ty_generics().insert(*rank_loc, parse_quote![()])}
-                            for #{&impl_.self_ty} #{&g.where_clause} {
-                                #{emit_impl_items_leaf(impl_, trait_, args.support_infinite_cycle, &decycle_path)}
+                            // Emitted twice: the floor at `()`, then its twin at the decoy rank
+                            // (`decoy_rank`), identical but for the rank and the method bodies.
+                            #(for (rank, body) in [
+                                (floor_rank(), floor_body),
+                                (decoy_rank(), LeafBody::Decoy),
+                            ]) {
+                                #(for a in &crate::extract_cfg_attrs(&impl_.attrs)) { #a }
+                                #[allow(unused_variables, unused_mut)]
+                                impl #{impl_.generics.impl_generics()}
+                                #{name!("{}Ranked", &trait_.ident)}
+                                #{impl_.trait_.as_ref().unwrap().1.ty_generics().insert(*rank_loc, rank)}
+                                for #{&impl_.self_ty} #{&g.where_clause} {
+                                    #{emit_impl_items_leaf(impl_, trait_, body, &decycle_path)}
+                                }
                             }
                         }
 
@@ -3896,9 +3992,9 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
             // This prevents method calls in the inductive step body from resolving
             // to the Final impls (which would reset rank to InitialRank).
             // Local definitions shadow glob imports in Rust.
-            #(for trait_ in replacing_table.keys()) {
+            #(for (trait_, _, _) in in_order.iter().copied()) {
                 #[allow(non_camel_case_types)]
-                trait #trait_ {}
+                trait #{&trait_.ident} {}
             }
 
             // F2: also shadow a renamed trait's ORIGINAL name (see `renamed_original_dummies`
@@ -3914,7 +4010,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
             #[allow(unused)]
             use #{name!("ranked_traits")}::*;
 
-            #(for (trait_, rank_loc, impls) in replacing_table.values()) {
+            #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
                 #(for (impl_ix, impl_) in impls.iter().enumerate()) {
 
                     #[allow(unused)]
@@ -4140,7 +4236,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
 
         // Final impls: implement original traits by delegating to ranked traits.
         // These are outside shadowing_module so original trait names are visible.
-        #(for (trait_, rank_loc, impls) in replacing_table.values()) {
+        #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
             #(for impl_ in impls) {
                 // C4: the Final header PRESERVES a bare-param cyclic bound (`impl<T: Cb> …`)
                 // instead of stripping it — the real, un-ranked `T: Cb` is what lets C4's
@@ -4390,6 +4486,51 @@ mod tests {
         // `initial_rank(1)`.
         let fin = squish(&quote!(#sm::#rm::#ranked_ca<((),)>).to_string());
         assert!(hay.contains(&fin), "Final initial rank is not spelled `((),)`:\n{}", out);
+    }
+
+    /// Every floor has its decoy twin (`decoy_rank`) in both modes: the same header at the decoy
+    /// rank, with the where-clause the floor keeps (a non-cyclic side bound here), and the decoy
+    /// rank is declared once.
+    #[test]
+    fn floor_has_decoy_twin() {
+        for support_infinite_cycle in [true, false] {
+            let (mut args, ca_trait, cb_trait) = d1_cycle_args(support_infinite_cycle);
+            args.contents[0] = parse_quote! {
+                impl Ca for A where B: Cb, A: ::core::fmt::Debug {
+                    fn ca(&self, n: usize) -> usize {
+                        if n == 0 { 0 } else { B.cb(n - 1) + 1 }
+                    }
+                }
+            };
+            let out = finalize(args).to_string();
+            let hay = squish(&out);
+            let decoy = super::decoy_rank_name();
+            let decl = squish(&quote!(pub enum #decoy {}).to_string());
+            assert_eq!(
+                hay.matches(&decl).count(),
+                1,
+                "decoy rank not declared once:\n{}",
+                out
+            );
+            let ranked_ca = super::ranked_trait_name(&ca_trait.ident);
+            let ranked_cb = super::ranked_trait_name(&cb_trait.ident);
+            for (floor, twin) in [
+                (
+                    quote!(#ranked_ca<()> for A where A: ::core::fmt::Debug),
+                    quote!(#ranked_ca<#decoy> for A where A: ::core::fmt::Debug),
+                ),
+                (
+                    quote!(#ranked_cb<()> for B),
+                    quote!(#ranked_cb<#decoy> for B),
+                ),
+            ] {
+                let (floor, twin) = (squish(&floor.to_string()), squish(&twin.to_string()));
+                assert!(hay.contains(&floor), "no floor `{}`:\n{}", floor, out);
+                assert!(hay.contains(&twin), "no decoy twin `{}`:\n{}", twin, out);
+            }
+            let body = squish("\"decycle: the decoy rank is never selected\"");
+            assert_eq!(hay.matches(&body).count(), 2, "decoy bodies:\n{}", out);
+        }
     }
 
     /// A hand-emitted registration (via `fingerprint_expr` + `emit_registration`/`reentry_*_name`)

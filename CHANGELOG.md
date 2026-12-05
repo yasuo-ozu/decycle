@@ -23,6 +23,39 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     added to its rank-lowered bounds: once both bounds of a two-member cycle carry one, a method
     call whose rank the trait solver infers overflows (`E0275`) in a module that compiles without
     them (`type Out = i64` on both members is enough). Bindings written by hand do the same.
+- **Ranked engine: a call whose rank nothing pins is now a compile error (`E0283`), not a run-time
+  panic.** Examples: `self.base()` in an impl of another trait with no `Self: Base`, or
+  `(B, Foreign).step(n)` through `impl<X: Loop, Y: Loop> Loop for (X, Y)` when `Foreign`'s impl is
+  outside the module. The floor was the only impl left, so it was picked and the call panicked
+  ("re-entry fn not registered", or "cycle limit reached" with `support_infinite_cycle = false`).
+  Each floor now has a decoy twin, so every trait solver reports the call as ambiguous. A pinned
+  rank is unaffected. Stable's solver already rejected `self.base()`, but nightly's new solver
+  (rust-lang/rust#160619) did not, so such a call that used to run may now fail on nightly. The
+  pair call compiled on every solver, so it may now fail on stable too; it ran only if the call was
+  never reached at the floor. Pin `self.base()` with a bound (`Self: Base`) or a call by path
+  (`crate::m::Base::base(self)`). See the README for the pair.
+- **Ranked engine: an item marked twice (`#[decycle] #[decycle] trait Tr`) is now marked once**, as
+  in the structural engine. A macro that marks the items it emits can produce this. The second
+  marker used to stay on the item and fail: as an unknown attribute (``cannot find attribute
+  `decycle` in this scope``) on a trait, or with "place it inside module annotated with
+  #[decycle]" on a `use`. Arguments on the second marker now give the same error as on the first.
+- **The ranked engine's expansion is now deterministic.** In a module with several `#[decycle]`
+  traits, the generated items came out in a different order on each compilation, and so did the
+  error an up-front check reported first. The items now follow the traits' declaration order.
+- **The value-generic growth check no longer rejects an impl for a qualified-self type**
+  (`impl Eval for <Q as P>::Out`) whose last segment is a member's name. As in the ranked engine,
+  such a type is not a cycle member, so the module now compiles with that engine. The structural
+  engine still reads the type as the member, so there the impl now fails with `E0119`
+  (conflicting implementations) instead of the growth error.
+- **Ranked engine: an error on a `Self` copied from a signature now points at your `Self`.** It
+  used to point at `#[decycle]`, and rustc suggested `&#[decycle]` (for example, an impl for `str`
+  taking `other: Self`). Now it merges with the same error on your impl.
+- **Ranked engine: no run-time panic ("re-entry fn not registered") when a member of a cycle of
+  several impls has a premise on the original trait**, such as `crate::other::Stmt: Tr`, and the
+  recursion passes the floor. The walk behind the re-entry registrations followed such a bound
+  as an edge of the cycle, found no impl to descend into and gave up, and the premise was not
+  shared with the member's siblings. It is now a premise like any other, and it is shared, also
+  when that type has the name of a member (`crate::other::Stmt` beside a member `Stmt`).
 
 ## [0.8.1] — 2026-11-30
 

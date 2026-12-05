@@ -7,8 +7,9 @@
 //!
 //! The union is computed from the impls' *real* predicates rather than re-derived from field types,
 //! so an obligation a caller introduced by hand (or through a generated helper type) is covered too.
-//! Peeled cyclic bounds are excluded: those are the engine's to rank, and copying one onto a sibling
-//! would rank-lower it there as well.
+//! The cycle's own edges are excluded (which predicates those are is the caller's to say,
+//! `is_edge`): those are the engine's to rank, and copying one onto a sibling would rank-lower it
+//! there as well.
 //!
 //! **Scope.** An impl only ever *needs* a sibling's premises when its own rank chain can reach that
 //! sibling's delegating impl — that is, when its (transitive) cyclic bounds obligate it. The caller
@@ -35,17 +36,14 @@ use template_quote::quote;
 ///
 /// `sources[i]` lists the indices (into `impls`) of the impls whose premises `impls[i]` may inherit —
 /// the impls its rank chain can actually reach, as computed by the caller from the obligation edges.
-/// `routed_traits` is the full set of `#[decycle]`-routed trait idents: a predicate whose bound names
-/// any of them in the bare (or `self::`-qualified) spelling is a cycle edge for the engine to rank,
-/// never a premise to copy — copying one onto a sibling would rank-lower it there too, and a
-/// cross-trait edge (`X: Tr2` inside an impl of `Tr`) is stripped downstream exactly like an own-trait
-/// one (`remove_cyclic_bounds` keys on every routed trait), so both spellings are excluded alike.
+/// `is_edge(im, pred)` says whether a predicate of `im` is an edge of the cycle rather than a premise
+/// (see [`is_ranked_edge`]); an edge is never shared.
 ///
 /// A predicate is only injected into an impl that declares every generic parameter it mentions, so a
 /// cycle whose members carry *different* parameters stays well-formed.
 pub(crate) fn share_side_predicates_scoped(
     impls: &mut [&mut ItemImpl],
-    routed_traits: &HashSet<Ident>,
+    is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
     sources: &[Vec<usize>],
 ) {
     debug_assert_eq!(impls.len(), sources.len());
@@ -58,10 +56,9 @@ pub(crate) fn share_side_predicates_scoped(
                 .where_clause
                 .iter()
                 .flat_map(|wc| wc.predicates.iter())
-                // Skip the cyclic bounds (spelled bare or `self::`-qualified, naming any routed
-                // trait): those are decycle's to rank, and copying one onto a sibling would
-                // rank-lower it there too.
-                .filter(|p| !is_bare_trait_pred(p, routed_traits))
+                // Skip the cycle's edges: those are decycle's to rank, and copying one onto a
+                // sibling would rank-lower it there too.
+                .filter(|p| !is_edge(im, p))
                 // `Self` is impl-relative: `Self: Debug` on `impl Tr for A` says *A* is `Debug`, so
                 // copying it onto `impl Tr for B` silently asserts something about a different type
                 // (and fails if B is not `Debug`). Only impl-independent premises can be shared.
@@ -158,7 +155,7 @@ pub(crate) fn share_side_predicates(impls: &mut [&mut ItemImpl], cyclic_marker: 
     let everyone: Vec<Vec<usize>> = (0..impls.len())
         .map(|i| (0..impls.len()).filter(|j| *j != i).collect())
         .collect();
-    share_side_predicates_scoped(impls, &routed, &everyone);
+    share_side_predicates_scoped(impls, &|_, p| is_bare_trait_pred(p, &routed), &everyone);
 }
 
 /// The generic-parameter idents an impl declares — used to decide whether a sibling's predicate can be
@@ -240,6 +237,52 @@ fn freshen_binder_lifetimes(mut pred: WherePredicate, taken: &HashSet<String>) -
         }
     }
     pred
+}
+
+/// The ranked engine's edges, for [`share_side_predicates_scoped`]: a predicate with a bound naming
+/// a routed trait in the bare (or `self::`-qualified) spelling ([`is_bare_trait_pred`]), on a target
+/// the rank chain descends ([`targets_participant`]).
+///
+/// `participants` are the head idents of the impls the engine takes over: the targets
+/// `finalize::remove_cyclic_bounds` reads a bare bound as an edge on, besides `Self` and the impl's
+/// own type parameters. A bare bound on any other target (`crate::other::Leaf: Tr`, `u8: Tr`) is no
+/// edge but a premise on the original trait, which `finalize` keeps un-lowered, and it is shared
+/// like any other premise. (Not sharing it left a sibling unable to prove what the rank chain
+/// reaching this impl demands, so its re-entry fn was never registered, and a recursion past the
+/// floor panicked.)
+///
+/// `im`, `pred` and `participants` must be taken from the impls as `finalize` gets them, after
+/// `nesting::defuse_nesting` renamed the module's own cycle types: before that, the member `Stmt`
+/// and `crate::other::Stmt` have the same head.
+pub(crate) fn is_ranked_edge(
+    im: &ItemImpl,
+    pred: &WherePredicate,
+    routed_traits: &HashSet<Ident>,
+    participants: &HashSet<Ident>,
+) -> bool {
+    is_bare_trait_pred(pred, routed_traits)
+        && targets_participant(pred, participants, &impl_param_idents(im))
+}
+
+/// Is the predicate's bounded type one the ranked chain descends: `Self`, one of the impl's own type
+/// parameters (`params`), or a type whose head is a participant? The same test as
+/// `finalize::remove_cyclic_bounds`, which keys the head by its last segment.
+fn targets_participant(
+    pred: &WherePredicate,
+    heads: &HashSet<Ident>,
+    params: &HashSet<String>,
+) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    if let syn::Type::Path(syn::TypePath { qself: None, path }) = &pt.bounded_ty {
+        if path.is_ident("Self")
+            || (path.segments.len() == 1 && params.contains(&path.segments[0].ident.to_string()))
+        {
+            return true;
+        }
+    }
+    crate::helper::type_head_ident(&pt.bounded_ty).is_some_and(|h| heads.contains(&h))
 }
 
 /// Does the predicate carry a bound the engine treats as a cycle edge — a bare (or

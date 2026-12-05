@@ -21,16 +21,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Full workspace suite: unit tests, integration tests, and doctests.
-      #
-      # This includes the UI tests: `tests/ui.rs` (every program in `tests/ui/*.rs` must fail to
-      # compile with the diagnostics its case names) and `tests/ui/pass/*.rs` (each must compile
-      # and run). They no longer need a pinned toolchain of their own. They used to be trybuild
-      # `.stderr` snapshots, which compare rustc's exact output and so ran in a separate job pinned
-      # to 1.96.0. The cases now assert decycle's own messages in full and rustc's by their
-      # headline, and they hold on 1.96.0, 1.99.1, 1.100.0 and nightly 1.101 alike. A case that a
-      # new rustc release does break fails here, and the weekly schedule above catches it between
-      # PRs.
+      # Full workspace suite: unit tests, integration tests, and doctests. This includes the UI
+      # tests (`tests/ui.rs`), which need no pinned toolchain: they check rustc's messages only by
+      # their headline. A case that a new rustc release breaks fails here, and the weekly schedule
+      # above catches it between PRs.
       - name: cargo test
         run: cargo test --workspace
 

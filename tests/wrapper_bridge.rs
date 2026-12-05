@@ -4,7 +4,7 @@
 //! `Leaf` implementing `Loop` outside it. The wrapper stays ranked next to its member, with what
 //! its impl demands of the other parts as premises. Each type outside the cycle that its chain
 //! reaches gets a bridge: a ranked impl that forwards to the original trait. Where no bridge can
-//! be written, the call is E0283 (`tests/ui/ranked_floor_by_elimination_tuple.rs`).
+//! be written, the call is E0283 (the `ranked_floor_by_elimination_tuple` case in `tests/ui.rs`).
 //!
 //! Each scenario is checked past the floor against a plain-Rust version of the same recursion.
 

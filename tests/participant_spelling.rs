@@ -2,7 +2,8 @@
 //! `self::`-qualified: the trait of an impl, the trait and the types of a bound, and the self type
 //! of an impl, with or without `module = path`. A `self::` spelling is the same participant as the
 //! bare one; any other path names the item itself, the opt-out, which is left as written (a cycle
-//! through one fails to compile: `ui/self_type_path*.rs`, `ui/peel_wrapped_path_member.rs`).
+//! through one fails to compile: the `self_type_path*` and `module_absolute_bound_own_wrapper`
+//! cases in `tests/ui.rs`).
 //!
 //! Every scenario is instantiated under both engines, with and without `module`.
 

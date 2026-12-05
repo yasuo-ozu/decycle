@@ -2,7 +2,7 @@
 //! re-emitted in place, and its textual scope still reaches the (re-emitted) cyclic impl bodies —
 //! including a macro whose body names a cycle type and calls a cyclic method.
 //! Only a macro *definition* passes; an item-position macro call is still rejected
-//! (`tests/ui/ranked_module_macro.rs`).
+//! (the `ranked_module_macro` case in `tests/ui.rs`).
 
 use decycle::decycle;
 

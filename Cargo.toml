@@ -56,12 +56,12 @@ expand_bridge = { path = "tests/expand_bridge" }
 attrcount = { path = "tests/attrcount" }
 # A plain `#[announce(mock = ..)]` trait (`announce_std::fmt::Display`) used with `#[decycle] use`.
 announce-std = "0.3.0"
-# The compile-fail UI tests (`tests/ui.rs`): each `#[subcrate(should_error = ..)]` case becomes a
-# `#[test]` that compiles its fixture with rustc and checks the diagnostics. That test-time harness
-# needs only the `build` feature. The default `precise-diagnostics` keeps the line numbers of a case
-# written inline; the cases here `include!` their fixtures, which keeps them anyway, and the feature
-# would add `proc-macro2/span-locations` to the test build. 0.3.2 is the first version that links
-# the `decycle` built by the running toolchain, and that has `error_count` and `should_not_error`.
+# The UI tests (`tests/ui.rs`): each `#[subcrate(should_error = ..)]` case becomes a `#[test]` that
+# compiles the case with rustc and checks the diagnostics, which needs only the `build` feature. The
+# default `precise-diagnostics` (rustc's line numbers become those of `tests/ui.rs`) is left off: it
+# would add `proc-macro2/span-locations` to the whole test build. 0.3.2 is the first version that
+# links the `decycle` built by the running toolchain, and that has `error_count` and
+# `should_not_error`.
 subcrate = { version = "0.3.2", default-features = false, features = ["build"] }
 [dev-dependencies.syn]
 version = "2.0"
@@ -69,29 +69,6 @@ version = "2.0"
 # one; that is all the suite needs from syn.
 default-features = false
 features = ["clone-impls", "full", "parsing", "printing"]
-
-# Programs that must compile, and run: each is its own crate root (they name their items by
-# `crate::` paths), and its `main` asserts what the program computes. The ones that must NOT compile
-# are the cases of `tests/ui.rs`.
-[[test]]
-name = "ranked_wrapped_bound"
-path = "tests/ui/pass/ranked_wrapped_bound.rs"
-harness = false
-
-[[test]]
-name = "structural_acyclic_is_silent"
-path = "tests/ui/pass/structural_acyclic_is_silent.rs"
-harness = false
-
-[[test]]
-name = "value_generic_no_growth"
-path = "tests/ui/pass/value_generic_no_growth.rs"
-harness = false
-
-[[test]]
-name = "value_generic_other_trait_call"
-path = "tests/ui/pass/value_generic_other_trait_call.rs"
-harness = false
 
 [workspace]
 members = [

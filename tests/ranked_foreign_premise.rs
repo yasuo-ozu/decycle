@@ -1,8 +1,8 @@
 //! A cyclic-trait bound on a foreign, non-member type (`Vec<crate::other::Stmt>: Tr`) stays an
 //! ordinary premise on the original trait. It is not rank-lowered to `TrRanked<Rank>`, which a
 //! foreign head can never prove. So the program compiles and runs when the user supplies the
-//! impl. Without that impl, the error is a plain E0277 on the original trait
-//! (`tests/ui/peel_foreign_last_segment.rs`).
+//! impl. Without that impl, the error is a plain E0277 on the original trait (the
+//! `peel_foreign_last_segment` case in `tests/ui.rs`).
 use decycle::decycle;
 
 pub mod other {

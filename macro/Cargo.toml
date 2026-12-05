@@ -28,5 +28,3 @@ version = "2.0"
 default-features = false
 features = ["clone-impls", "full", "parsing", "printing", "proc-macro"]
 
-[dev-dependencies]
-trybuild = "1.0"

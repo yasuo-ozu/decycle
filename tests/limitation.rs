@@ -1,4 +1,4 @@
-//! Runtime limits of the ranked engine. The compile-time rejections are in `tests/ui/`.
+//! Runtime limits of the ranked engine. The compile-time rejections are in `tests/ui.rs`.
 //!
 //! Some cycles cannot register a re-entry fn, or run in bounded mode past `recurse_level`. They
 //! compile, and fail closed at the floor with a clear panic. The panic must not poison the

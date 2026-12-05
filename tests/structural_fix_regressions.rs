@@ -1,4 +1,4 @@
-//! Structural-engine fixes that change behavior. The matching rejections are in `tests/ui/`.
+//! Structural-engine fixes that change behavior. The matching rejections are in `tests/ui.rs`.
 //!
 //! Tests that are not engine-specific run under both engines (`dual_mod!`/`on_both!`), so the two
 //! engines must agree.
@@ -214,9 +214,9 @@ fn associated_const_resolves_inside_a_cyclic_body() {
 
 // ===== 4. The callback shapes the diagnostics recommend actually work =====
 //
-// A method generic whose bound mentions `Self` (`F: Fn(&Self)`) is rejected (see
-// `tests/ui/structural_method_generic_self_bound.rs`). The error text recommends `fn(&Self)` and
-// `&dyn Fn(&Self)` instead, so this checks that both work.
+// A method generic whose bound mentions `Self` (`F: Fn(&Self)`) is rejected (see the
+// `structural_method_generic_self_bound` case in `tests/ui.rs`). The error text recommends
+// `fn(&Self)` and `&dyn Fn(&Self)` instead, so this checks that both work.
 //
 // Structural only: the ranked engine does not compile this module. Its `Self`-substituted trait
 // loses the elided higher-ranked lifetime ("expected `for<'a> fn(&'a _)`, found

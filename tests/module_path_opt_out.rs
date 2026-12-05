@@ -1,7 +1,7 @@
 //! With `module = path`, the ranked engine reports an opt-out bound on a cycle (`crate::m::C: Loop`
-//! where `C`'s impl leads back) as a decycle error, before rustc overflows on it
-//! (`ui/module_absolute_bound*.rs`). It reports only what is certain to overflow: these modules
-//! name own types by a path too, and must keep compiling and running.
+//! where `C`'s impl leads back) as a decycle error, before rustc overflows on it (the
+//! `module_absolute_bound*` cases in `tests/ui.rs`). It reports only what is certain to overflow:
+//! these modules name own types by a path too, and must keep compiling and running.
 //!
 //! A body calls through an opt-out by its trait's path (`<crate::m::C as crate::m::Loop>::step`):
 //! by method syntax, the call does not compile in the engine's ranked copy of the body (`E0283`).

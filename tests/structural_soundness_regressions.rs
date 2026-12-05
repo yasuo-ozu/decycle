@@ -211,7 +211,7 @@ fn receiver_shapes_generics_apit_and_assoc_items() {
 
 // ---- #7: args whose type mentions `Self` inside a fn pointer or `dyn Fn` ----
 // Structural casts them into terminator space. `impl Fn(&Self)` cannot be cast (its target has no
-// name) and is rejected (see `tests/ui/structural_impl_fn_self_arg.rs`).
+// name) and is rejected (see the `structural_impl_fn_self_arg` case in `tests/ui.rs`).
 #[decycle(structural)]
 mod self_args {
     #[decycle]

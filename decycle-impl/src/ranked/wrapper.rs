@@ -23,8 +23,8 @@
 //! E0119. So there is no bridge for a type an impl taken over might implement, for a type spelled
 //! by a relative path, or for two spellings that may name one type as far as the paths show (the
 //! same last segment). A type alias declared outside the module is not visible here: if it and
-//! another path name one type, both get a bridge, and the build fails with E0119
-//! (`tests/ui/wrapper_bridge_outside_alias.rs`).
+//! another path name one type, both get a bridge, and the build fails with E0119 (the
+//! `wrapper_bridge_outside_alias` case in `tests/ui.rs`).
 
 use super::*;
 use syn::visit_mut::VisitMut;

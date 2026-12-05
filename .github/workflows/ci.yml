@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Toolchain drift is invisible to a push-only trigger: the `ui` snapshots and the floating-stable
-  # clippy job both depend on whatever rustc ships next, so without a timer a break only surfaces on
-  # whichever unlucky PR comes after the release.
+  # Toolchain drift is invisible to a push-only trigger: the UI tests (which check rustc's
+  # diagnostics) and the floating-stable clippy job both depend on whatever rustc ships next, so
+  # without a timer a break only surfaces on whichever unlucky PR comes after the release.
   schedule:
     - cron: "0 6 * * 1"
 
@@ -21,36 +21,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Full workspace suite: unit tests, integration tests, and doctests.
-      #
-      # The snapshot half of the trybuild suite is `#[ignore]`d (see tests/trybuild.rs) so it is
-      # skipped here without a name filter and runs in the `ui` job below instead. The old spelling
-      # was `-- --skip ui`, which is a SUBSTRING match: it happened to catch only `fn ui`, but any
-      # later test whose name contained "ui" would have been silently dropped from the required job.
-      # `tests/ui/pass/*` still runs here, because a must-compile case has no snapshot and therefore
-      # cannot drift — a failure there is always a real regression.
+      # Full workspace suite: unit tests, integration tests, and doctests. This includes the UI
+      # tests (`tests/ui.rs`), which need no pinned toolchain: they check rustc's messages only by
+      # their headline. A case that a new rustc release breaks fails here, and the weekly schedule
+      # above catches it between PRs.
       - name: cargo test
         run: cargo test --workspace
-
-  # The `.stderr` snapshots are compared against rustc's exact diagnostics, so they are version
-  # sensitive and must run on a PINNED toolchain — on a floating `stable` a new release silently
-  # invalidates them. This job is REQUIRED. It used to be a `continue-on-error: true` step, which
-  # meant every diagnostic the crate pins — the `async fn` rejection, the RPITIT and trait-object
-  # rejections, `recurse_level = 0`, the growth checks, ~40 others — could regress with CI green.
-  # (When this was audited on 2026-08-15 the snapshots were in fact broken: 25 of 39 cases
-  # mismatched on a then-current stable, and nobody had noticed.)
-  #
-  # To re-bless after an intentional diagnostic change, use the SAME toolchain:
-  #   TRYBUILD=overwrite cargo +1.96.0 test --test trybuild -- --ignored
-  # Bumping the pin is a deliberate act: change it here and re-bless in the same commit.
-  ui:
-    name: ui snapshots (pinned 1.96.0)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --test trybuild -- --ignored
 
   msrv:
     name: build (1.71.0 MSRV)
@@ -71,8 +47,8 @@ jobs:
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: cargo +stable generate-lockfile
-      # The declared MSRV covers *building the published library*, not the test suite: the
-      # dev-dependency `trybuild` needs a newer rustc, so `cargo test` cannot run on this floor.
+      # The declared MSRV covers *building the published library*, not the test suite, which is
+      # not held to this floor.
       #
       # 1.71 is measured, and it is only reachable because `safegraph` is taken with
       # `default-features = false`. Its default `matrix` feature pulls `sprs`, which declares

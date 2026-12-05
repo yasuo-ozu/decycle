@@ -2,10 +2,10 @@
 //!
 //! The cycle is solved on the module as written, where only a bare or `self::` name is the
 //! module's. A bound spelled by a path (`crate::m::Term: Eval`) is the opt-out, as without `module`
-//! (see `ui/module_absolute_bound*.rs`). In the re-emitted items, each bare or `self::` name of a
-//! module type or trait becomes `<module>::X`, so `#[announce]` (which needs absolute paths)
-//! accepts bare fields. Absolute paths written in them stay as they are. A path that is not the
-//! module's is an error (`ui/module_wrong_path.rs`, `ui/module_missing_path.rs`).
+//! (see the `module_absolute_bound*` cases in `tests/ui.rs`). In the re-emitted items, each bare
+//! or `self::` name of a module type or trait becomes `<module>::X`, so `#[announce]` (which needs
+//! absolute paths) accepts bare fields. Absolute paths written in them stay as they are. A path
+//! that is not the module's is an error (the `module_wrong_path` and `module_missing_path` cases).
 //!
 //! Each scenario runs under both engines. The module paths are written out at each use, since
 //! they are what is tested.

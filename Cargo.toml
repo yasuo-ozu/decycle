@@ -54,9 +54,15 @@ alsorank_bridge = { path = "tests/alsorank_bridge" }
 expand_bridge = { path = "tests/expand_bridge" }
 # Counts its own expansions, so a test can pin that a method attribute macro runs exactly once.
 attrcount = { path = "tests/attrcount" }
-trybuild = "1.0"
 # A plain `#[announce(mock = ..)]` trait (`announce_std::fmt::Display`) used with `#[decycle] use`.
 announce-std = "0.3.0"
+# The UI tests (`tests/ui.rs`): each `#[subcrate(should_error = ..)]` case becomes a `#[test]` that
+# compiles the case with rustc and checks the diagnostics, which needs only the `build` feature. The
+# default `precise-diagnostics` (rustc's line numbers become those of `tests/ui.rs`) is left off: it
+# would add `proc-macro2/span-locations` to the whole test build. 0.3.2 is the first version that
+# links the `decycle` built by the running toolchain, and that has `error_count` and
+# `should_not_error`.
+subcrate = { version = "0.3.2", default-features = false, features = ["build"] }
 [dev-dependencies.syn]
 version = "2.0"
 # `structural::process_module` takes a `syn::ItemMod`, so `tests/deterministic_expansion.rs` builds

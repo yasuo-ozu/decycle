@@ -69,8 +69,8 @@ fn announced_trait_is_an_ordinary_trait() {
 }
 
 // `decycle::check(structural)` checks the structural engine's rules, which allow a default on a
-// generic param (the ranked engine does not; see `tests/ui/check_default_param.rs`). A use site
-// may leave out the defaulted argument.
+// generic param (the ranked engine does not; see the `check_default_param` case in
+// `tests/ui.rs`). A use site may leave out the defaulted argument.
 #[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
 pub trait Weigh<T = u8> {
     fn weigh(&self, t: T, depth: usize) -> usize;

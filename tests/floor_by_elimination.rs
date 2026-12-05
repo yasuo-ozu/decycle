@@ -2,11 +2,11 @@
 //!
 //! Two calls leave the rank to inference with only the floors left: `self.base()` in an impl of
 //! another trait with no `Self: Base` bound, and a method call through a module impl whose step
-//! impl cannot apply. Each floor has a decoy twin, so such a call is E0283
-//! (`tests/ui/ranked_floor_by_elimination*.rs`), not a run-time panic. The spellings below fix the
-//! rank and must compile and run past the floor on every solver: a `Self: Base` bound, a
-//! supertrait (`trait Eval: Base`), and a call by path through the public trait. A pair impl with
-//! a part outside the module can also be called by method (`tests/wrapper_bridge.rs`).
+//! impl cannot apply. Each floor has a decoy twin, so such a call is E0283 (the
+//! `ranked_floor_by_elimination*` cases in `tests/ui.rs`), not a run-time panic. The spellings
+//! below fix the rank and must compile and run past the floor on every solver: a `Self: Base`
+//! bound, a supertrait (`trait Eval: Base`), and a call by path through the public trait. A pair
+//! impl with a part outside the module can also be called by method (`tests/wrapper_bridge.rs`).
 
 #![allow(dead_code)]
 

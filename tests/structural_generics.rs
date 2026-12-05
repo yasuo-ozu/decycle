@@ -26,8 +26,8 @@ mod terminator_carries_predicates {
         }
 
         // The cyclic bound below is wrapped, so structural strips it and asserts that the
-        // container forwards the trait (see `wrapped_bound_not_forwarded.rs`). This impl forwards
-        // it, like syan's `Box<T>: Parse<Atom>`.
+        // container forwards the trait (see the `wrapped_bound_not_forwarded` case in
+        // `tests/ui.rs`). This impl forwards it, like syan's `Box<T>: Parse<Atom>`.
         impl<T: Tr> Tr for Box<T> {
             fn total(&self) -> usize {
                 (**self).total()

@@ -7,8 +7,8 @@
 //! (else E0277). The reduced predicates have no cycle and hold at the call site, inside the
 //! terminator impl that carries them.
 //!
-//! Both cyclic traits take their own generic param, bounded in the impl's `where` clause rather
-//! than inline on the param.
+//! The first two modules bound the param in the impl's `where` clause. The last two bound it inline
+//! (`impl<A: HasOut>`), which the declaration must restate as well.
 #![allow(dead_code)]
 
 use decycle::decycle;
@@ -141,4 +141,116 @@ fn an_argument_may_project_through_a_param_bound() {
     let n = arg::Node(1, Box::new(arg::Leaf(2)));
     // 1 + 10 + (2 + 10) + 100
     assert_eq!(<_ as Fold<Tag>>::fold(&n, 10, Wrap(100)), 123);
+}
+
+// As `ret`, with the param bounded inline: `impl<A: HasOut<Out = i64>>`.
+#[decycle(structural)]
+mod inline_ret {
+    use super::HasOut;
+
+    #[decycle]
+    pub trait Eval<A: HasOut> {
+        fn eval(&self) -> <A as HasOut>::Out;
+    }
+
+    pub struct Lit(pub i64);
+    pub struct Sum(pub Box<Lit>, pub Box<Sum2>);
+    pub struct Sum2(pub i64);
+
+    impl<A: HasOut<Out = i64>> Eval<A> for Lit {
+        fn eval(&self) -> <A as HasOut>::Out {
+            self.0
+        }
+    }
+
+    impl<A: HasOut<Out = i64>> Eval<A> for Sum
+    where
+        Lit: Eval<A>,
+        Sum2: Eval<A>,
+    {
+        fn eval(&self) -> <A as HasOut>::Out {
+            <Lit as Eval<A>>::eval(&self.0) + <Sum2 as Eval<A>>::eval(&self.1)
+        }
+    }
+
+    impl<A: HasOut<Out = i64>> Eval<A> for Sum2
+    where
+        Sum: Eval<A>,
+    {
+        fn eval(&self) -> <A as HasOut>::Out {
+            self.0
+        }
+    }
+}
+
+#[test]
+fn a_return_type_may_project_through_an_inline_param_bound() {
+    use inline_ret::Eval;
+    let e = inline_ret::Sum(Box::new(inline_ret::Lit(3)), Box::new(inline_ret::Sum2(4)));
+    assert_eq!(<_ as Eval<Tag>>::eval(&e), 7);
+}
+
+// A premise that projects through a param bounded inline (`impl<A, H: Delims>`, then
+// `<H as Delims>::Open: Count<A>`). The param is not the trait's own, so only the impl states its
+// bound.
+pub trait Delims {
+    type Open: Default;
+}
+pub struct Brackets;
+impl Delims for Brackets {
+    type Open = premise::Paren;
+}
+
+#[decycle(structural)]
+mod premise {
+    use super::Delims;
+    use core::marker::PhantomData;
+
+    #[decycle]
+    pub trait Count<A> {
+        fn count(&self, depth: usize) -> i64;
+    }
+
+    #[derive(Default)]
+    pub struct Paren;
+    pub struct List<H>(pub PhantomData<H>);
+    pub struct Item<H>(pub PhantomData<H>);
+
+    impl<A> Count<A> for Paren {
+        fn count(&self, _depth: usize) -> i64 {
+            100
+        }
+    }
+
+    impl<A, H: Delims> Count<A> for List<H>
+    where
+        Item<H>: Count<A>,
+        <H as Delims>::Open: Count<A>,
+    {
+        fn count(&self, depth: usize) -> i64 {
+            if depth == 0 {
+                return 0;
+            }
+            let open = <H as Delims>::Open::default();
+            <<H as Delims>::Open as Count<A>>::count(&open, depth)
+                + <Item<H> as Count<A>>::count(&Item(PhantomData), depth - 1)
+        }
+    }
+
+    impl<A, H: Delims> Count<A> for Item<H>
+    where
+        List<H>: Count<A>,
+    {
+        fn count(&self, depth: usize) -> i64 {
+            1 + <List<H> as Count<A>>::count(&List(PhantomData), depth)
+        }
+    }
+}
+
+#[test]
+fn a_premise_may_project_through_an_inline_param_bound() {
+    use premise::Count;
+    let l = premise::List::<Brackets>(core::marker::PhantomData);
+    // Three rounds of 100 + 1.
+    assert_eq!(<_ as Count<()>>::count(&l, 3), 303);
 }

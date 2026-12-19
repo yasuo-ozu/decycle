@@ -3,6 +3,18 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Structural: a type parameter bounded inline can be projected through again.** With
+  `impl<A, H: Delims> Tr<A> for List<H> where <H as Delims>::Open: Tr<A>`, the method failed with
+  `E0277` (`H: Delims` is not satisfied) at the module. The local `__DecycleBody` trait repeated
+  the impl's `where` clause, but not the bounds written on the parameters. The same happened when
+  the method's signature projected through such a parameter (`impl<A: HasOut>` with
+  `-> <A as HasOut>::Out`). The trait now repeats the parameters' inline bounds too, except
+  `?Sized`. Writing the bound in the `where` clause was the workaround.
+
 ## [0.9.0] — 2026-12-05
 
 This release breaks existing code (see **Changed** and **Removed**).

@@ -612,13 +612,25 @@ fn rec_method(
 /// re-state the `reduced` predicates. They are cycle-free, and provable at the only call site,
 /// the terminator impl. The body impl uses `local`, a superset, so it satisfies them.
 ///
+/// The type params' inline bounds are re-stated too (`impl<H: Delims>` gives `H: Delims`), since a
+/// predicate may project through such a param (`<H as Delims>::Open: Tr<A>`). A `?Sized` is kept:
+/// the `Bare` params have no relaxation of their own, so it relaxes them as in the impl, just as a
+/// `where H: ?Sized` is copied with the `where` clause.
+///
 /// Predicates whose bounds mention `Self` are skipped. `Self` is the terminator in the enclosing
 /// impl but the natural type here, so the meaning would change.
 fn body_trait_where(outer: &syn::Generics) -> TokenStream {
-    let preds: Vec<&WherePredicate> = outer
-        .where_clause
+    let inline: Vec<WherePredicate> = outer
+        .type_params()
+        .filter(|tp| !tp.bounds.is_empty())
+        .map(|tp| {
+            let (ident, bounds) = (&tp.ident, &tp.bounds);
+            parse_quote!(#ident: #bounds)
+        })
+        .collect();
+    let preds: Vec<&WherePredicate> = inline
         .iter()
-        .flat_map(|w| &w.predicates)
+        .chain(outer.where_clause.iter().flat_map(|w| &w.predicates))
         .filter(|p| !matches!(p, WherePredicate::Type(pt) if bounds_mention_self(&pt.bounds)))
         .collect();
     quote!(#(if !preds.is_empty()) { where #(#preds),* })

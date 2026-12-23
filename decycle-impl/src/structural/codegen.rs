@@ -613,26 +613,19 @@ fn rec_method(
 /// the terminator impl. The body impl uses `local`, a superset, so it satisfies them.
 ///
 /// The type params' inline bounds are re-stated too (`impl<H: Delims>` gives `H: Delims`), since a
-/// predicate may project through such a param (`<H as Delims>::Open: Tr<A>`). A `?Sized` is left
-/// out: the `Bare` params are `Sized`, as before.
+/// predicate may project through such a param (`<H as Delims>::Open: Tr<A>`). A `?Sized` is kept:
+/// the `Bare` params have no relaxation of their own, so it relaxes them as in the impl, just as a
+/// `where H: ?Sized` is copied with the `where` clause.
 ///
 /// Predicates whose bounds mention `Self` are skipped. `Self` is the terminator in the enclosing
 /// impl but the natural type here, so the meaning would change.
 fn body_trait_where(outer: &syn::Generics) -> TokenStream {
     let inline: Vec<WherePredicate> = outer
         .type_params()
-        .filter_map(|tp| {
-            let bounds: Punctuated<syn::TypeParamBound, syn::Token![+]> = tp
-                .bounds
-                .iter()
-                .filter(|b| {
-                    !matches!(b, syn::TypeParamBound::Trait(tb)
-                        if matches!(tb.modifier, syn::TraitBoundModifier::Maybe(_)))
-                })
-                .cloned()
-                .collect();
-            let ident = &tp.ident;
-            (!bounds.is_empty()).then(|| parse_quote!(#ident: #bounds))
+        .filter(|tp| !tp.bounds.is_empty())
+        .map(|tp| {
+            let (ident, bounds) = (&tp.ident, &tp.bounds);
+            parse_quote!(#ident: #bounds)
         })
         .collect();
     let preds: Vec<&WherePredicate> = inline

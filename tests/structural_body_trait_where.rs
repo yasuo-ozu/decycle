@@ -7,8 +7,9 @@
 //! (else E0277). The reduced predicates have no cycle and hold at the call site, inside the
 //! terminator impl that carries them.
 //!
-//! The first two modules bound the param in the impl's `where` clause. The last two bound it inline
-//! (`impl<A: HasOut>`), which the declaration must restate as well.
+//! The first two modules bound the param in the impl's `where` clause. The others bound it inline
+//! (`impl<A: HasOut>`, `impl<A, H: Delims>`), which the declaration must restate as well, a
+//! `?Sized` included.
 #![allow(dead_code)]
 
 use decycle::decycle;
@@ -252,5 +253,122 @@ fn a_premise_may_project_through_an_inline_param_bound() {
     use premise::Count;
     let l = premise::List::<Brackets>(core::marker::PhantomData);
     // Three rounds of 100 + 1.
+    assert_eq!(<_ as Count<()>>::count(&l, 3), 303);
+}
+
+// The premise in its short form (`H::Open`), on a param that is also `?Sized` inline. The
+// `?Sized` must reach the declaration too, as one in the `where` clause always did.
+impl Delims for str {
+    type Open = unsized_short::Paren;
+}
+
+#[decycle(structural)]
+mod unsized_short {
+    use super::Delims;
+    use core::marker::PhantomData;
+
+    #[decycle]
+    pub trait Count<A> {
+        fn count(&self, depth: usize) -> i64;
+    }
+
+    #[derive(Default)]
+    pub struct Paren;
+    pub struct List<H: ?Sized>(pub PhantomData<H>);
+    pub struct Item<H: ?Sized>(pub PhantomData<H>);
+
+    impl<A> Count<A> for Paren {
+        fn count(&self, _depth: usize) -> i64 {
+            100
+        }
+    }
+
+    impl<A, H: ?Sized + Delims> Count<A> for List<H>
+    where
+        Item<H>: Count<A>,
+        H::Open: Count<A>,
+    {
+        fn count(&self, depth: usize) -> i64 {
+            if depth == 0 {
+                return 0;
+            }
+            <H::Open as Count<A>>::count(&H::Open::default(), depth)
+                + <Item<H> as Count<A>>::count(&Item(PhantomData), depth - 1)
+        }
+    }
+
+    impl<A, H: ?Sized + Delims> Count<A> for Item<H>
+    where
+        List<H>: Count<A>,
+    {
+        fn count(&self, depth: usize) -> i64 {
+            1 + <List<H> as Count<A>>::count(&List(PhantomData), depth)
+        }
+    }
+}
+
+#[test]
+fn an_unsized_param_and_the_short_form_are_restated() {
+    use unsized_short::Count;
+    let l = unsized_short::List::<str>(core::marker::PhantomData);
+    assert_eq!(<_ as Count<()>>::count(&l, 3), 303);
+}
+
+// A param bounded inline with a lifetime as well (`H: Delims + 'a`).
+pub struct Braces;
+impl Delims for Braces {
+    type Open = outlives::Paren;
+}
+
+#[decycle(structural)]
+mod outlives {
+    use super::Delims;
+    use core::marker::PhantomData;
+
+    #[decycle]
+    pub trait Count<A> {
+        fn count(&self, depth: usize) -> i64;
+    }
+
+    #[derive(Default)]
+    pub struct Paren;
+    pub struct List<'a, H>(pub PhantomData<&'a H>);
+    pub struct Item<'a, H>(pub PhantomData<&'a H>);
+
+    impl<A> Count<A> for Paren {
+        fn count(&self, _depth: usize) -> i64 {
+            100
+        }
+    }
+
+    impl<'a, A, H: Delims + 'a> Count<A> for List<'a, H>
+    where
+        Item<'a, H>: Count<A>,
+        <H as Delims>::Open: Count<A> + 'a,
+    {
+        fn count(&self, depth: usize) -> i64 {
+            if depth == 0 {
+                return 0;
+            }
+            let open = <H as Delims>::Open::default();
+            <<H as Delims>::Open as Count<A>>::count(&open, depth)
+                + <Item<'a, H> as Count<A>>::count(&Item(PhantomData), depth - 1)
+        }
+    }
+
+    impl<'a, A, H: Delims + 'a> Count<A> for Item<'a, H>
+    where
+        List<'a, H>: Count<A>,
+    {
+        fn count(&self, depth: usize) -> i64 {
+            1 + <List<'a, H> as Count<A>>::count(&List(PhantomData), depth)
+        }
+    }
+}
+
+#[test]
+fn a_param_with_a_lifetime_bound_is_restated() {
+    use outlives::Count;
+    let l = outlives::List::<Braces>(core::marker::PhantomData);
     assert_eq!(<_ as Count<()>>::count(&l, 3), 303);
 }

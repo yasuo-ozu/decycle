@@ -245,7 +245,9 @@ fn a_dependency_with_a_bound_left_to_rustc_stays() {
     let impls: Vec<ItemImpl> = vec![
         parse_quote!(impl Tr for A where B: Tr, L<A>: Tr, u8: Tr { }),
         parse_quote!(impl Tr for B where A: Tr { }),
-        parse_quote!(impl<T> Tr for L<T> where T::E: Tr { }),
+        parse_quote!(
+            impl<T> Tr for L<T> where T::E: Tr {}
+        ),
         parse_quote!(impl Tr for u8 { }),
     ];
     let out = solve(&traits, &[], &impls);

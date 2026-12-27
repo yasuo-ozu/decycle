@@ -32,6 +32,11 @@ fn expanded(graph_of: &ItemMod, module: ItemMod, listed: &[Path]) -> String {
     )
 }
 
+/// `module` rewritten with its own graph.
+fn rewritten(module: ItemMod, listed: &[Path]) -> String {
+    expanded(&module.clone(), module, listed)
+}
+
 fn node(kind: NodeKind, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
     ObligationNode {
         kind,
@@ -271,6 +276,130 @@ fn node_types_in_the_headers_arguments_are_spelled_bare() {
     };
     assert_eq!(
         expanded(&m.clone(), m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A bound is copied as written: its associated-type constraints (`Out = u8`) stay, whether the
+/// bound is on a node type or peeled. They used to be dropped, since the bound was rebuilt from
+/// the target's header.
+#[test]
+fn associated_type_constraints_are_kept() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr { type Out; }
+            impl crate::m::Tr for Expr where Stmt: crate::m::Tr<Out = u8> {}
+            impl crate::m::Tr for Stmt {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr { type Out; }
+            impl Tr for Expr where Stmt: Tr<Out = u8> {}
+            impl Tr for Stmt {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<A> { type Out; }
+            impl<A> crate::m::Tr<A> for Expr where Vec<Stmt>: crate::m::Tr<A, Out = u8> {}
+            impl<A2> crate::m::Tr<A2> for Stmt {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<A> { type Out; }
+            impl<A> Tr<A> for Expr where Vec<Stmt>: Tr<A, Out = u8> {}
+            impl<A2> Tr<A2> for Stmt {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A lifetime the target's header leaves out (`Stmt<'_>`, `Tr<'_>`, `Leaf<&u8>`) never gets into
+/// a where clause, where `'_` and a bare `&` are not allowed (`E0637`): the bound keeps its own
+/// lifetimes.
+#[test]
+fn a_lifetime_left_out_of_a_header_stays_out_of_where_clauses() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<'x> {}
+            impl<'a> crate::m::Tr<'a> for Expr<'a> where Stmt<'a>: crate::m::Tr<'a> {}
+            impl crate::m::Tr<'_> for Stmt<'_> {}
+            impl<'a> crate::m::Tr<'a> for Wrap<'a> where Leaf<&'a u8>: crate::m::Tr<'a> {}
+            impl crate::m::Tr<'_> for Leaf<&u8> {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<'x> {}
+            impl<'a> Tr<'a> for Expr<'a> where Stmt<'a>: Tr<'a> {}
+            impl Tr<'_> for Stmt<'_> {}
+            impl<'a> Tr<'a> for Wrap<'a> where Leaf<&'a u8>: Tr<'a> {}
+            impl Tr<'_> for Leaf<&u8> {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A bound whose arguments the target's parameters could not be given back in (a const parameter
+/// matched to a path, `K` to `consts::N`) is kept: it is copied, not rebuilt. It used to be dropped.
+#[test]
+fn a_bound_with_a_const_argument_is_kept() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl crate::m::Tr for Expr where Stmt<consts::N, [u8; consts::N]>: crate::m::Tr {}
+            impl<const K: usize> crate::m::Tr for Stmt<K, [u8; K]> {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr {}
+            impl Tr for Expr where Stmt<consts::N, [u8; consts::N]>: Tr {}
+            impl<const K: usize> Tr for Stmt<K, [u8; K]> {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// Two impls of one trait for one type are two impl nodes, matched by their whole header, so each
+/// gets its own where clause. They used to share one where clause, which named the other impl's
+/// parameters.
+#[test]
+fn two_impls_of_one_type_and_trait_keep_their_own_where_clauses() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl<T: Clone> crate::m::Tr<Vec<T>> for A where B: crate::m::Tr<Vec<T>> {}
+            impl<U: Copy> crate::m::Tr<Option<U>> for A where U: Default {}
+            impl<V> crate::m::Tr<V> for B {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<X> {}
+            impl<T: Clone> Tr<Vec<T>> for A where B: Tr<Vec<T>> {}
+            impl<U: Copy> Tr<Option<U>> for A where U: Default {}
+            impl<V> Tr<V> for B {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
         expected.to_token_stream().to_string()
     );
 }

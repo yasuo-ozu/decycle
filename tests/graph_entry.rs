@@ -487,3 +487,290 @@ fn ranked_spells_node_types_in_a_headers_arguments_bare() {
 fn structural_spells_node_types_in_a_headers_arguments_bare() {
     check_qualified_args!(qualified_args_structural);
 }
+
+/// Target headers that leave a lifetime out (`Stmt<'_>`, `Leaf<&u8>`). The bound toward such a
+/// header used to be rebuilt from it, which put `'_` or a bare `&` in a where clause (`E0637`).
+/// Now the bound is copied as written (`Stmt<'a>`, `Leaf<&'a u8>`).
+macro_rules! anon_lifetime {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::$m::Tr)]
+        pub mod $m {
+            #[decycle]
+            pub trait Tr {
+                fn depth(&self) -> usize;
+            }
+
+            pub struct Expr<'a>(pub Option<&'a Stmt<'a>>);
+            pub struct Stmt<'a>(pub Option<&'a Expr<'a>>);
+            pub struct Wrap<'a>(pub Option<Box<Leaf<&'a u8>>>);
+            pub struct Leaf<T>(pub T);
+
+            impl<'a> crate::$m::Tr for Expr<'a>
+            where
+                Stmt<'a>: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.map_or(0, |s| s.depth() + 1)
+                }
+            }
+
+            impl crate::$m::Tr for Stmt<'_>
+            where
+                Expr<'static>: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    0
+                }
+            }
+
+            impl<'a> crate::$m::Tr for Wrap<'a>
+            where
+                Leaf<&'a u8>: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |l| l.depth() + 1)
+                }
+            }
+
+            impl crate::$m::Tr for Leaf<&u8> {
+                fn depth(&self) -> usize {
+                    *self.0 as usize
+                }
+            }
+        }
+    };
+}
+
+anon_lifetime!(anon_lifetime_ranked, ranked_with_graph);
+anon_lifetime!(anon_lifetime_structural, structural_with_graph);
+
+macro_rules! check_anon_lifetime {
+    ($m:ident) => {{
+        use $m::{Expr, Leaf, Stmt, Tr, Wrap};
+        let stmt = Stmt(None);
+        assert_eq!(Expr(Some(&stmt)).depth(), 1, "{}", stringify!($m));
+        let three = 3u8;
+        assert_eq!(
+            Wrap(Some(Box::new(Leaf(&three)))).depth(),
+            4,
+            "{}",
+            stringify!($m)
+        );
+    }};
+}
+
+#[test]
+fn ranked_copies_a_bound_toward_a_header_that_leaves_a_lifetime_out() {
+    check_anon_lifetime!(anon_lifetime_ranked);
+}
+
+#[test]
+fn structural_copies_a_bound_toward_a_header_that_leaves_a_lifetime_out() {
+    check_anon_lifetime!(anon_lifetime_structural);
+}
+
+/// A target header with `'_` in its trait (`impl Tr<'_> for Stmt`). The bound toward it used to
+/// get `Tr<'_>` (`E0637`). The ranked engine rejects such a header even in a plain module
+/// (`E0637`), so this runs on the structural engine only.
+#[expand_bridge::structural_with_graph(crate::anon_trait_lifetime::Tr)]
+pub mod anon_trait_lifetime {
+    #[decycle]
+    pub trait Tr<'x> {
+        fn depth(&self, s: &'x str) -> usize;
+    }
+
+    pub struct Expr(pub Option<Box<Stmt>>);
+    pub struct Stmt(pub Option<Box<Expr>>);
+
+    impl<'a> crate::anon_trait_lifetime::Tr<'a> for Expr
+    where
+        Stmt: crate::anon_trait_lifetime::Tr<'a>,
+    {
+        fn depth(&self, s: &'a str) -> usize {
+            self.0.as_ref().map_or(0, |t| t.depth(s) + 1)
+        }
+    }
+
+    impl crate::anon_trait_lifetime::Tr<'_> for Stmt {
+        fn depth(&self, s: &str) -> usize {
+            s.len()
+        }
+    }
+}
+
+#[test]
+fn structural_copies_a_bound_toward_a_header_with_an_anonymous_trait_lifetime() {
+    use anon_trait_lifetime::{Expr, Stmt, Tr};
+    assert_eq!(Expr(Some(Box::new(Stmt(None)))).depth("abc"), 4);
+}
+
+pub mod boxed {
+    #[decycle::decycle]
+    pub trait Tr {
+        fn depth(&self) -> usize;
+    }
+
+    impl<T: crate::boxed::Tr> crate::boxed::Tr for ::std::boxed::Box<T> {
+        fn depth(&self) -> usize {
+            (**self).depth()
+        }
+    }
+}
+
+/// A cycle written with `Self` inside the bound (`Box<Self>: Tr`). `Self` there stands for the
+/// impl's type, so the bound reaches the impl and is spelled bare. It used to stay a premise,
+/// spelled `crate::boxed::Tr`, which the engine read as an opt-out (`E0275`). The ranked engine
+/// overflows on `Box<Self>: Tr` even in a plain module (`E0275`), so this runs on the structural
+/// engine only.
+#[expand_bridge::structural_with_graph(crate::boxed::Tr)]
+pub mod self_list {
+    #[decycle]
+    use crate::boxed::Tr;
+
+    pub struct List(pub Option<Box<List>>);
+
+    impl crate::boxed::Tr for List
+    where
+        Box<Self>: crate::boxed::Tr,
+    {
+        fn depth(&self) -> usize {
+            self.0.as_ref().map_or(0, |b| b.depth() + 1)
+        }
+    }
+}
+
+#[test]
+fn structural_takes_a_cycle_through_box_of_self() {
+    use crate::boxed::Tr;
+    let mut l = self_list::List(None);
+    for _ in 0..30 {
+        l = self_list::List(Some(Box::new(l)));
+    }
+    assert_eq!(l.depth(), 30);
+}
+
+/// Two impls of one trait for one type, in a cycle through `B`. Each impl is its own node, so each
+/// keeps its own where clause (they used to share one, which named the other impl's parameters:
+/// `E0425`), and `A: Tr<V>` reaches both. The structural engine rejects `A: Tr<V>` toward these
+/// two impls even in a plain module (`E0277`), so this runs on the ranked engine only.
+#[expand_bridge::ranked_with_graph(crate::two_impls::Tr)]
+pub mod two_impls {
+    #[decycle]
+    pub trait Tr<X> {
+        fn f(&self, n: usize) -> usize;
+    }
+
+    pub struct A;
+    pub struct B;
+
+    impl<T: ::core::clone::Clone> crate::two_impls::Tr<Vec<T>> for A
+    where
+        B: crate::two_impls::Tr<Vec<T>>,
+    {
+        fn f(&self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                B.f(n - 1) + 1
+            }
+        }
+    }
+
+    impl<U> crate::two_impls::Tr<Option<U>> for A
+    where
+        U: ::core::marker::Copy + ::core::default::Default,
+    {
+        fn f(&self, _n: usize) -> usize {
+            let _unused = U::default();
+            100
+        }
+    }
+
+    impl<V> crate::two_impls::Tr<V> for B
+    where
+        A: crate::two_impls::Tr<V>,
+    {
+        fn f(&self, n: usize) -> usize {
+            A.f(n)
+        }
+    }
+}
+
+#[test]
+fn ranked_keeps_the_where_clauses_of_two_impls_of_one_type_and_trait() {
+    use two_impls::{Tr, A, B};
+    assert_eq!(<A as Tr<Vec<u8>>>::f(&A, 30), 30);
+    assert_eq!(<B as Tr<Vec<u8>>>::f(&B, 30), 30);
+    assert_eq!(<A as Tr<Option<u8>>>::f(&A, 30), 100);
+    assert_eq!(<B as Tr<Option<u8>>>::f(&B, 30), 100);
+}
+
+pub mod outer {
+    #[decycle::decycle]
+    pub trait Tr<A> {
+        type Out;
+        fn get(&self, a: &A) -> Self::Out;
+    }
+
+    impl<A, T: crate::outer::Tr<A, Out = u8>> crate::outer::Tr<A> for ::std::vec::Vec<T> {
+        type Out = u8;
+        fn get(&self, a: &A) -> u8 {
+            self.iter().map(|t| t.get(a)).sum()
+        }
+    }
+}
+
+/// Cycle bounds with an associated-type constraint (`Out = u8`), on a node type and peeled. The
+/// rebuild copies them with the constraint, and the structural engine takes them. The ranked
+/// engine rejects such cycle bounds even in a plain module, so this runs on the structural engine
+/// only.
+#[expand_bridge::structural_with_graph(crate::outer::Tr)]
+pub mod assoc_constraint {
+    #[decycle]
+    use crate::outer::Tr;
+
+    pub struct Expr(pub Vec<Stmt>);
+    pub struct Stmt(pub Option<Box<Expr>>, pub Option<Box<Leaf>>);
+    pub struct Leaf;
+
+    impl<A> crate::outer::Tr<A> for Expr
+    where
+        Vec<Stmt>: crate::outer::Tr<A, Out = u8>,
+    {
+        type Out = u8;
+        fn get(&self, a: &A) -> u8 {
+            self.0.get(a) + 1
+        }
+    }
+
+    impl<A> crate::outer::Tr<A> for Stmt
+    where
+        Expr: crate::outer::Tr<A, Out = u8>,
+        Leaf: crate::outer::Tr<A, Out = u8>,
+    {
+        type Out = u8;
+        fn get(&self, a: &A) -> u8 {
+            self.0.as_ref().map_or(0, |e| e.get(a)) + self.1.as_ref().map_or(0, |l| l.get(a))
+        }
+    }
+
+    impl<A> crate::outer::Tr<A> for Leaf {
+        type Out = u8;
+        fn get(&self, _a: &A) -> u8 {
+            5
+        }
+    }
+}
+
+#[test]
+fn structural_keeps_associated_type_constraints_of_cycle_bounds() {
+    use crate::outer::Tr;
+    use assoc_constraint::{Expr, Leaf, Stmt};
+    let mut e = Expr(vec![]);
+    for _ in 0..10 {
+        e = Expr(vec![Stmt(Some(Box::new(e)), None), Stmt(None, None)]);
+    }
+    assert_eq!(e.get(&()), 11);
+    let leafy = Expr(vec![Stmt(None, Some(Box::new(Leaf)))]);
+    assert_eq!(leafy.get(&()), 6);
+}

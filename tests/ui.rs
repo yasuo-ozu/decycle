@@ -4206,6 +4206,343 @@ mod growth {
     }
 }
 
+/// The coinduction engine, `#[decycle(coinduction)]`: its arguments, rules and announced types.
+mod coinduction {
+    use subcrate::subcrate;
+
+    #[subcrate(
+        ::decycle,
+        should_error = "`coinduction` and `structural` are two engines: pick one",
+        error_count = 1
+    )]
+    mod with_structural {
+        #[decycle::decycle(coinduction, structural)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "recurse_level / support_infinite_cycle are not supported with `coinduction`",
+        error_count = 1
+    )]
+    mod with_recurse_level {
+        #[decycle::decycle(coinduction, recurse_level = 3)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "`coinduction` applies to a `#[decycle]` module, not a trait",
+        should_error = "write it on the enclosing `#[decycle] mod`",
+        should_spanned = "#[decycle::decycle(coinduction)]"
+    )]
+    mod on_a_trait {
+        #[decycle::decycle(coinduction)]
+        pub trait T {
+            fn f(&self) -> usize;
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "cannot detect traits nor `use` statement annotated with #[decycle]",
+        should_spanned = "#[decycle::decycle(coinduction)]"
+    )]
+    mod no_decycle_trait {
+        #[decycle::decycle(coinduction)]
+        mod m {
+            pub trait Ev {
+                fn ev(&self) -> i64;
+            }
+        }
+
+        fn main() {}
+    }
+
+    // Without a rule for `Vec`, `Vec<S>: Count` is a leaf: it stays as written, and decycle does
+    // not peel it to `S: Count`. rustc then proves it with the impl for `Vec<T>`, which leads back
+    // to `S: Count`: the cycle is not broken.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "overflow evaluating the requirement"
+    )]
+    mod unmatched_bound_on_a_cycle {
+        #[decycle::decycle]
+        pub trait Count {
+            fn count(&self) -> usize;
+        }
+
+        impl<T: Count> Count for Vec<T> {
+            fn count(&self) -> usize {
+                self.iter().map(Count::count).sum()
+            }
+        }
+
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            use super::Count;
+
+            pub struct S(pub Vec<S>);
+
+            impl Count for S
+            where
+                Vec<S>: Count,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.count()
+                }
+            }
+        }
+
+        fn main() {
+            let _ = Count::count(&m::S(Vec::new()));
+        }
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `G<W<W<W<W<W<W<W<W<T>>>>>>>>>: Count` grows without end through the impls",
+        should_error = "a bound that comes back on a bigger type each time never closes a cycle; bound the type itself"
+    )]
+    mod growing_type {
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+
+            pub struct G<T>(pub T);
+            pub struct W<T>(pub T);
+
+            // G<T> -> G<W<T>> -> G<W<W<T>>> -> ...
+            impl<T> Count for G<T>
+            where
+                G<W<T>>: Count,
+            {
+                fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: repetitions are not supported in a rule",
+        should_error = "write one rule for each shape, as `($a:ty, $b:ty)` and `($a:ty, $b:ty, $c:ty)`"
+    )]
+    mod rule_repetition {
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                meta = decycle::rules(($($t:ty),*) => { $($t: Count),* })
+            )]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `:ident` is not supported in the pattern of a rule",
+        should_error = "use `$x:ty` for a type, `$x:lifetime` for a lifetime, or `$x:expr` for a const value",
+        should_spanned = "ident"
+    )]
+    mod rule_fragment {
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                meta = decycle::rules((Vec<$t:ident>) => { $t: Count })
+            )]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `$u` is not bound by the pattern of the rule",
+        should_spanned = "u"
+    )]
+    mod rule_unbound_metavariable {
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                meta = decycle::rules((Vec<$t:ty>) => { $u: Count })
+            )]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A type announced outside a `#[decycle(coinduction)]` module carries no impls.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Plain` is announced without its impls",
+        should_error = "announce the type in a `#[decycle(coinduction)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`",
+        should_spanned = "Plain"
+    )]
+    mod type_without_impls {
+        #[decycle::decycle]
+        pub trait Count {
+            fn count(&self) -> usize;
+        }
+
+        #[decycle::announce::announce(announce = ::decycle::announce)]
+        pub struct Plain<T>(pub T);
+
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            use super::{Count, Plain};
+
+            pub struct S;
+
+            impl Count for S
+            where
+                Plain<S>: Count,
+            {
+                fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `#[decycle] use` in a `#[decycle(coinduction)]` module brings in a trait, or a struct, enum or union announced by such a module, and `Alias` is neither",
+        should_spanned = "Alias"
+    )]
+    mod use_not_a_trait_or_type {
+        #[decycle::announce::announce(announce = ::decycle::announce)]
+        pub type Alias = u8;
+
+        #[decycle::decycle(coinduction)]
+        mod m {
+            #[decycle]
+            use super::Alias;
+
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    // `Helper` is relative to `data`, which has no `module = path`: its announced impls name it as
+    // `Helper`, which does not resolve in `user`.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+        should_error = "give the `#[decycle(coinduction)]` module that announces them its absolute path, as `module = crate::path::to::module`, so that it announces its impls with absolute paths",
+        should_spanned = "Data"
+    )]
+    mod relative_announced_path {
+        #[decycle::decycle]
+        pub trait Count {
+            fn count(&self) -> usize;
+        }
+
+        #[decycle::decycle(coinduction)]
+        pub mod data {
+            #[decycle]
+            use super::Count;
+
+            pub struct Helper<T>(pub T);
+
+            // The field is absolute, as announce requires; the bound of the impl is not.
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(pub crate::data::Helper<T>);
+
+            impl<T> Count for Data<T>
+            where
+                Helper<T>: Count,
+            {
+                fn count(&self) -> usize {
+                    self.0.count()
+                }
+            }
+
+            impl<T: Count> Count for Helper<T> {
+                fn count(&self) -> usize {
+                    self.0.count()
+                }
+            }
+        }
+
+        #[decycle::decycle(coinduction)]
+        mod user {
+            #[decycle]
+            use super::data::Data;
+            #[decycle]
+            use super::Count;
+
+            pub struct S;
+
+            impl Count for S
+            where
+                Data<S>: Count,
+            {
+                fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+}
+
 /// Programs that must compile, and run. Without a build script, subcrate can check only a case that
 /// fails to compile, so these are plain modules of this test crate, and each has a `#[test]`.
 mod pass {

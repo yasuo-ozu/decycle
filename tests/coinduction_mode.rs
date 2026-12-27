@@ -1,0 +1,819 @@
+//! `#[decycle(coinduction)]`: the module's impls are solved by following each bound through the
+//! impls of the module, the rules of the traits and the impls of announced types.
+
+#[decycle::decycle(coinduction)]
+mod calculator {
+    #[decycle]
+    pub trait Evaluate {
+        fn evaluate(&self, input: &[&'static str], index: &mut usize) -> i32;
+    }
+
+    pub struct Expr;
+    pub struct Term;
+
+    impl Evaluate for Expr
+    where
+        Term: Evaluate,
+    {
+        fn evaluate(&self, input: &[&'static str], index: &mut usize) -> i32 {
+            let left = Term.evaluate(input, index);
+            if *index >= input.len() {
+                return left;
+            }
+            let op = input[*index];
+            *index += 1;
+            let right = Term.evaluate(input, index);
+            match op {
+                "+" => left + right,
+                "-" => left - right,
+                _ => left,
+            }
+        }
+    }
+
+    impl Evaluate for Term
+    where
+        Expr: Evaluate,
+    {
+        fn evaluate(&self, input: &[&'static str], index: &mut usize) -> i32 {
+            let token = input[*index];
+            *index += 1;
+            if token == "(" {
+                let result = Expr.evaluate(input, index);
+                *index += 1;
+                result
+            } else {
+                token.parse::<i32>().unwrap()
+            }
+        }
+    }
+}
+
+#[test]
+fn calculator() {
+    use calculator::{Evaluate, Expr};
+    let mut index = 0;
+    assert_eq!(Expr.evaluate(&["2", "+", "3"], &mut index), 5);
+    let mut index = 0;
+    assert_eq!(
+        Expr.evaluate(&["(", "4", "-", "1", ")", "+", "3"], &mut index),
+        6
+    );
+}
+
+// ----- wrappers, through the rules of a trait ----------------------------------------------------
+
+/// `Vec<$t>`, `Box<$t>` and `Option<$t>` each need `$t: Size`, as their impls below say.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules(
+        (Vec<$t:ty>) => { $t: Size },
+        (Box<$t:ty>) => { $t: Size },
+        (Option<$t:ty>) => { $t: Size }
+    )
+)]
+pub trait Size {
+    fn size(&self) -> usize;
+}
+
+impl<T: Size> Size for Vec<T> {
+    fn size(&self) -> usize {
+        self.iter().map(Size::size).sum()
+    }
+}
+
+impl<T: Size> Size for Box<T> {
+    fn size(&self) -> usize {
+        (**self).size()
+    }
+}
+
+impl<T: Size> Size for Option<T> {
+    fn size(&self) -> usize {
+        self.as_ref().map_or(0, Size::size)
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod wrappers {
+    #[decycle]
+    use super::Size;
+
+    // The box is there to show a bound through two wrappers.
+    #[allow(clippy::vec_box)]
+    pub struct Block(pub Vec<Box<Stmt>>);
+    pub enum Stmt {
+        Expr(Expr),
+        Block(Block),
+    }
+    pub struct Expr(pub Option<Box<Block>>);
+
+    // `Vec<Box<Stmt>>: Size` needs `Box<Stmt>: Size` (rule of `Vec`), then `Stmt: Size` (rule of
+    // `Box`), which is the impl below.
+    impl Size for Block
+    where
+        Vec<Box<Stmt>>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+
+    impl Size for Stmt
+    where
+        Expr: Size,
+        Block: Size,
+    {
+        fn size(&self) -> usize {
+            match self {
+                Stmt::Expr(e) => e.size(),
+                Stmt::Block(b) => b.size(),
+            }
+        }
+    }
+
+    impl Size for Expr
+    where
+        Option<Box<Block>>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[test]
+fn wrappers_through_rules() {
+    use wrappers::{Block, Expr, Stmt};
+    let inner = Block(vec![Box::new(Stmt::Expr(Expr(None)))]);
+    let block = Block(vec![
+        Box::new(Stmt::Expr(Expr(Some(Box::new(inner))))),
+        Box::new(Stmt::Block(Block(Vec::new()))),
+    ]);
+    // Block(1) + [Expr(1) + Block(1) + [Expr(1)]] + [Block(1)]
+    assert_eq!(block.size(), 5);
+}
+
+// ----- a generic type announced in one module, used in the cycle of another ----------------------
+
+#[decycle::decycle]
+pub trait ProcessData {
+    fn process(&self) -> ::std::string::String;
+}
+
+impl ProcessData for String {
+    fn process(&self) -> String {
+        format!("String: {}", self)
+    }
+}
+
+#[decycle::decycle(coinduction)]
+pub mod data_types {
+    #[decycle]
+    use super::ProcessData;
+
+    // Announced: its announcement carries its impl, `T: ProcessData`.
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct DataStruct<T> {
+        pub value: ::std::string::String,
+        pub phantom: ::core::marker::PhantomData<T>,
+    }
+
+    impl<T> ProcessData for DataStruct<T>
+    where
+        T: ProcessData,
+    {
+        fn process(&self) -> String {
+            format!("DataStruct({})", self.value)
+        }
+    }
+}
+
+#[decycle::decycle(coinduction)]
+pub mod circular_impls {
+    use std::marker::PhantomData;
+
+    #[decycle]
+    use super::ProcessData;
+    // Brings in the impls that the announcement of `DataStruct` carries.
+    #[decycle]
+    use super::data_types::DataStruct;
+
+    pub struct CyclicA<T> {
+        pub data: DataStruct<T>,
+    }
+
+    pub struct CyclicB<T> {
+        pub value: String,
+        pub phantom: PhantomData<T>,
+    }
+
+    // The cycle is in the parameter of `DataStruct`: `DataStruct<CyclicB<T>>` needs
+    // `CyclicB<T>: ProcessData`, which needs `DataStruct<CyclicA<T>>: ProcessData`, and so on.
+    impl<T> ProcessData for CyclicA<T>
+    where
+        T: Clone,
+        DataStruct<CyclicB<T>>: ProcessData,
+    {
+        fn process(&self) -> String {
+            format!("CyclicA with DataStruct: {}", self.data.value)
+        }
+    }
+
+    impl<T> ProcessData for CyclicB<T>
+    where
+        T: Clone,
+        DataStruct<CyclicA<T>>: ProcessData,
+    {
+        fn process(&self) -> String {
+            let inner: DataStruct<CyclicA<T>> = DataStruct {
+                value: self.value.clone(),
+                phantom: PhantomData,
+            };
+            format!("CyclicB: {}", inner.process())
+        }
+    }
+}
+
+#[test]
+fn announced_generic_type() {
+    use data_types::DataStruct;
+    use std::marker::PhantomData;
+    let data = DataStruct::<String> {
+        value: "hello".to_string(),
+        phantom: PhantomData,
+    };
+    assert_eq!(data.process(), "DataStruct(hello)");
+    let a = circular_impls::CyclicA {
+        data: DataStruct::<String> {
+            value: "cyclic".to_string(),
+            phantom: PhantomData,
+        },
+    };
+    assert_eq!(a.process(), "CyclicA with DataStruct: cyclic");
+    let b = circular_impls::CyclicB::<String> {
+        value: "test".to_string(),
+        phantom: PhantomData,
+    };
+    assert_eq!(b.process(), "CyclicB: DataStruct(test)");
+}
+
+// ----- cross-trait cycles ------------------------------------------------------------------------
+
+#[decycle::decycle(coinduction)]
+mod cross {
+    #[decycle]
+    pub trait Even {
+        fn even(&self, n: u32) -> bool;
+    }
+    #[decycle]
+    pub trait Odd {
+        fn odd(&self, n: u32) -> bool;
+    }
+
+    pub struct E;
+    pub struct O;
+
+    impl Even for E
+    where
+        O: Odd,
+    {
+        fn even(&self, n: u32) -> bool {
+            n == 0 || O.odd(n - 1)
+        }
+    }
+
+    impl Odd for O
+    where
+        E: Even,
+    {
+        fn odd(&self, n: u32) -> bool {
+            n != 0 && E.even(n - 1)
+        }
+    }
+}
+
+#[test]
+fn cross_trait_cycle() {
+    use cross::{Even, Odd, E, O};
+    assert!(E.even(10));
+    assert!(!E.even(7));
+    assert!(O.odd(7));
+}
+
+// ----- a bound that nothing matches is a leaf ----------------------------------------------------
+
+#[decycle::decycle]
+pub trait Describe {
+    fn describe(&self) -> ::std::string::String;
+}
+
+impl Describe for String {
+    fn describe(&self) -> String {
+        self.clone()
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod leaf {
+    #[decycle]
+    use super::Describe;
+
+    pub struct Node(pub Option<Box<Leaf>>, pub String);
+    pub struct Leaf(pub Node);
+
+    // No impl of the module, rule or announced type matches `String: Describe`: it stays as
+    // written, and rustc proves it with the impl above.
+    impl Describe for Node
+    where
+        Leaf: Describe,
+        String: Describe,
+    {
+        fn describe(&self) -> String {
+            match &self.0 {
+                Some(leaf) => format!("{}({})", self.1.describe(), leaf.describe()),
+                None => self.1.describe(),
+            }
+        }
+    }
+
+    impl Describe for Leaf
+    where
+        Node: Describe,
+    {
+        fn describe(&self) -> String {
+            self.0.describe()
+        }
+    }
+}
+
+#[test]
+fn unmatched_bound_is_left_to_rustc() {
+    use leaf::{Leaf, Node};
+    let node = Node(
+        Some(Box::new(Leaf(Node(None, "inner".to_string())))),
+        "outer".to_string(),
+    );
+    assert_eq!(node.describe(), "outer(inner)");
+}
+
+// ----- `module = path`: announced impls that name other types of their module ---------------------
+
+#[decycle::decycle(coinduction, module = crate::shapes)]
+pub mod shapes {
+    #[decycle]
+    use super::Size;
+
+    // Announced as `::core::option::Option<::std::boxed::Box<crate::shapes::Pair<T>>>`.
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Pair<T>(pub T, pub Holder<T>);
+
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Holder<T>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+    // Announced as `crate::shapes::Holder<T>: Size`, which the modules using `Pair` follow through
+    // the announcement of `Holder`.
+    impl<T> Size for Pair<T>
+    where
+        T: Size,
+        Holder<T>: Size,
+    {
+        fn size(&self) -> usize {
+            self.0.size() + self.1.size()
+        }
+    }
+
+    impl<T> Size for Holder<T>
+    where
+        Option<Box<T>>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod uses_shapes {
+    #[decycle]
+    use super::shapes::{Holder, Pair};
+    #[decycle]
+    use super::Size;
+
+    pub struct Node(pub Option<Box<Pair<Node>>>);
+
+    impl Size for Node
+    where
+        Option<Box<Pair<Node>>>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[test]
+fn module_path_announced_types() {
+    use shapes::{Holder, Pair};
+    use uses_shapes::Node;
+    let leaf = Node(None);
+    let node = Node(Some(Box::new(Pair(
+        leaf,
+        Holder(Some(Box::new(Node(None)))),
+    ))));
+    // Node(1) + [Node(1) + Holder(1) + [Node(1)]]
+    assert_eq!(node.size(), 4);
+}
+
+// ----- the generic parameters of a trait in its rules ----------------------------------------------
+
+// The rules name `S`, the parameter of the trait: `X: TraitA<u8>` matches with `S = u8`.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules((($t1:ty, $t2:ty)) => { $t1: TraitA<S>, $t2: TraitB<S>, S: ::core::fmt::Display + Default })
+)]
+pub trait TraitA<S> {
+    fn get_a(&self) -> String;
+}
+
+impl<T1, T2, S> TraitA<S> for (T1, T2)
+where
+    T1: TraitA<S>,
+    T2: TraitB<S>,
+    S: std::fmt::Display + Default,
+{
+    fn get_a(&self) -> String {
+        format!(
+            "A:{} ({}, {})",
+            S::default(),
+            self.0.get_a(),
+            self.1.get_b()
+        )
+    }
+}
+
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules((($t1:ty, $t2:ty)) => { $t1: TraitB<S>, $t2: TraitA<S>, S: ::core::fmt::Display + Default })
+)]
+pub trait TraitB<S> {
+    fn get_b(&self) -> String;
+}
+
+impl<T1, T2, S> TraitB<S> for (T1, T2)
+where
+    T1: TraitB<S>,
+    T2: TraitA<S>,
+    S: std::fmt::Display + Default,
+{
+    fn get_b(&self) -> String {
+        format!(
+            "B:{} ({}, {})",
+            S::default(),
+            self.0.get_b(),
+            self.1.get_a()
+        )
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod trait_generics {
+    #[decycle]
+    use super::{TraitA, TraitB};
+    use std::fmt::UpperHex;
+
+    pub struct TypeA<U>(pub U);
+    pub struct TypeB<U>(pub U);
+    pub struct Cyclic<U>(pub U);
+
+    impl<Q, U: UpperHex> TraitA<Q> for TypeA<U> {
+        fn get_a(&self) -> String {
+            format!("A {:X}", self.0)
+        }
+    }
+
+    impl<Q, U: UpperHex> TraitB<Q> for TypeB<U> {
+        fn get_b(&self) -> String {
+            format!("B {:X}", self.0)
+        }
+    }
+
+    // `Cyclic<U>: TraitA<S>` needs `(TypeA<U>, (TypeB<U>, Cyclic<U>)): TraitA<S>`, which comes back
+    // to it through the rules of both traits, with `S` as the bound gives it.
+    impl<S, U> TraitA<S> for Cyclic<U>
+    where
+        U: UpperHex + Copy,
+        (TypeA<U>, (TypeB<U>, Cyclic<U>)): TraitA<S>,
+    {
+        fn get_a(&self) -> String {
+            format!("Cyclic {:X}", self.0)
+        }
+    }
+
+    impl<S, U> TraitB<S> for Cyclic<U>
+    where
+        U: UpperHex + Copy,
+        (Cyclic<U>, TypeB<U>): TraitA<S>,
+    {
+        fn get_b(&self) -> String {
+            let inner: (Cyclic<U>, TypeB<U>) = (Cyclic(self.0), TypeB(self.0));
+            format!("CyclicB [{}]", TraitA::<S>::get_a(&inner))
+        }
+    }
+}
+
+#[test]
+fn rules_with_trait_parameters() {
+    use trait_generics::{Cyclic, TypeA};
+    assert_eq!(TraitA::<u8>::get_a(&Cyclic(255u8)), "Cyclic FF");
+    assert_eq!(
+        TraitB::<u8>::get_b(&Cyclic(10u8)),
+        "CyclicB [A:0 (Cyclic A, B A)]"
+    );
+    let pair = (TypeA(1u8), (trait_generics::TypeB(2u8), Cyclic(3u8)));
+    assert_eq!(
+        TraitA::<i32>::get_a(&pair),
+        "A:0 (A 1, B:0 (B 2, Cyclic 3))"
+    );
+}
+
+// ----- lifetime bounds in rules ----------------------------------------------------------------
+
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    meta = decycle::rules((($a:ty, $b:ty)) => { $a: crate::Count + 'static, $b: crate::Count })
+)]
+pub trait Count {
+    fn count(&self) -> usize;
+}
+
+impl<A: Count + 'static, B: Count> Count for (A, B) {
+    fn count(&self) -> usize {
+        self.0.count() + self.1.count()
+    }
+}
+
+impl Count for u8 {
+    fn count(&self) -> usize {
+        1
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod lifetimes {
+    #[decycle]
+    use super::Count;
+
+    pub struct Wrap<T>(pub Option<Box<(T, Wrap<T>)>>);
+
+    // `Wrap<T>` -> `(T, Wrap<T>)` -> `Wrap<T>`: the cycle is flattened away, and the impl keeps
+    // `T: 'static` from the rule, which the tuple's impl needs.
+    impl<T> Count for Wrap<T>
+    where
+        (T, Self): Count,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |pair| pair.count())
+        }
+    }
+}
+
+#[test]
+fn rule_lifetime_bounds() {
+    use lifetimes::Wrap;
+    let w = Wrap(Some(Box::new((
+        7u8,
+        Wrap(Some(Box::new((8u8, Wrap(None))))),
+    ))));
+    // Wrap(1) + u8(1) + Wrap(1) + u8(1) + Wrap(1)
+    assert_eq!(w.count(), 5);
+}
+
+// ----- a self-loop, and a blanket impl of the module ---------------------------------------------
+
+#[decycle::decycle(coinduction)]
+mod self_loop {
+    #[decycle]
+    pub trait Depth {
+        fn depth(&self) -> usize;
+    }
+
+    pub struct Wrap<T>(pub T);
+    pub struct List(pub Option<Box<Wrap<List>>>);
+
+    // A blanket impl of the module, with its bound on the parameter.
+    impl<T: Depth> Depth for Wrap<T> {
+        fn depth(&self) -> usize {
+            self.0.depth()
+        }
+    }
+
+    // `List: Depth` needs `Wrap<List>: Depth` (the impl above), which needs `List: Depth`.
+    impl Depth for List
+    where
+        Wrap<List>: Depth,
+        Self: Depth,
+    {
+        fn depth(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| w.depth())
+        }
+    }
+}
+
+#[test]
+fn self_loop_and_blanket_impl() {
+    use self_loop::{Depth, List, Wrap};
+    let list = List(Some(Box::new(Wrap(List(Some(Box::new(Wrap(List(None)))))))));
+    assert_eq!(list.depth(), 3);
+}
+
+// ----- impls under `#[cfg]` ---------------------------------------------------------------------
+
+pub trait Never {}
+
+#[decycle::decycle(coinduction)]
+pub mod cfg_wrappers {
+    #[decycle]
+    use super::Count;
+
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Boxed<T>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+    // Removed by its `cfg`: it neither proves a bound nor is announced, so the modules using
+    // `Boxed` do not get `T: Never`.
+    #[cfg(any())]
+    impl<T> Count for Boxed<T>
+    where
+        T: Count + super::Never,
+    {
+        fn count(&self) -> usize {
+            0
+        }
+    }
+
+    #[cfg(not(any()))]
+    impl<T> Count for Boxed<T>
+    where
+        T: Count,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |t| t.count())
+        }
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod cfg_user {
+    #[decycle]
+    use super::cfg_wrappers::Boxed;
+    #[decycle]
+    use super::Count;
+
+    pub struct Node(pub Boxed<Node>);
+
+    impl Count for Node
+    where
+        Boxed<Node>: Count,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[test]
+fn cfg_impls() {
+    use cfg_user::Node;
+    use cfg_wrappers::Boxed;
+    let node = Node(Boxed(Some(Box::new(Node(Boxed(None))))));
+    // Node(1) + Boxed(1) + Node(1) + Boxed(1)
+    assert_eq!(node.count(), 4);
+}
+
+// ----- const arguments, and a bound on an associated type -----------------------------------------
+
+pub trait Elem {
+    type E;
+}
+
+#[decycle::decycle(coinduction)]
+pub mod arrays {
+    #[decycle]
+    use super::Count;
+
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Arr<T, const N: usize>(pub [::core::option::Option<::std::boxed::Box<T>>; N]);
+
+    impl<T, const N: usize> Count for Arr<T, N>
+    where
+        T: Count,
+    {
+        fn count(&self) -> usize {
+            self.0.iter().flatten().map(|t| t.count()).sum::<usize>() + N
+        }
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod tree {
+    #[decycle]
+    use super::arrays::Arr;
+    #[decycle]
+    use super::Count;
+
+    // A bound through `T::E`: once `T` is a concrete type it cannot be written, so it is left to
+    // rustc, which checks it where the impl is used.
+    pub struct Local<T>(pub Option<Box<T>>);
+
+    impl<T> Count for Local<T>
+    where
+        T: Count + crate::Elem,
+        T::E: Count,
+    {
+        fn count(&self) -> usize {
+            self.0.as_ref().map_or(0, |t| t.count()) + 2
+        }
+    }
+
+    pub struct Node(pub Arr<Leaf, 2>);
+    pub struct Leaf(pub Option<Box<Node>>);
+    pub struct Other(pub Local<Leaf>);
+
+    impl crate::Elem for Leaf {
+        type E = u8;
+    }
+
+    impl Count for Node
+    where
+        Arr<Leaf, 2>: Count,
+    {
+        fn count(&self) -> usize {
+            self.0.count() + 1
+        }
+    }
+
+    impl Count for Leaf
+    where
+        Node: Count,
+        Other: Count,
+    {
+        fn count(&self) -> usize {
+            self.0.as_ref().map_or(0, |n| n.count()) + 1
+        }
+    }
+
+    impl Count for Other
+    where
+        Local<Leaf>: Count,
+    {
+        fn count(&self) -> usize {
+            self.0.count()
+        }
+    }
+}
+
+#[test]
+fn const_arguments_and_projections() {
+    use arrays::Arr;
+    use tree::{Leaf, Local, Node, Other};
+    let node = Node(Arr([Some(Box::new(Leaf(None))), None]));
+    // Arr: Leaf(1) + 2, Node: + 1
+    assert_eq!(node.count(), 4);
+    let other = Other(Local(Some(Box::new(Leaf(None)))));
+    assert_eq!(other.count(), 3);
+}
+
+// ----- a trait with rules and an announced type of another crate ---------------------------------
+
+#[decycle::decycle(coinduction)]
+mod across_crates {
+    #[decycle]
+    use traitdef::coinduction::{boxes::Labeled, Weight};
+
+    pub struct Node(pub Labeled<Node>);
+
+    // `Labeled<Node>: Weight` needs `(u8, Vec<Node>): Weight` (the impl that `Labeled` announces),
+    // then `u8: Weight` and `Vec<Node>: Weight` (the rule of tuples), then `Node: Weight` (the
+    // rule of `Vec`).
+    impl Weight for Node
+    where
+        Labeled<Node>: Weight,
+    {
+        fn weight(&self) -> usize {
+            1 + self.0.weight()
+        }
+    }
+}
+
+#[test]
+fn across_crates() {
+    use across_crates::Node;
+    use traitdef::coinduction::{boxes::Labeled, Weight};
+    let leaf = Node(Labeled((2, Vec::new())));
+    let node = Node(Labeled((3, vec![leaf, Node(Labeled((4, Vec::new())))])));
+    // Node(1) + 3 + [Node(1) + 2] + [Node(1) + 4]
+    assert_eq!(node.weight(), 12);
+}

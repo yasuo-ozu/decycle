@@ -219,3 +219,58 @@ pub mod checked {
         fn unit(&self, depth: usize) -> crate::tys::Unit;
     }
 }
+
+// For `#[decycle(coinduction)]` modules in other crates: a trait with rules, and a module that
+// announces a generic type with its impls.
+pub mod coinduction {
+    // The rules name the trait by its absolute path, which other crates read as `$crate::..`.
+    #[decycle::announce::announce(
+        announce = ::decycle::announce,
+        allow_std_prelude = true,
+        meta = decycle::rules(
+            (Vec<$t:ty>) => { $t: crate::coinduction::Weight },
+            (($a:ty, $b:ty)) => { $a: crate::coinduction::Weight, $b: crate::coinduction::Weight }
+        )
+    )]
+    pub trait Weight {
+        fn weight(&self) -> usize;
+    }
+
+    impl<T: Weight> Weight for Vec<T> {
+        fn weight(&self) -> usize {
+            self.iter().map(Weight::weight).sum()
+        }
+    }
+
+    impl<A: Weight, B: Weight> Weight for (A, B) {
+        fn weight(&self) -> usize {
+            self.0.weight() + self.1.weight()
+        }
+    }
+
+    impl Weight for u8 {
+        fn weight(&self) -> usize {
+            usize::from(*self)
+        }
+    }
+
+    // Announces `Labeled` with its impl, which names only its parameter and prelude types: the
+    // modules using it follow `(u8, Vec<T>): Weight` through the rules of `Weight`.
+    #[decycle::decycle(coinduction, module = crate::coinduction::boxes)]
+    pub mod boxes {
+        #[decycle]
+        use crate::coinduction::Weight;
+
+        #[decycle::announce::announce(announce = ::decycle::announce)]
+        pub struct Labeled<T>(pub (u8, ::std::vec::Vec<T>));
+
+        impl<T> Weight for Labeled<T>
+        where
+            (u8, Vec<T>): Weight,
+        {
+            fn weight(&self) -> usize {
+                self.0.weight()
+            }
+        }
+    }
+}

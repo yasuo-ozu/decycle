@@ -418,3 +418,72 @@ fn ranked_keeps_a_qualified_path_through_a_self_trait() {
 fn structural_keeps_a_qualified_path_through_a_self_trait() {
     check_qualified_premise!(qualified_premise_structural);
 }
+
+/// A node's header names another node type by path inside its arguments
+/// (`crate::m::Wrap<crate::m::Leaf>`). The bound toward it spells that type bare (`Wrap<Leaf>`), so
+/// the header must too: the ranked engine panicked at run time ("re-entry fn not registered") when
+/// it did not.
+macro_rules! qualified_args {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::$m::Tr)]
+        pub mod $m {
+            #[decycle]
+            pub trait Tr {
+                fn depth(&self) -> usize;
+            }
+
+            pub struct Leaf;
+            pub struct Wrap<T>(pub T, pub Option<Box<Expr>>);
+            pub struct Expr(pub Option<Box<Wrap<Leaf>>>);
+
+            impl crate::$m::Tr for crate::$m::Leaf {
+                fn depth(&self) -> usize {
+                    0
+                }
+            }
+
+            impl crate::$m::Tr for crate::$m::Wrap<crate::$m::Leaf>
+            where
+                crate::$m::Expr: crate::$m::Tr,
+                crate::$m::Leaf: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.depth() + self.1.as_ref().map_or(0, |e| e.depth() + 1)
+                }
+            }
+
+            impl crate::$m::Tr for crate::$m::Expr
+            where
+                crate::$m::Wrap<crate::$m::Leaf>: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |w| w.depth())
+                }
+            }
+        }
+    };
+}
+
+qualified_args!(qualified_args_ranked, ranked_with_graph);
+qualified_args!(qualified_args_structural, structural_with_graph);
+
+macro_rules! check_qualified_args {
+    ($m:ident) => {{
+        use $m::{Expr, Leaf, Tr, Wrap};
+        let mut e = Expr(None);
+        for _ in 0..20 {
+            e = Expr(Some(Box::new(Wrap(Leaf, Some(Box::new(e))))));
+        }
+        assert_eq!(e.depth(), 20, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_spells_node_types_in_a_headers_arguments_bare() {
+    check_qualified_args!(qualified_args_ranked);
+}
+
+#[test]
+fn structural_spells_node_types_in_a_headers_arguments_bare() {
+    check_qualified_args!(qualified_args_structural);
+}

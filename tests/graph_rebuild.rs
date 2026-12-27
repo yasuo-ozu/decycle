@@ -200,3 +200,35 @@ fn two_node_traits_with_one_name_are_an_error() {
         "{out}"
     );
 }
+
+/// A node type inside the header's arguments is spelled bare, as it is in the bounds toward the
+/// header: `Wrap<Leaf>` in both. The engines match a bound to a header by spelling.
+#[test]
+fn node_types_in_the_headers_arguments_are_spelled_bare() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl crate::m::Tr<crate::m::Leaf> for crate::m::Leaf {}
+            impl crate::m::Tr<crate::m::Leaf> for crate::m::Wrap<crate::m::Leaf, crate::other::Leaf>
+            where
+                crate::m::Leaf: crate::m::Tr<crate::m::Leaf>,
+            {}
+            impl crate::m::Tr<u8> for crate::m::Expr
+            where
+                crate::m::Wrap<crate::m::Leaf, crate::other::Leaf>: crate::m::Tr<crate::m::Leaf>,
+            {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<X> {}
+            impl Tr<Leaf> for Leaf {}
+            impl Tr<Leaf> for Wrap<Leaf, crate::other::Leaf> where Leaf: Tr<Leaf> {}
+            impl Tr<u8> for Expr where Wrap<Leaf, crate::other::Leaf>: Tr<Leaf> {}
+        }
+    };
+    assert_eq!(
+        expanded(&m.clone(), m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}

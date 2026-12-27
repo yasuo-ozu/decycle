@@ -18,9 +18,12 @@ use syn::{
 use template_quote::ToTokens;
 
 /// `module` with each impl of a node rewritten from `graph`:
-/// - the header's trait and self type are spelled bare (their last segment, arguments kept);
+/// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
+///   each type in the arguments that names a node spelled bare too;
 /// - the where clause is replaced by the node's where clause (its premises) and one bound per
-///   edge, each bound's types that name a node also spelled bare.
+///   edge, each bound's types that name a node also spelled bare. So a header and a bound toward
+///   it spell a node type alike, wherever it is (`Wrap<Leaf>` in both, never
+///   `Wrap<crate::m::Leaf>` in one).
 ///
 /// An impl is a node's impl when its self type and its trait path equal the node's, as
 /// [`PathKey`]s. Other items are left as written. An error if two nodes have the same self type and
@@ -128,11 +131,11 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         TrimSelf.visit_generics_mut(&mut im.generics);
         let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
         TrimSelf.visit_path_mut(trait_path);
-        *trait_path = bare(trait_path);
+        *trait_path = bare(trait_path, &bare_types);
         let (_, self_path) = node_header(im).expect("matched only node headers");
         *im.self_ty = Type::Path(TypePath {
             qself: None,
-            path: bare(&self_path),
+            path: bare(&self_path, &bare_types),
         });
 
         let mut predicates: Vec<WherePredicate> = Vec::new();
@@ -208,7 +211,7 @@ fn edge_bound(
         return None;
     }
     BareTypes(bare_types).visit_type_mut(&mut bounded);
-    let trait_path = bare(&trait_path);
+    let trait_path = bare(&trait_path, bare_types);
     Some(parse_quote!(#bounded: #trait_path))
 }
 
@@ -221,14 +224,16 @@ fn last_ident(path: &Path) -> &Ident {
         .ident
 }
 
-/// `path`'s last segment alone, with its arguments.
-fn bare(path: &Path) -> Path {
-    Path::from(
+/// `path`'s last segment alone, with its arguments, node types in them spelled bare.
+fn bare(path: &Path, bare_types: &HashMap<PathKey, Ident>) -> Path {
+    let mut path = Path::from(
         path.segments
             .last()
             .expect("a parsed path has a segment")
             .clone(),
-    )
+    );
+    BareTypes(bare_types).visit_path_mut(&mut path);
+    path
 }
 
 /// Spells each path type that names a node's self type (by [`PathKey`]) by its last segment,

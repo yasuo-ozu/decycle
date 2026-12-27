@@ -29,16 +29,16 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   (`impl<T> Tr for T`) is no node.
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
-  every trait by its full path. Each impl of a node, found by its self type and trait, gets its trait and self
-  type spelled bare, and its where clause replaced by the node's where clause and one bound per edge
-  (the target's self type and trait, with the edge's arguments put in); its own where clause is
-  not read. Then the plain engine runs. Limits: a node's type must be
-  nameable in the module by its last segment (two node types with one last segment are a compile
-  error), and a node's trait must be routed there by its last
-  segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a compile error that says
-  so; two node traits with one last segment are a compile error too). Premises are copied as
-  written. Two impls with the same self type and trait share one node. There is no
-  `module = path` form.
+  every trait by its full path. Each impl of a node, found by its self type and trait, gets its
+  trait and self type spelled bare (node types in their arguments too), and its where clause
+  replaced by the node's where clause and one bound per edge (the target's self type and trait,
+  with the edge's arguments put in, node types spelled bare); its own where clause is not read.
+  Then the plain engine runs. Limits: a node's type must be nameable in the module by its last
+  segment (two node types with one last segment are a compile error), and a node's trait must be
+  routed there by its last segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a
+  compile error that says so; two node traits with one last segment are a compile error too).
+  Premises are copied as written. Two impls with the same self type and trait share one node.
+  There is no `module = path` form.
 
 ## [0.9.1] — 2026-12-27
 

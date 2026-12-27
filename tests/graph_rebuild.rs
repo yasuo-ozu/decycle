@@ -1,23 +1,24 @@
-//! Unit tests of `rebuild`: the module the engines get from a graph.
+//! The module `process_module_with_graph` hands to an engine: each node's impl rewritten from the
+//! graph, its own where clause unread.
+//!
+//! The modules here have no cycle, so `structural::process_module_with_graph` passes the rewritten
+//! module through as it is (it only drops the `#[decycle]` markers, and allows the routed `use`
+//! to be unused), and the tests see the rewrite itself.
 
-use super::rebuild;
-use crate::analysis::{analyze_items, PathKey};
+use decycle::analysis::{analyze_items, PathKey};
+use quote::ToTokens;
 use std::collections::HashSet;
 use syn::{parse_quote, ItemMod, Path};
-use template_quote::ToTokens;
 
 fn traits(paths: &[Path]) -> HashSet<PathKey> {
     paths.iter().cloned().map(PathKey::from).collect()
 }
 
-/// `module` rebuilt from its own graph.
-fn rebuilt(module: ItemMod, listed: &[Path]) -> syn::Result<ItemMod> {
-    let graph = analyze_items(&module.content.as_ref().unwrap().1, &traits(listed));
-    rebuild(module, &graph, &parse_quote!(::decycle))
-}
-
-fn tokens(m: &ItemMod) -> String {
-    m.to_token_stream().to_string()
+/// `module` through `structural::process_module_with_graph`, with the graph of `graph_of`.
+fn expanded(graph_of: &ItemMod, module: ItemMod, listed: &[Path]) -> String {
+    let graph = analyze_items(&graph_of.content.as_ref().unwrap().1, &traits(listed));
+    decycle::structural::process_module_with_graph(module, &graph, &parse_quote!(::decycle))
+        .to_string()
 }
 
 /// A generic module that spells every path in full, as generated code does, comes out in the
@@ -39,10 +40,7 @@ fn a_fully_qualified_generic_module_is_spelled_bare() {
                 fn parse(&self, a: &A) -> i64 { 0 }
             }
 
-            impl<S2, A2: Copy> ::syan::Parse<A2> for crate::ast::Stmt<S2>
-            where
-                Expr<S2>: ::syan::Parse<A2>,
-            {
+            impl<S2, A2: Copy> ::syan::Parse<A2> for crate::ast::Stmt<S2> {
                 fn parse(&self, a: &A2) -> i64 { 1 }
             }
 
@@ -51,7 +49,7 @@ fn a_fully_qualified_generic_module_is_spelled_bare() {
     };
     let expected: ItemMod = parse_quote! {
         mod ast {
-            #[decycle]
+            #[allow(unused_imports)]
             use ::syan::Parse;
 
             impl<S, A> Parse<A> for Expr<S>
@@ -65,10 +63,7 @@ fn a_fully_qualified_generic_module_is_spelled_bare() {
                 fn parse(&self, a: &A) -> i64 { 0 }
             }
 
-            impl<S2, A2: Copy> Parse<A2> for Stmt<S2>
-            where
-                Expr<S2>: Parse<A2>
-            {
+            impl<S2, A2: Copy> Parse<A2> for Stmt<S2> {
                 fn parse(&self, a: &A2) -> i64 { 1 }
             }
 
@@ -76,8 +71,8 @@ fn a_fully_qualified_generic_module_is_spelled_bare() {
         }
     };
     assert_eq!(
-        tokens(&rebuilt(m, &[parse_quote!(::syan::Parse)]).unwrap()),
-        tokens(&expected)
+        expanded(&m.clone(), m, &[parse_quote!(::syan::Parse)]),
+        expected.to_token_stream().to_string()
     );
 }
 
@@ -92,10 +87,6 @@ fn the_where_clause_comes_from_the_graph() {
             impl crate::m::Tr for Stmt {}
         }
     };
-    let graph = analyze_items(
-        &source.content.as_ref().unwrap().1,
-        &traits(&[parse_quote!(crate::m::Tr)]),
-    );
     let other: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr {}
@@ -105,14 +96,14 @@ fn the_where_clause_comes_from_the_graph() {
     };
     let expected: ItemMod = parse_quote! {
         mod m {
-            #[decycle] pub trait Tr {}
+            pub trait Tr {}
             impl Tr for Expr where u8: Copy, Stmt: Tr {}
             impl Tr for Stmt {}
         }
     };
     assert_eq!(
-        tokens(&rebuild(other, &graph, &parse_quote!(::decycle)).unwrap()),
-        tokens(&expected)
+        expanded(&source, other, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
     );
 }
 
@@ -124,12 +115,15 @@ fn a_trait_not_routed_in_the_module_is_an_error() {
             impl ::syan::Parse<u8> for Stmt {}
         }
     };
-    let err = rebuilt(m, &[parse_quote!(::syan::Parse)]).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "decycle: the trait `:: syan :: Parse < u8 >` of the graph is not routed in this module by \
-         its last segment; add `#[decycle] use :: syan :: Parse;` (or mark the module's trait \
-         `#[decycle]`)"
+    let out = expanded(&m.clone(), m, &[parse_quote!(::syan::Parse)]);
+    assert!(out.contains("compile_error"), "{out}");
+    assert!(
+        out.contains(
+            "decycle: the trait `:: syan :: Parse < u8 >` of the graph is not routed in this \
+             module by its last segment; add `#[decycle] use :: syan :: Parse;` (or mark the \
+             module's trait `#[decycle]`)"
+        ),
+        "{out}"
     );
 }
 
@@ -142,6 +136,7 @@ fn two_nodes_with_one_name_are_an_error() {
             impl Tr for crate::other::Stmt {}
         }
     };
-    let err = rebuilt(m, &[parse_quote!(Tr)]).unwrap_err();
-    assert!(err.to_string().contains("two nodes for `Stmt`"), "{err}");
+    let out = expanded(&m.clone(), m, &[parse_quote!(Tr)]);
+    assert!(out.contains("compile_error"), "{out}");
+    assert!(out.contains("two nodes for `Stmt`"), "{out}");
 }

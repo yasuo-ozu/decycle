@@ -2,6 +2,7 @@
 
 use crate::names::{strip_leading_self, strip_parens};
 use proc_macro2::{Ident, TokenStream};
+use safegraph::graph::Graph as _;
 use safegraph::VecGraph;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -19,21 +20,33 @@ use template_quote::ToTokens;
 ///
 /// Two keys are equal when both have a leading `::` or both have none, and their segments have
 /// the same idents. Generic arguments are kept, but not compared: `Parse<A>` equals `Parse<B>` and
-/// `Parse`. A leading `self::` is trimmed on construction, so `self::Tr` equals `Tr`. Any other
-/// prefix counts: `crate::m::Tr`, `::m::Tr` and `Tr` are three different keys.
+/// `Parse`. Every prefix counts: `crate::m::Tr`, `::m::Tr`, `self::Tr` and `Tr` are four different
+/// keys. [`analyze_items`] and `process_module_with_graph` trim a leading `self::` from the paths
+/// they read before they compare them.
+///
+/// A key is the path itself (`#[repr(transparent)]`): [`PathKey::from_ref`] and
+/// [`PathKey::from_mut`] view a `Path` as a key without copying it, and `as_ref` / `as_mut` view a
+/// key as its path. It is not `Borrow<Path>`, since a `Path` compares its arguments too.
 #[derive(Clone)]
+#[repr(transparent)]
 pub struct PathKey(Path);
 
 impl PathKey {
-    /// The key of `path`, with a leading `self::` trimmed.
-    pub fn new(mut path: Path) -> Self {
-        strip_leading_self(&mut path);
+    /// The key of `path`.
+    pub fn new(path: Path) -> Self {
         PathKey(path)
     }
 
-    /// The path, with its arguments.
-    pub fn path(&self) -> &Path {
-        &self.0
+    /// `path`, viewed as a key.
+    pub fn from_ref(path: &Path) -> &Self {
+        // SAFETY: `PathKey` is `#[repr(transparent)]` over `Path`, so the two have one layout.
+        unsafe { &*(path as *const Path).cast::<Self>() }
+    }
+
+    /// `path`, viewed as a key, mutably.
+    pub fn from_mut(path: &mut Path) -> &mut Self {
+        // SAFETY: as in `from_ref`.
+        unsafe { &mut *(path as *mut Path).cast::<Self>() }
     }
 
     /// The path, with its arguments.
@@ -44,6 +57,18 @@ impl PathKey {
     /// The last segment's ident. A parsed path always has one.
     pub(crate) fn last_ident(&self) -> Option<&Ident> {
         self.0.segments.last().map(|s| &s.ident)
+    }
+}
+
+impl AsRef<Path> for PathKey {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsMut<Path> for PathKey {
+    fn as_mut(&mut self) -> &mut Path {
+        &mut self.0
     }
 }
 
@@ -185,8 +210,8 @@ pub type Graph = VecGraph<ImplNode, BoundEdge>;
 /// that node is on a cycle. Types are matched by their full path: `crate::other::Stmt` does not
 /// reach a node for `Stmt`. Every other bound is one of the node's premises.
 ///
-/// Before matching, a leading `self::` is trimmed from every path in the impl's header and
-/// generics, so the node's premises and the edges hold the trimmed paths.
+/// Before matching, a leading `self::` is trimmed from each listed trait, and from every path in an
+/// impl's header and generics, so the node's premises and the edges hold the trimmed paths.
 ///
 /// Bounds that reach no node, whatever they name:
 /// - a bound on `Self` (or a path starting with `Self`), or on a type parameter of the impl;
@@ -200,6 +225,15 @@ pub fn analyze_items<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     traits: &HashSet<PathKey>,
 ) -> Graph {
+    let traits: HashSet<PathKey> = traits
+        .iter()
+        .map(|t| {
+            let mut path = t.0.clone();
+            strip_leading_self(&mut path);
+            PathKey(path)
+        })
+        .collect();
+    let traits = &traits;
     let impls: Vec<NodeImpl> = items
         .into_iter()
         .filter_map(|item| match item {
@@ -208,60 +242,62 @@ pub fn analyze_items<'a>(
         })
         .collect();
 
-    // One node per (self type, trait), in the order of first appearance.
-    let mut position: HashMap<(PathKey, PathKey), usize> = HashMap::new();
-    let mut nodes: Vec<ImplNode> = Vec::new();
-    let from: Vec<usize> = impls
-        .iter()
-        .map(|im| {
-            *position
-                .entry((im.ty.clone(), im.trait_path.clone()))
-                .or_insert_with(|| {
-                    nodes.push(ImplNode {
-                        ident: im.ident.clone(),
-                        trait_path: im.trait_path.clone(),
-                        premises: Vec::new(),
-                    });
-                    nodes.len() - 1
-                })
-        })
-        .collect();
+    let mut graph = Graph::default();
+    graph.scope_mut(|mut ctx| {
+        // One node per (self type, trait), in the order of first appearance.
+        let mut index = HashMap::new();
+        let from: Vec<_> = impls
+            .iter()
+            .map(|im| {
+                *index
+                    .entry((im.ty.clone(), im.trait_path.clone()))
+                    .or_insert_with(|| {
+                        ctx.insert_node(ImplNode {
+                            ident: im.ident.clone(),
+                            trait_path: im.trait_path.clone(),
+                            premises: Vec::new(),
+                        })
+                        .expect("insertion into a VecGraph cannot fail")
+                    })
+            })
+            .collect();
 
-    let mut edges: Vec<(usize, usize, BoundEdge)> = Vec::new();
-    let mut seen: HashSet<(usize, usize, String)> = HashSet::new();
-    for (im, from) in impls.iter().zip(from) {
-        let params = crate::names::type_param_idents(&im.generics);
-        for pred in crate::names::where_predicates(&im.generics) {
-            let pt = match pred {
-                WherePredicate::Type(pt) if pt.lifetimes.is_none() => pt,
-                _ => {
-                    nodes[from].premises.push(pred.clone());
-                    continue;
-                }
-            };
-            let mut premise_bounds = Punctuated::new();
-            for bound in &pt.bounds {
-                let reached = bound_edges(&pt.bounded_ty, bound, &params, traits, &position);
-                if reached.is_empty() {
-                    premise_bounds.push(bound.clone());
-                }
-                for (to, edge) in reached {
-                    if seen.insert((from, to, format!("{edge:?}"))) {
-                        edges.push((from, to, edge));
+        let mut seen = HashSet::new();
+        for (im, from) in impls.iter().zip(from) {
+            let params = crate::names::type_param_idents(&im.generics);
+            for pred in crate::names::where_predicates(&im.generics) {
+                let pt = match pred {
+                    WherePredicate::Type(pt) if pt.lifetimes.is_none() => pt,
+                    _ => {
+                        ctx.node_mut(from).premises.push(pred.clone());
+                        continue;
+                    }
+                };
+                let mut premise_bounds = Punctuated::new();
+                for bound in &pt.bounds {
+                    let reached = bound_edges(&pt.bounded_ty, bound, &params, traits, &index);
+                    if reached.is_empty() {
+                        premise_bounds.push(bound.clone());
+                    }
+                    for (to, edge) in reached {
+                        if seen.insert((from, to, format!("{edge:?}"))) {
+                            ctx.insert_edge(edge, [from, to])
+                                .expect("both endpoints are nodes");
+                        }
                     }
                 }
-            }
-            if !premise_bounds.is_empty() {
-                nodes[from]
-                    .premises
-                    .push(WherePredicate::Type(PredicateType {
-                        bounds: premise_bounds,
-                        ..pt.clone()
-                    }));
+                if !premise_bounds.is_empty() {
+                    ctx.node_mut(from)
+                        .premises
+                        .push(WherePredicate::Type(PredicateType {
+                            bounds: premise_bounds,
+                            ..pt.clone()
+                        }));
+                }
             }
         }
-    }
-    crate::graph::compose(nodes, edges)
+    });
+    graph
 }
 
 /// The header of an impl of a listed trait, `self::` trimmed.
@@ -317,13 +353,13 @@ impl VisitMut for TrimSelf {
 }
 
 /// The nodes `bounded: bound` reaches, with the edge to each. Empty when it reaches none.
-fn bound_edges(
+fn bound_edges<N: Copy>(
     bounded: &Type,
     bound: &TypeParamBound,
     params: &HashSet<Ident>,
     traits: &HashSet<PathKey>,
-    position: &HashMap<(PathKey, PathKey), usize>,
-) -> Vec<(usize, BoundEdge)> {
+    index: &HashMap<(PathKey, PathKey), N>,
+) -> Vec<(N, BoundEdge)> {
     let TypeParamBound::Trait(TraitBound {
         lifetimes: None,
         modifier: TraitBoundModifier::None,
@@ -347,7 +383,7 @@ fn bound_edges(
 
     let mut found = TypePaths(Vec::new());
     found.visit_type(bounded);
-    let mut out: Vec<(usize, BoundEdge)> = Vec::new();
+    let mut out: Vec<(N, BoundEdge)> = Vec::new();
     for tp in found.0 {
         let first = &tp.path.segments[0].ident;
         let names_param = tp.path.leading_colon.is_none()
@@ -356,7 +392,7 @@ fn bound_edges(
             continue;
         }
         let key = (PathKey::new(tp.path.clone()), trait_path.clone());
-        let Some(&to) = position.get(&key) else {
+        let Some(&to) = index.get(&key) else {
             continue;
         };
         let kind = if std::ptr::eq(tp, head) {
@@ -391,6 +427,3 @@ impl<'ast> Visit<'ast> for TypePaths<'ast> {
         syn::visit::visit_type_path(self, tp);
     }
 }
-
-#[cfg(test)]
-mod tests;

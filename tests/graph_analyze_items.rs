@@ -1,11 +1,56 @@
-//! Unit tests of `analyze_items` and `PathKey`.
+//! `decycle::analysis::analyze_items` and `PathKey`: the nodes, edges and premises of the graph.
 
-use super::{analyze_items, Graph, PathKey};
+use decycle::analysis::safegraph::graph::Graph as _;
+use decycle::analysis::{analyze_items, BoundEdge, Graph, ImplNode, PathKey};
+use quote::ToTokens;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use syn::{parse_quote, Path};
-use template_quote::ToTokens;
+
+/// The nodes in order, and the edges by node position.
+fn decompose(g: &Graph) -> (Vec<ImplNode>, Vec<(usize, usize, BoundEdge)>) {
+    g.scope(|ctx| {
+        let order: Vec<_> = ctx.node_indices().map(|ix| ix.to_ix()).collect();
+        let pos: HashMap<_, usize> = order.iter().enumerate().map(|(i, ix)| (*ix, i)).collect();
+        let nodes = order.iter().map(|ix| ctx.node(*ix).clone()).collect();
+        let edges = ctx
+            .edge_indices()
+            .map(|e| {
+                let e = e.to_ix();
+                let mut ends = ctx.endpoints(e).map(|n| pos[&n.to_ix()]);
+                let (a, b) = (ends.next().unwrap(), ends.next().unwrap());
+                (a, b, ctx.edge(e).clone())
+            })
+            .collect();
+        (nodes, edges)
+    })
+}
+
+/// The strongly connected components on a cycle, by node position: those with more than one
+/// node, and single nodes with a self-edge. Each is sorted, and they are ordered by first node.
+fn cyclic_components(g: &Graph) -> Vec<Vec<usize>> {
+    let self_looped: HashSet<usize> = decompose(g)
+        .1
+        .iter()
+        .filter(|(a, b, _)| a == b)
+        .map(|(a, _, _)| *a)
+        .collect();
+    let mut out: Vec<Vec<usize>> = g.scope(|ctx| {
+        let order: Vec<_> = ctx.node_indices().map(|ix| ix.to_ix()).collect();
+        let pos: HashMap<_, usize> = order.iter().enumerate().map(|(i, ix)| (*ix, i)).collect();
+        decycle::analysis::safegraph::algo::connectivity::tarjan_scc(ctx)
+            .map(|component| {
+                let mut members: Vec<usize> = component.iter().map(|ix| pos[ix]).collect();
+                members.sort_unstable();
+                members
+            })
+            .filter(|members| members.len() > 1 || self_looped.contains(&members[0]))
+            .collect()
+    });
+    out.sort_unstable();
+    out
+}
 
 fn key(path: Path) -> PathKey {
     PathKey::new(path)
@@ -28,7 +73,7 @@ fn graph(module: &syn::ItemMod, listed: &[Path]) -> Graph {
 
 /// `(ident, trait)` of each node, in order.
 fn nodes(g: &Graph) -> Vec<(String, String)> {
-    crate::graph::decompose(g)
+    decompose(g)
         .0
         .iter()
         .map(|n| (n.ident.to_string(), n.trait_path.to_string()))
@@ -37,7 +82,7 @@ fn nodes(g: &Graph) -> Vec<(String, String)> {
 
 /// The premises of the node at `i`, as token strings.
 fn premises(g: &Graph, i: usize) -> Vec<String> {
-    crate::graph::decompose(g).0[i]
+    decompose(g).0[i]
         .premises
         .iter()
         .map(|p| p.to_token_stream().to_string())
@@ -46,7 +91,7 @@ fn premises(g: &Graph, i: usize) -> Vec<String> {
 
 /// `from -> to: edge`, by node position, sorted.
 fn edges(g: &Graph) -> Vec<String> {
-    let mut out: Vec<String> = crate::graph::decompose(g)
+    let mut out: Vec<String> = decompose(g)
         .1
         .iter()
         .map(|(a, b, e)| format!("{a} -> {b}: {e:?}"))
@@ -63,17 +108,15 @@ fn path_key_compares_segment_names_only() {
         hash_of(&key(parse_quote!(m::Parse<A>))),
         hash_of(&key(parse_quote!(m::Parse)))
     );
-    // The leading `::` counts, and so does any prefix but `self::`.
+    // The leading `::` counts, and so does every prefix, `self::` too: `analyze_items` trims
+    // `self::` from what it reads, not the key.
     assert!(key(parse_quote!(::m::Tr)) != key(parse_quote!(m::Tr)));
     assert!(key(parse_quote!(crate::m::Tr)) != key(parse_quote!(Tr)));
-    assert!(key(parse_quote!(self::Tr)) == key(parse_quote!(Tr)));
-    assert!(key(parse_quote!(self::m::Tr)) == key(parse_quote!(m::Tr)));
+    assert!(key(parse_quote!(self::Tr)) != key(parse_quote!(Tr)));
     assert_eq!(
         key(parse_quote!(self::m::Tr<u8>)).to_string(),
-        "m :: Tr < u8 >"
+        "self :: m :: Tr < u8 >"
     );
-    // `self` alone is not a prefix.
-    assert_eq!(key(parse_quote!(self)).to_string(), "self");
     let ident: syn::Ident = parse_quote!(Tr);
     assert!(PathKey::from(ident) == key(parse_quote!(Tr)));
     // Arguments are kept, only not compared.
@@ -83,6 +126,44 @@ fn path_key_compares_segment_names_only() {
             .to_token_stream()
             .to_string(),
         ":: syan :: Parse < A >"
+    );
+}
+
+/// A key is its path: `from_ref` / `from_mut` and `as_ref` / `as_mut` convert references without a
+/// copy, and a `HashSet<PathKey>` can be asked about a `&Path`.
+#[test]
+fn path_key_views_a_path_in_place() {
+    let path: Path = parse_quote!(m::Tr<u8>);
+    let k: &PathKey = PathKey::from_ref(&path);
+    assert!(std::ptr::eq(k.as_ref(), &path));
+    assert!(*k == key(parse_quote!(m::Tr)));
+    assert!(traits(&[parse_quote!(m::Tr)]).contains(PathKey::from_ref(&path)));
+
+    let mut path: Path = parse_quote!(Tr);
+    *PathKey::from_mut(&mut path).as_mut() = parse_quote!(Other<u8>);
+    assert_eq!(path.to_token_stream().to_string(), "Other < u8 >");
+    let mut k = key(parse_quote!(Tr));
+    k.as_mut().leading_colon = Some(Default::default());
+    assert!(k == key(parse_quote!(::Tr)));
+}
+
+/// `analyze_items` trims `self::` from the listed traits too, so `self::Tr` lists `Tr`.
+#[test]
+fn a_listed_trait_is_trimmed_of_self() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for A where B: self::Tr {}
+            impl self::Tr for B {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(self::Tr)]);
+    assert_eq!(
+        nodes(&g),
+        vec![("A".into(), "Tr".into()), ("B".into(), "Tr".into())]
+    );
+    assert_eq!(
+        edges(&g),
+        vec![r#"0 -> 1: BoundEdge { kind: Direct(), trait_args: "" }"#]
     );
 }
 
@@ -138,7 +219,7 @@ fn two_traits_through_two_types_are_no_cycle() {
             r#"2 -> 3: BoundEdge { kind: Direct(), trait_args: "" }"#,
         ]
     );
-    assert!(crate::graph::cyclic_components(&g).is_empty());
+    assert!(cyclic_components(&g).is_empty());
 }
 
 #[test]
@@ -157,7 +238,7 @@ fn a_cross_trait_cycle_is_a_cycle() {
             r#"1 -> 0: BoundEdge { kind: Direct(), trait_args: "< U >" }"#,
         ]
     );
-    assert_eq!(crate::graph::cyclic_components(&g), vec![vec![0, 1]]);
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1]]);
 }
 
 #[test]

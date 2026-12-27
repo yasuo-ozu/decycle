@@ -4,8 +4,8 @@
 //! [`analyze_items`] reads impls and a list of traits, and returns a [`Graph`]: one [`ImplNode`] per
 //! impl of a listed trait (a self type and a trait, with the where predicates that are not part of
 //! the cycle), and a [`BoundEdge`] for each bound that reaches another node. Paths are compared as
-//! [`PathKey`]s: by their segment names, without generic arguments, and only a leading `self::` is
-//! ignored. How a path is spelled decides nothing else.
+//! [`PathKey`]s: by their segment names, without generic arguments. A leading `self::` is trimmed
+//! from the items and the listed traits first. How a path is spelled decides nothing else.
 //!
 //! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
 //! graph, and solve the cycle it describes, not the one the module's spelling describes.

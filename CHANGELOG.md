@@ -16,8 +16,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     (`Stmt<S>: Parse<A>`), or `Peeled` with the whole bounded type (`Vec<Box<Stmt<S>>>: Parse<A>`),
     and the bound's trait arguments. The edge's trait is the target node's trait.
 
-  Paths are compared as `PathKey`s: by segment names, without generic arguments, with a leading
-  `self::` trimmed. Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a
+  Paths are compared as `PathKey`s: by segment names, without generic arguments. A leading
+  `self::` is trimmed from the items and the listed traits first. `PathKey` is
+  `#[repr(transparent)]` over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`.
+  Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a
   type that implements two listed traits is two nodes: a cycle needs the same pairs to come back.
   Bounds on `Self` or a type parameter, under `for<..>`, or on a type that is not a path
   (`(A, Stmt): Tr`) are always premises.

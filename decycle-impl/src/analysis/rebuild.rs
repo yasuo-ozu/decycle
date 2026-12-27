@@ -53,7 +53,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             .last_ident()
             .is_some_and(|i| routed.contains(i))
         {
-            let path = node.trait_path.path();
+            let path: &Path = node.trait_path.as_ref();
             let mut bare = path.clone();
             if let Some(last) = bare.segments.last_mut() {
                 last.arguments = PathArguments::None;
@@ -145,7 +145,7 @@ fn edge_bound(
         }),
     };
     BareTypes(bare_types).visit_type_mut(&mut bounded);
-    let trait_path = bare(target.trait_path.path(), Some(&edge.trait_args));
+    let trait_path = bare(target.trait_path.as_ref(), Some(&edge.trait_args));
     parse_quote!(#bounded: #trait_path)
 }
 
@@ -165,7 +165,7 @@ struct BareTypes<'a>(&'a HashMap<PathKey, Ident>);
 impl VisitMut for BareTypes<'_> {
     fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
         if tp.qself.is_none() && !tp.path.segments.is_empty() {
-            if let Some(ident) = self.0.get(&PathKey::new(tp.path.clone())) {
+            if let Some(ident) = self.0.get(PathKey::from_ref(&tp.path)) {
                 let args = tp.path.segments.last().map(|s| s.arguments.clone());
                 tp.path = Path::from(PathSegment {
                     ident: ident.clone(),
@@ -176,6 +176,3 @@ impl VisitMut for BareTypes<'_> {
         syn::visit_mut::visit_type_path_mut(self, tp);
     }
 }
-
-#[cfg(test)]
-mod tests;

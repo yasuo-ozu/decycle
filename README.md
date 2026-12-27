@@ -531,7 +531,8 @@ related bounds into one flat set, which removes the loop at the type level.
 the graph of what each impl needs, from what the module and the definitions it uses say, and finds
 the cycles in it. Each bound on a cycle is replaced by the bounds that the cycle needs outside
 itself. The output is your impls with new `where` clauses: no helper trait, no cast, nothing at
-run time. So none of the limits in the table above apply to it.
+run time. It leaves the methods as written, so the limits in the table above that come from
+rewriting them do not apply to it (it accepts `async fn` and return-position `impl Trait` too).
 
 A bound on a trait of the module is followed only through:
 

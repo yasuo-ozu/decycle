@@ -10,9 +10,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
   `api` feature). `analyze_items(items, &traits)` takes impls and a set of trait paths, and
   returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is re-exported to read it):
-  - an `ImplNode` for each impl of a listed trait, one per (self type, trait): the impl's header
-    (its generic parameters, self type and trait, as written) and its where predicates that are not
-    part of the cycle;
+  - an `ImplNode` for each impl of a listed trait, one per (self type, trait): the impl's header,
+    as written (its `Generics`, self type and trait), where the `Generics`' where clause holds only
+    the predicates that are not part of the cycle;
   - a `BoundEdge` for each where bound that reaches another node: `Direct` (`Stmt<S>: Parse<A>`)
     or `Peeled` with the whole bounded type (`Vec<Box<Stmt<S>>>: Parse<A>`), and one argument for
     each of the target's generic parameters: `Stmt<S>: Parse<Vec<A>>`, toward
@@ -30,7 +30,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
   every trait by its full path. Each impl of a node, found by its self type and trait, gets its trait and self
-  type spelled bare, and its where clause replaced by the node's premises and one bound per edge
+  type spelled bare, and its where clause replaced by the node's where clause and one bound per edge
   (the target's self type and trait, with the edge's arguments put in); its own where clause is
   not read. Then the plain engine runs. Limits: a node's type must be
   nameable in the module by its last segment (two node types with one last segment are a compile

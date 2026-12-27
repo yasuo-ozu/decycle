@@ -85,10 +85,18 @@ fn nodes(g: &Graph) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The premises of the node at `i`, as token strings.
+/// The premises of the node at `i` (its where clause), as token strings.
 fn premises(g: &Graph, i: usize) -> Vec<String> {
-    decompose(g).0[i]
-        .premises
+    let (nodes, _) = decompose(g);
+    let Some(where_clause) = &nodes[i].generics.where_clause else {
+        return Vec::new();
+    };
+    assert!(
+        !where_clause.predicates.is_empty(),
+        "an empty where clause is `None`"
+    );
+    where_clause
+        .predicates
         .iter()
         .map(|p| p.to_token_stream().to_string())
         .collect()
@@ -492,8 +500,9 @@ fn a_node_holds_its_impls_header() {
     let node = &decompose(&g).0[0];
     assert_eq!(
         node.generics.to_token_stream().to_string(),
-        "'a , S : Clone , const N : usize"
+        "< 'a , S : Clone , const N : usize >"
     );
+    assert!(node.generics.where_clause.is_none());
     assert_eq!(
         node.ty.to_token_stream().to_string(),
         "crate :: ast :: Expr < 'a , S >"

@@ -13,8 +13,8 @@ use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
     parse_quote, ConstParam, GenericArgument, GenericParam, Generics, Item, ItemImpl, Path,
-    PredicateType, Token, TraitBound, TraitBoundModifier, Type, TypeParam, TypeParamBound,
-    TypePath, WherePredicate,
+    PredicateType, TraitBound, TraitBoundModifier, Type, TypeParam, TypeParamBound, TypePath,
+    WherePredicate,
 };
 use template_quote::ToTokens;
 
@@ -126,32 +126,28 @@ impl fmt::Debug for PathKey {
 /// One impl of a listed trait: a (self type, trait) pair, with the impl's header.
 #[derive(Clone)]
 pub struct ImplNode {
-    /// The impl's generic parameters, inline bounds kept: `S, A: Copy` in
+    /// The impl's generic parameters, inline bounds kept: `<S, A: Copy>` in
     /// `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`.
-    pub generics: Punctuated<GenericParam, Token![,]>,
+    ///
+    /// Its where clause holds the impl's premises: the where predicates that are not part of the
+    /// cycle, that is every bound that reaches no node. A predicate with both kinds of bound keeps
+    /// only the others: in `B: Tr + Clone`, where `B: Tr` reaches a node, the premise is
+    /// `B: Clone`. The where clause is `None` when there are no premises.
+    pub generics: Generics,
     /// The impl's self type as written, arguments kept: `crate::ast::Expr<S>`.
     pub ty: Path,
     /// The impl's trait as written, arguments kept: `Parse<A>`.
     pub trait_path: Path,
-    /// The impl's where predicates that are not part of the cycle: every bound that reaches no
-    /// node. A predicate with both kinds of bound keeps only the others: in `B: Tr + Clone`, where
-    /// `B: Tr` reaches a node, the premise is `B: Clone`. Bounds inline on a type parameter
-    /// (`impl<T: Clone>`) are in `generics`, not here.
-    pub premises: Vec<WherePredicate>,
 }
 
 impl fmt::Debug for ImplNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let premises: Vec<String> = self
-            .premises
-            .iter()
-            .map(|p| p.to_token_stream().to_string())
-            .collect();
+        let where_clause = &self.generics.where_clause;
         f.debug_struct("ImplNode")
             .field("generics", &self.generics.to_token_stream().to_string())
+            .field("where_clause", &where_clause.to_token_stream().to_string())
             .field("ty", &self.ty.to_token_stream().to_string())
             .field("trait_path", &self.trait_path.to_token_stream().to_string())
-            .field("premises", &premises)
             .finish()
     }
 }
@@ -217,8 +213,8 @@ pub type Graph = VecGraph<ImplNode, BoundEdge>;
 /// can be given arguments that make its self type and trait the bound's). `Stmt<S>: Parse<A>`
 /// reaches the node (`Stmt`, `Parse`) directly. `Vec<Box<Stmt<S>>>: Parse<A>` reaches it peeled.
 /// A bound reaches a node whether or not that node is on a cycle. Types are matched by their full
-/// path: `crate::other::Stmt` does not reach a node for `Stmt`. Every other bound is one of the
-/// node's premises.
+/// path: `crate::other::Stmt` does not reach a node for `Stmt`. Every other bound is a premise:
+/// it goes in the where clause of the node's `generics`.
 ///
 /// Before matching, a leading `self::` is trimmed from each listed trait, and from every path in an
 /// impl's header and generics, so the node's premises and the edges hold the trimmed paths.
@@ -265,10 +261,12 @@ pub fn analyze_items<'a>(
                     .or_insert_with(|| {
                         let ix = ctx
                             .insert_node(ImplNode {
-                                generics: im.generics.params.clone(),
+                                generics: Generics {
+                                    where_clause: None,
+                                    ..im.generics.clone()
+                                },
                                 ty: im.ty.as_ref().clone(),
                                 trait_path: im.trait_path.as_ref().clone(),
-                                premises: Vec::new(),
                             })
                             .expect("insertion into a VecGraph cannot fail");
                         (ix, im)
@@ -285,7 +283,8 @@ pub fn analyze_items<'a>(
                 let pt = match pred {
                     WherePredicate::Type(pt) if pt.lifetimes.is_none() => pt,
                     _ => {
-                        ctx.node_mut(from).premises.push(pred.clone());
+                        let premises = ctx.node_mut(from).generics.make_where_clause();
+                        premises.predicates.push(pred.clone());
                         continue;
                     }
                 };
@@ -304,8 +303,9 @@ pub fn analyze_items<'a>(
                     }
                 }
                 if !premise_bounds.is_empty() {
-                    ctx.node_mut(from)
-                        .premises
+                    let premises = ctx.node_mut(from).generics.make_where_clause();
+                    premises
+                        .predicates
                         .push(WherePredicate::Type(PredicateType {
                             bounds: premise_bounds,
                             ..pt.clone()

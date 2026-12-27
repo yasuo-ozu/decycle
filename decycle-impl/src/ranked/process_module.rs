@@ -482,14 +482,15 @@ pub fn process_module_at(
 /// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
 ///
 /// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. Each
-/// impl of a node (found by its header: the node's trait path, and its ident as the last segment
-/// of the self type) is rewritten before the engine runs. Its trait and self type are spelled
-/// bare. Its where clause is replaced by the node's premises and one bound per edge, with node
-/// types spelled bare. The impl's own where clause is not read. Other items stay as written.
+/// impl of a node (found by its header: its self type and trait path equal the node's, as
+/// [`PathKey`](crate::analysis::PathKey)s) is rewritten before the engine runs. Its trait and
+/// self type are spelled bare. Its where clause is replaced by the node's where clause (its
+/// premises) and one bound per edge, with node types spelled bare. The impl's own where clause is
+/// not read. Other items stay as written.
 ///
 /// Limits:
-/// - each node's type must be nameable inside the module by its last segment, and two nodes of
-///   one trait must not share it;
+/// - each node's type must be nameable inside the module by its last segment, and two node types
+///   with one last segment are a compile error;
 /// - each node's trait must be routed in the module by its last segment, with `#[decycle] trait`
 ///   or `#[decycle] use`; otherwise the result is a compile error that says so;
 /// - premises are copied as written. A premise that names a routed trait bare, on a type the

@@ -17,8 +17,8 @@
 //!     impl<B> crate::ast::Tr<B> for Stmt where Expr: crate::ast::Tr<Vec<B>>, Expr: Clone { … }
 //! }
 //! traits: { crate::ast::Tr }
-//! nodes:  0: impl<A> crate::ast::Tr<A> for Expr, premises []
-//!         1: impl<B> crate::ast::Tr<B> for Stmt, premises [Expr: Clone]
+//! nodes:  0: impl<A> crate::ast::Tr<A> for Expr
+//!         1: impl<B> crate::ast::Tr<B> for Stmt where Expr: Clone
 //! edges:  0 -> 1  Peeled(Vec<Box<Stmt>>), args [A]
 //!         1 -> 0  Direct, args [Vec<B>]
 //! ```

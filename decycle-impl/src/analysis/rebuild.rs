@@ -19,8 +19,8 @@ use template_quote::ToTokens;
 
 /// `module` with each impl of a node rewritten from `graph`:
 /// - the header's trait and self type are spelled bare (their last segment, arguments kept);
-/// - the where clause is replaced by the node's premises and one bound per edge, each bound's
-///   types that name a node also spelled bare.
+/// - the where clause is replaced by the node's where clause (its premises) and one bound per
+///   edge, each bound's types that name a node also spelled bare.
 ///
 /// An impl is a node's impl when its self type and its trait path equal the node's, as
 /// [`PathKey`]s. Other items are left as written. An error if two nodes have the same self type and
@@ -127,7 +127,9 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             .iter()
             .filter(|(from, _, _)| *from == n)
             .filter_map(|(_, to, edge)| edge_bound(&nodes[n], &nodes[*to], edge, &bare_types));
-        for pred in nodes[n].premises.iter().cloned().chain(edge_bounds) {
+        let premises = nodes[n].generics.where_clause.iter();
+        let premises = premises.flat_map(|w| w.predicates.iter().cloned());
+        for pred in premises.chain(edge_bounds) {
             if seen.insert(pred.to_token_stream().to_string()) {
                 predicates.push(pred);
             }
@@ -149,10 +151,11 @@ fn edge_bound(
     edge: &BoundEdge,
     bare_types: &HashMap<PathKey, Ident>,
 ) -> Option<WherePredicate> {
-    let vars = Params::of_params(&target.generics);
-    let receiver = Params::of_params(&source.generics);
+    let vars = Params::of_params(&target.generics.params);
+    let receiver = Params::of_params(&source.generics.params);
     let subst: Subst = target
         .generics
+        .params
         .iter()
         .zip(&edge.args)
         .map(|(param, arg)| {

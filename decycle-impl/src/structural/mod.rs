@@ -53,8 +53,8 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 ///
 /// The module is rewritten from `graph` first, as `crate::ranked::process_module_with_graph`
 /// does, with the same limits: each impl of a node gets its trait and self type spelled bare, and
-/// its where clause replaced by the node's premises and one bound per edge. The impl's own where
-/// clause is not read.
+/// its where clause replaced by the node's where clause and one bound per edge. The impl's own
+/// where clause is not read.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,

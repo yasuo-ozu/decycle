@@ -695,6 +695,19 @@ A trait or type spelled by a path (`crate::m::Size`) is the opt-out, as in the o
 impl under `#[cfg(..)]` takes part only where it exists. A bound that comes back on a bigger type
 each time (`G<T>` needs `G<W<T>>`) is an error.
 
+Limits:
+
+- A bound is followed through the first impl of the module that matches it as written, in the
+  order of the source, then through the rules, then through the impls of announced types. rustc may
+  pick another impl, as with `impl<T: Marker> Tr for T` before `impl Tr for Wrap`.
+- A bound on `T::E` in an impl that a cycle goes through cannot be written once `T` is a concrete
+  type (`Leaf::E` is ambiguous). It is not carried to the other impls of the cycle, so one that
+  needs it fails with `E0277`. Write it as `<T as Trait>::E`.
+- Traits are compared by their names. A trait of another crate with the name of a trait of the
+  module is taken for it, in the rules and in the impls of announced types.
+- A cycle between the types of two modules, each bounded on the other, is not broken. Put such
+  types in one module.
+
 ## Attribute Arguments
 
 - **Module**:

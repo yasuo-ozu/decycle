@@ -254,3 +254,24 @@ fn a_dependency_with_a_bound_left_to_rustc_stays() {
     assert_eq!(where_of(&out, "impl Tr for A"), "whereL<A>:Tr,u8:Tr");
     assert_eq!(where_of(&out, "impl Tr for B"), "whereL<A>:Tr");
 }
+
+/// The impl keeps `Self` as written (`&Foo` cannot be written in a `where` clause), and the
+/// elided lifetime of its header is named, so that a bound of it can be written in another impl,
+/// with the lifetime that the match gives it.
+#[test]
+fn an_elided_lifetime_of_the_header_is_named() {
+    let traits = [working("Look", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Look for &Foo where Self: Copy, Bar: Look { }),
+        parse_quote!(impl Look for Bar where &'static Foo: Look { }),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(
+        where_of(
+            &out,
+            "impl<'__decycle_elided_0> Look for &'__decycle_elided_0 Foo"
+        ),
+        "whereSelf:Copy,&'staticFoo:Copy"
+    );
+    assert_eq!(where_of(&out, "impl Look for Bar"), "where&'staticFoo:Copy");
+}

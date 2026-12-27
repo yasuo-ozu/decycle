@@ -592,29 +592,30 @@ impl<'a> Solver<'a> {
     }
 
     /// `im` with its `where` clause rewritten: each bound on a cycle of its graph is replaced by the
-    /// bounds that the cycle depends on outside itself. An impl of a trait that the module does
-    /// not work on is returned as it is.
-    pub(crate) fn rewrite(&self, im: &ItemImpl) -> ItemImpl {
-        let Some((None, trait_path, _)) = &im.trait_ else {
+    /// bounds that the cycle depends on outside itself. `normalized` is `im` as the solver reads
+    /// it. An impl of a trait that the module does not work on is returned as it is.
+    pub(crate) fn rewrite(&self, im: &ItemImpl, normalized: &ItemImpl) -> ItemImpl {
+        let Some((None, trait_path, _)) = &normalized.trait_ else {
             return im.clone();
         };
         if self.trait_of(trait_path, true).is_none() {
             return im.clone();
         }
-        let receiver = Params::of(im);
+        let normalizer = super::Normalizer::of(im);
+        let receiver = Params::of(normalized);
         let mut graph = Builder::default();
         let root = self.obligation(
             &TraitPred {
                 binder: None,
                 bound_binder: None,
-                ty: (*im.self_ty).clone(),
+                ty: (*normalized.self_ty).clone(),
                 path: trait_path.clone(),
             },
             true,
         );
         graph.insert(root, None);
         let mut queue = VecDeque::new();
-        let (preds, _) = split_predicates(&generics_predicates(&im.generics));
+        let (preds, _) = split_predicates(&generics_predicates(&normalized.generics));
         for pred in &preds {
             let (ix, new) = graph.insert(self.obligation(pred, true), Some(0));
             graph.edge(0, ix);
@@ -690,10 +691,14 @@ impl<'a> Solver<'a> {
             })
             .collect();
 
+        // The impl as written, with its bounds read as the solver reads them.
         let mut out = im.clone();
         let mut flattened = Vec::new();
         map_generics(&mut out.generics, |pred| {
-            let ob = self.obligation(pred, true);
+            let mut pred = pred.clone();
+            normalizer.ty(&mut pred.ty);
+            normalizer.path(&mut pred.path);
+            let ob = self.obligation(&pred, true);
             let ci = component_of[*graph.index.get(&ob.key)?]?;
             if !flattened.contains(&ci) {
                 flattened.push(ci);
@@ -947,7 +952,12 @@ pub(crate) fn solve(
     announced: &[AnnouncedType],
     impls: &[ItemImpl],
 ) -> TokenStream {
-    let solver = Solver::new(traits, impls, announced);
-    let rewritten = impls.iter().map(|im| solver.rewrite(im));
+    let named: Vec<ItemImpl> = impls.iter().map(super::name_elided).collect();
+    let normalized: Vec<ItemImpl> = named.iter().map(super::normalized).collect();
+    let solver = Solver::new(traits, &normalized, announced);
+    let rewritten = named
+        .iter()
+        .zip(&normalized)
+        .map(|(im, normalized)| solver.rewrite(im, normalized));
     quote! { #(#rewritten)* }
 }

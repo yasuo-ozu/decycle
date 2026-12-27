@@ -273,63 +273,156 @@ fn eval_cfg_impls(
     }
 }
 
-/// `im` as the solver reads it: `self::X` is `X` (unless a parameter of the impl is named `X`),
-/// and `Self` in its generics and trait arguments is its self type.
-fn normalize(im: &mut ItemImpl) {
-    struct StripSelf(HashSet<String>);
-    impl StripSelf {
-        fn strip(&self, path: &mut Path) {
-            if path.leading_colon.is_none()
-                && path.segments.len() > 1
-                && path.segments[0].ident == "self"
-                && path.segments[0].arguments.is_none()
-                && !self.0.contains(&path.segments[1].ident.to_string())
-            {
-                crate::names::strip_leading_self(path);
-            }
+/// `self::X` as `X`, unless a parameter of the impl is named `X`.
+struct StripSelf<'a>(&'a HashSet<String>);
+
+impl StripSelf<'_> {
+    fn strip(&self, path: &mut Path) {
+        if path.leading_colon.is_none()
+            && path.segments.len() > 1
+            && path.segments[0].ident == "self"
+            && path.segments[0].arguments.is_none()
+            && !self.0.contains(&path.segments[1].ident.to_string())
+        {
+            crate::names::strip_leading_self(path);
         }
     }
-    impl VisitMut for StripSelf {
-        fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
-            if tp.qself.is_none() {
-                self.strip(&mut tp.path);
-            }
-            syn::visit_mut::visit_type_path_mut(self, tp);
+}
+
+impl VisitMut for StripSelf<'_> {
+    fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+        if tp.qself.is_none() {
+            self.strip(&mut tp.path);
         }
-        fn visit_trait_bound_mut(&mut self, tb: &mut TraitBound) {
-            self.strip(&mut tb.path);
-            syn::visit_mut::visit_trait_bound_mut(self, tb);
-        }
-        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+        syn::visit_mut::visit_type_path_mut(self, tp);
     }
-    struct ReplaceSelf<'a>(&'a Type);
-    impl VisitMut for ReplaceSelf<'_> {
-        fn visit_type_mut(&mut self, ty: &mut Type) {
-            if matches!(ty, Type::Path(TypePath { qself: None, path }) if path.is_ident("Self")) {
-                *ty = self.0.clone();
-            } else {
-                syn::visit_mut::visit_type_mut(self, ty);
-            }
-        }
-        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+    fn visit_trait_bound_mut(&mut self, tb: &mut TraitBound) {
+        self.strip(&mut tb.path);
+        syn::visit_mut::visit_trait_bound_mut(self, tb);
     }
-    let params = crate::generics_fmt::type_const_idents(&im.generics)
-        .iter()
-        .map(|i| i.to_string())
-        .collect();
-    let mut strip = StripSelf(params);
-    strip.visit_type_mut(&mut im.self_ty);
-    strip.visit_generics_mut(&mut im.generics);
-    if let Some((_, path, _)) = &mut im.trait_ {
-        strip.visit_path_mut(path);
+    fn visit_expr_mut(&mut self, _: &mut Expr) {}
+}
+
+/// The type `Self` as `self.0`. `Self::Assoc` is left as written.
+struct ReplaceSelf<'a>(&'a Type);
+
+impl VisitMut for ReplaceSelf<'_> {
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if matches!(ty, Type::Path(TypePath { qself: None, path }) if path.is_ident("Self")) {
+            *ty = self.0.clone();
+        } else {
+            syn::visit_mut::visit_type_mut(self, ty);
+        }
+    }
+    fn visit_expr_mut(&mut self, _: &mut Expr) {}
+}
+
+/// How the solver reads the parts of an impl: `self::X` is `X` (unless a parameter of the impl is
+/// named `X`), and `Self` is the self type. Only the solver's copy is read so: the impl is emitted
+/// with its own spelling, as `Self` may stand for a type that cannot be written in a `where`
+/// clause (`&Foo`, with an elided lifetime).
+pub(crate) struct Normalizer {
+    params: HashSet<String>,
+    self_ty: Type,
+}
+
+impl Normalizer {
+    pub(crate) fn of(im: &ItemImpl) -> Self {
+        let params = crate::generics_fmt::type_const_idents(&im.generics)
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        let mut self_ty = (*im.self_ty).clone();
+        StripSelf(&params).visit_type_mut(&mut self_ty);
+        Normalizer { params, self_ty }
+    }
+
+    pub(crate) fn ty(&self, ty: &mut Type) {
+        StripSelf(&self.params).visit_type_mut(ty);
+        ReplaceSelf(&self.self_ty).visit_type_mut(ty);
+    }
+
+    /// A trait path: `self::Tr<Self>` is `Tr<X>`.
+    pub(crate) fn path(&self, path: &mut Path) {
+        StripSelf(&self.params).visit_path_mut(path);
         crate::names::strip_leading_self(path);
+        ReplaceSelf(&self.self_ty).visit_path_mut(path);
     }
-    let self_ty = (*im.self_ty).clone();
-    let mut replace = ReplaceSelf(&self_ty);
-    replace.visit_generics_mut(&mut im.generics);
+}
+
+/// `im` with the elided lifetimes of its header named, and declared: `impl Tr for &Foo` is
+/// `impl<'__decycle_elided_0> Tr for &'__decycle_elided_0 Foo`, which is the same impl. A bound of
+/// the impl may then be written elsewhere, where the match gives the lifetime a value.
+pub(crate) fn name_elided(im: &ItemImpl) -> ItemImpl {
+    struct Namer(Vec<Lifetime>);
+    impl Namer {
+        fn fresh(&mut self, span: Span) -> Lifetime {
+            let lifetime = Lifetime::new(&format!("'__decycle_elided_{}", self.0.len()), span);
+            self.0.push(lifetime.clone());
+            lifetime
+        }
+    }
+    impl VisitMut for Namer {
+        fn visit_type_reference_mut(&mut self, r: &mut TypeReference) {
+            if r.lifetime.is_none() {
+                r.lifetime = Some(self.fresh(r.and_token.span));
+            }
+            syn::visit_mut::visit_type_reference_mut(self, r);
+        }
+        fn visit_lifetime_mut(&mut self, l: &mut Lifetime) {
+            if l.ident == "_" {
+                *l = self.fresh(l.ident.span());
+            }
+        }
+        // Elided there, a lifetime is the type's own, not the impl's.
+        fn visit_type_bare_fn_mut(&mut self, _: &mut TypeBareFn) {}
+        fn visit_parenthesized_generic_arguments_mut(
+            &mut self,
+            _: &mut ParenthesizedGenericArguments,
+        ) {
+        }
+        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+    }
+    let mut im = im.clone();
+    let mut namer = Namer(Vec::new());
+    namer.visit_type_mut(&mut im.self_ty);
     if let Some((_, path, _)) = &mut im.trait_ {
-        replace.visit_path_mut(path);
+        namer.visit_path_mut(path);
     }
+    if !namer.0.is_empty() {
+        // After the lifetimes the impl declares, before its other parameters.
+        let at = im
+            .generics
+            .params
+            .iter()
+            .take_while(|p| matches!(p, GenericParam::Lifetime(_)))
+            .count();
+        let mut params: Vec<GenericParam> = std::mem::take(&mut im.generics.params)
+            .into_iter()
+            .collect();
+        for (i, lifetime) in namer.0.into_iter().enumerate() {
+            params.insert(at + i, GenericParam::Lifetime(LifetimeParam::new(lifetime)));
+        }
+        im.generics.params = params.into_iter().collect();
+        if im.generics.lt_token.is_none() {
+            im.generics.lt_token = Some(Default::default());
+            im.generics.gt_token = Some(Default::default());
+        }
+    }
+    im
+}
+
+/// `im` as the solver reads it ([`Normalizer`]).
+pub(crate) fn normalized(im: &ItemImpl) -> ItemImpl {
+    let normalizer = Normalizer::of(im);
+    let mut im = im.clone();
+    *im.self_ty = normalizer.self_ty.clone();
+    StripSelf(&normalizer.params).visit_generics_mut(&mut im.generics);
+    ReplaceSelf(&normalizer.self_ty).visit_generics_mut(&mut im.generics);
+    if let Some((_, path, _)) = &mut im.trait_ {
+        normalizer.path(path);
+    }
+    im
 }
 
 /// `im` for the fallback emitted with an error: without its bounds on the traits `working`, except
@@ -428,10 +521,7 @@ fn process(
     let mut others = Vec::new();
     for item in std::mem::take(contents) {
         match item {
-            Item::Impl(mut im) if takes_part(&im, &working) => {
-                normalize(&mut im);
-                impls.push(im);
-            }
+            Item::Impl(im) if takes_part(&im, &working) => impls.push(im),
             other => others.push(other),
         }
     }
@@ -446,15 +536,18 @@ fn process(
         if !names.is_announced(attrs) {
             continue;
         }
+        // As the solver reads them: `Self` means another type, or none, in the modules reading
+        // them.
         let own: Vec<ItemImpl> = impls
             .iter()
+            .map(|im| normalized(&name_elided(im)))
             .filter(|im| crate::names::local_type_head_ident(&im.self_ty).as_ref() == Some(&ident))
             .map(|im| match &scope {
-                Some(scope) => match scope.qualify_item(&Item::Impl(im.clone())) {
+                Some(scope) => match scope.qualify_item(&Item::Impl(im)) {
                     Item::Impl(im) => im,
                     _ => unreachable!("qualifying keeps the kind of the item"),
                 },
-                None => im.clone(),
+                None => im,
             })
             .collect();
         names.add_meta(attrs, &announced::impls_meta(&own));

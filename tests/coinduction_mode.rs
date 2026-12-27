@@ -1063,3 +1063,43 @@ fn renamed_trait() {
     let tree = Tree(vec![Box::new(Tree(Vec::new())), Box::new(Tree(Vec::new()))]);
     assert_eq!(tree.size(), 3);
 }
+
+// ----- a self type with an elided lifetime ---------------------------------------------------------
+
+#[decycle::decycle(coinduction)]
+mod elided {
+    #[decycle]
+    pub trait Look {
+        fn look(&self) -> usize;
+    }
+
+    pub struct Foo(pub Option<Box<Bar>>);
+    pub struct Bar(pub Option<&'static Foo>);
+
+    // `&Foo` has an elided lifetime, which `&'static Foo: Look` below gives a value.
+    impl Look for &Foo
+    where
+        Bar: Look,
+    {
+        fn look(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |b| b.look())
+        }
+    }
+
+    impl Look for Bar
+    where
+        &'static Foo: Look,
+    {
+        fn look(&self) -> usize {
+            1 + self.0.map_or(0, |f| f.look())
+        }
+    }
+}
+
+#[test]
+fn elided_self_type() {
+    use elided::{Bar, Foo, Look};
+    static INNER: Foo = Foo(None);
+    let foo = Foo(Some(Box::new(Bar(Some(&INNER)))));
+    assert_eq!((&foo).look(), 3);
+}

@@ -4,7 +4,7 @@ use crate::names::{use_leaves, UseLeaf};
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro_error::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::*;
 use template_quote::quote;
@@ -411,12 +411,23 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             .binary_search(name)
             .expect("every key and every edge endpoint is a node")
     };
-    let graph = crate::graph::compose(
-        names.iter().cloned(),
-        edges
+    use safegraph::graph::Graph as _;
+    let mut graph = safegraph::VecGraph::default();
+    graph.scope_mut(|mut ctx| {
+        let index: HashMap<&String, _> = names
             .iter()
-            .map(|(from, to)| (position(from), position(to), ())),
-    );
+            .map(|name| {
+                let ix = ctx
+                    .insert_node(name.clone())
+                    .expect("insertion into a VecGraph cannot fail");
+                (name, ix)
+            })
+            .collect();
+        for (from, to) in &edges {
+            ctx.insert_edge((), [index[from], index[to]])
+                .expect("both endpoints are nodes");
+        }
+    });
     let reach = crate::graph::reachable(&graph);
     (0..members.len())
         .map(|i| {

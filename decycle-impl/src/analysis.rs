@@ -35,6 +35,7 @@ pub use safegraph;
 
 use crate::names::{bare_ident, is_routed_bound};
 use proc_macro2::Ident;
+use safegraph::graph::Graph as _;
 use safegraph::VecGraph;
 use std::collections::{HashMap, HashSet};
 use syn::{Attribute, Item, ItemImpl, ItemMod, Path, Type};
@@ -82,33 +83,40 @@ fn build(items: &[Item], routed: &HashSet<Ident>) -> VecGraph<Ident, ()> {
     // which rejects a raw identifier's `to_string()` (`"r#loop"`).
     let mut node_idents: Vec<Ident> = participants.iter().cloned().collect();
     node_idents.sort_by_key(|i| i.to_string());
-    let position: HashMap<String, usize> = node_idents
-        .iter()
-        .enumerate()
-        .map(|(k, ident)| (ident.to_string(), k))
-        .collect();
 
-    let mut edges: Vec<(usize, usize, ())> = Vec::new();
-    let mut seen: HashSet<(usize, usize)> = HashSet::new();
-    for item in items {
-        let Item::Impl(im) = item else { continue };
-        if !impls_routed_trait(im, routed) {
-            continue;
-        }
-        let Some(from) = self_head(im) else {
-            continue;
-        };
-        if !participants.contains(&from) {
-            continue;
-        }
-        for to in bound_edges(im, routed, &participants) {
-            let key = (position[&from.to_string()], position[&to.to_string()]);
-            if seen.insert(key) {
-                edges.push((key.0, key.1, ()));
+    let mut graph = VecGraph::default();
+    graph.scope_mut(|mut ctx| {
+        let index: HashMap<String, _> = node_idents
+            .into_iter()
+            .map(|ident| {
+                let name = ident.to_string();
+                let ix = ctx
+                    .insert_node(ident)
+                    .expect("insertion into a VecGraph cannot fail");
+                (name, ix)
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for item in items {
+            let Item::Impl(im) = item else { continue };
+            if !impls_routed_trait(im, routed) {
+                continue;
+            }
+            let Some(from) = self_head(im) else {
+                continue;
+            };
+            if !participants.contains(&from) {
+                continue;
+            }
+            for to in bound_edges(im, routed, &participants) {
+                let ends = [index[&from.to_string()], index[&to.to_string()]];
+                if seen.insert(ends) {
+                    ctx.insert_edge((), ends).expect("both endpoints are nodes");
+                }
             }
         }
-    }
-    crate::graph::compose(node_idents, edges)
+    });
+    graph
 }
 
 /// Trait idents routed through an engine: each `#[decycle] trait`, and each local name a
@@ -221,21 +229,28 @@ pub(crate) fn cyclic_subgraph(graph: &VecGraph<Ident, ()>) -> VecGraph<Ident, ()
         .flatten()
         .collect();
 
-    // Kept nodes keep their order; edge endpoints are remapped to the new indices.
-    let remap: HashMap<usize, usize> = (0..nodes.len())
-        .filter(|i| cyclic.contains(i))
-        .enumerate()
-        .map(|(new, old)| (old, new))
-        .collect();
-    let nodes = nodes
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| cyclic.contains(i))
-        .map(|(_, n)| n);
-    let edges = edges
-        .into_iter()
-        .filter_map(|(a, b, ())| Some((*remap.get(&a)?, *remap.get(&b)?, ())));
-    crate::graph::compose(nodes, edges)
+    // Kept nodes keep their order.
+    let mut out = VecGraph::default();
+    out.scope_mut(|mut ctx| {
+        let kept: HashMap<usize, _> = nodes
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| cyclic.contains(i))
+            .map(|(i, n)| {
+                let ix = ctx
+                    .insert_node(n)
+                    .expect("insertion into a VecGraph cannot fail");
+                (i, ix)
+            })
+            .collect();
+        for (a, b, ()) in edges {
+            if let (Some(&a), Some(&b)) = (kept.get(&a), kept.get(&b)) {
+                ctx.insert_edge((), [a, b])
+                    .expect("both endpoints are nodes");
+            }
+        }
+    });
+    out
 }
 
 #[cfg(test)]

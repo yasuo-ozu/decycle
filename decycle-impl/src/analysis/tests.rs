@@ -315,10 +315,15 @@ fn cyclic_subgraph_keeps_same_named_nodes_distinct() {
     use proc_macro2::Span;
 
     // a0 <-> b is a real cycle; a1 (same NAME as a0) is an isolated bystander.
-    let g: VecGraph<Ident, ()> = crate::graph::compose(
-        ["A", "B", "A"].map(|name| Ident::new(name, Span::call_site())),
-        [(0, 1, ()), (1, 0, ())],
-    );
+    let mut g: VecGraph<Ident, ()> = VecGraph::default();
+    g.scope_mut(|mut ctx| {
+        let [a0, b, _a1] = ["A", "B", "A"].map(|name| {
+            ctx.insert_node(Ident::new(name, Span::call_site()))
+                .unwrap()
+        });
+        ctx.insert_edge((), [a0, b]).unwrap();
+        ctx.insert_edge((), [b, a0]).unwrap();
+    });
 
     let cyc = cyclic_subgraph(&g);
     let mut nodes: Vec<String> = cyc.nodes().map(|n| n.to_string()).collect();

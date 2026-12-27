@@ -213,25 +213,31 @@ impl<'a> Graph<'a> {
             .keys()
             .flat_map(|name| (0..=top).map(move |rank| (name.clone(), rank)))
             .collect();
-        let position: HashMap<(String, usize), usize> = states.iter().cloned().zip(0..).collect();
-        let mut edges: Vec<(usize, usize, ())> = Vec::new();
-        for (name, im) in &self.nodes {
-            for (kind, target, ..) in self.edges(im, trait_name, scope) {
-                for rank in 0..=top {
-                    let next = match kind {
-                        Edge::Cycle if rank == 0 => continue,
-                        Edge::Cycle => rank - 1,
-                        Edge::OptOut => top,
-                    };
-                    edges.push((
-                        position[&(name.clone(), rank)],
-                        position[&(target.clone(), next)],
-                        (),
-                    ));
+        let mut graph = safegraph::VecGraph::default();
+        graph.scope_mut(|mut ctx| {
+            let index: HashMap<(String, usize), _> = states
+                .into_iter()
+                .map(|state| {
+                    let ix = ctx
+                        .insert_node(state.clone())
+                        .expect("insertion into a VecGraph cannot fail");
+                    (state, ix)
+                })
+                .collect();
+            for (name, im) in &self.nodes {
+                for (kind, target, ..) in self.edges(im, trait_name, scope) {
+                    for rank in 0..=top {
+                        let next = match kind {
+                            Edge::Cycle if rank == 0 => continue,
+                            Edge::Cycle => rank - 1,
+                            Edge::OptOut => top,
+                        };
+                        let ends = [index[&(name.clone(), rank)], index[&(target.clone(), next)]];
+                        ctx.insert_edge((), ends).expect("both endpoints are nodes");
+                    }
                 }
             }
-        }
-        let graph = crate::graph::compose(states, edges);
+        });
         graph.scope(|ctx| {
             let ix_of = |name: &str, rank: usize| {
                 ctx.node_indices()

@@ -11,6 +11,10 @@ pub use decycle_macro::__finalize;
 #[cfg(feature = "announce")]
 pub use announce;
 
+/// The obligation graph of a set of impls (`analyze_items`), for macro authors who feed it to
+/// `ranked::process_module_with_graph` or `structural::process_module_with_graph`.
+#[cfg(feature = "api")]
+pub use decycle_impl::analysis;
 /// The programmatic API of the default **ranked** engine, for macro authors. Most users want the
 /// [`macro@decycle`] attribute instead.
 #[cfg(feature = "api")]

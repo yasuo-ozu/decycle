@@ -3,6 +3,34 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
+  `api` feature). `analyze_items(items, &traits)` takes impls and a set of trait paths, and
+  returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is re-exported to read it):
+  - an `ImplNode` for each impl of a listed trait, one per (self type, trait): the self type's last
+    segment, the trait path, and the impl's where predicates that are not part of the cycle;
+  - a `BoundEdge` for each where bound that reaches another node: `Direct` with the type's arguments
+    (`Stmt<S>: Parse<A>`), or `Peeled` with the whole bounded type (`Vec<Box<Stmt<S>>>: Parse<A>`),
+    and the bound's trait arguments. The edge's trait is the target node's trait.
+
+  Paths are compared as `PathKey`s: by segment names, without generic arguments, with a leading
+  `self::` trimmed. Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a
+  type that implements two listed traits is two nodes: a cycle needs the same pairs to come back.
+  Bounds on `Self` or a type parameter, under `for<..>`, or on a type that is not a path
+  (`(A, Stmt): Tr`) are always premises.
+- **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
+  cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
+  every trait by its full path. Each impl of a node, found by its header, gets its trait and self
+  type spelled bare, and its where clause replaced by the node's premises and one bound per edge;
+  its own where clause is not read. Then the plain engine runs. Limits: a node's type must be
+  nameable in the module by its last segment, and a node's trait must be routed there by its last
+  segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a compile error that says
+  so). Premises are copied as written. Two impls with the same self type and trait share one
+  node. There is no `module = path` form.
+
 ## [0.9.1] — 2026-12-27
 
 ### Fixed

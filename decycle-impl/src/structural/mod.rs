@@ -49,6 +49,23 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
     expand_or_fall_back(module, decycle, Some(&scope))
 }
 
+/// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
+///
+/// The module is rewritten from `graph` first, as `crate::ranked::process_module_with_graph`
+/// does, with the same limits: each impl of a node gets its trait and self type spelled bare, and
+/// its where clause replaced by the node's premises and one bound per edge. The impl's own where
+/// clause is not read.
+pub fn process_module_with_graph(
+    module: ItemMod,
+    graph: &crate::analysis::Graph,
+    decycle: &Path,
+) -> TokenStream {
+    match crate::analysis::rebuild(module, graph, decycle) {
+        Ok(module) => process_module(module, decycle),
+        Err(e) => e.to_compile_error(),
+    }
+}
+
 fn expand_or_fall_back(
     module: ItemMod,
     decycle: &Path,

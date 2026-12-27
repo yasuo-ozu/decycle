@@ -50,8 +50,8 @@ announce = ["dep:announce"]
 traitdef = { path = "tests/traitdef" }
 typedef = { path = "tests/typedef" }
 alsorank_bridge = { path = "tests/alsorank_bridge" }
-# Calls the ranked engine's programmatic entry point inside a proc macro (it reports through
-# `proc_macro_error`), for `tests/deterministic_expansion.rs`.
+# Calls the engines' programmatic entry points inside a proc macro (the ranked engine reports through
+# `proc_macro_error`), for `tests/deterministic_expansion.rs` and `tests/graph_entry.rs`.
 expand_bridge = { path = "tests/expand_bridge" }
 # Counts its own expansions, so a test can pin that a method attribute macro runs exactly once.
 attrcount = { path = "tests/attrcount" }

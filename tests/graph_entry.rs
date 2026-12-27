@@ -1,0 +1,352 @@
+//! `process_module_with_graph` in both engines: the cycle comes from `analysis::analyze_items`, not
+//! from how the module spells it.
+//!
+//! Every module here spells its traits by full path, in impl headers and in bounds, as generated
+//! code does. The plain engines read such a module as "no cycle" (a path is the opt-out), so it
+//! would overflow (`E0275`). `expand_bridge::ranked_with_graph(..)` and
+//! `expand_bridge::structural_with_graph(..)` build the graph for the listed traits and expand the
+//! module with it.
+
+#![allow(dead_code)]
+
+/// A two-type cycle through `Box`, with the module's own trait spelled `crate::$m::Tr`.
+macro_rules! qualified {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::$m::Tr)]
+        pub mod $m {
+            #[decycle]
+            pub trait Tr {
+                fn depth(&self) -> usize;
+            }
+
+            pub enum Expr {
+                Lit,
+                Nest(Box<Stmt>),
+            }
+
+            pub enum Stmt {
+                E(Box<Expr>),
+            }
+
+            impl crate::$m::Tr for Expr
+            where
+                Stmt: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    match self {
+                        Expr::Lit => 0,
+                        Expr::Nest(s) => s.depth() + 1,
+                    }
+                }
+            }
+
+            impl crate::$m::Tr for Stmt
+            where
+                Expr: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    match self {
+                        Stmt::E(e) => e.depth(),
+                    }
+                }
+            }
+        }
+    };
+}
+
+qualified!(qualified_ranked, ranked_with_graph);
+qualified!(qualified_structural, structural_with_graph);
+
+macro_rules! check_qualified {
+    ($m:ident) => {{
+        use $m::{Expr, Stmt, Tr};
+        let mut e = Expr::Lit;
+        for _ in 0..30 {
+            e = Expr::Nest(Box::new(Stmt::E(Box::new(e))));
+        }
+        assert_eq!(e.depth(), 30, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_fully_qualified_cycle_from_the_graph() {
+    // `recurse_level` is 2 in the bridge: 30 levels run past the floor.
+    check_qualified!(qualified_ranked);
+}
+
+#[test]
+fn structural_takes_a_fully_qualified_cycle_from_the_graph() {
+    check_qualified!(qualified_structural);
+}
+
+pub mod lexer {
+    #[derive(Clone, Debug)]
+    pub struct Integer(pub i64);
+}
+
+pub mod parse {
+    /// A parser over input `A`, defined outside the generated modules.
+    #[decycle::decycle]
+    pub trait Parse<A> {
+        fn parse(&self, input: &A) -> i64;
+    }
+
+    impl<A, T: crate::parse::Parse<A>> crate::parse::Parse<A> for ::std::boxed::Box<T> {
+        fn parse(&self, input: &A) -> i64 {
+            (**self).parse(input)
+        }
+    }
+
+    impl<A, T: crate::parse::Parse<A>> crate::parse::Parse<A> for ::std::vec::Vec<T> {
+        fn parse(&self, input: &A) -> i64 {
+            self.iter().map(|t| t.parse(input)).sum()
+        }
+    }
+
+    impl<A> crate::parse::Parse<A> for crate::lexer::Integer {
+        fn parse(&self, _input: &A) -> i64 {
+            self.0
+        }
+    }
+}
+
+/// syan-like generated code: a foreign generic trait, wrappers (`Box`, `Vec`) implemented outside
+/// the module, a foreign leaf type, and premises only one member states.
+macro_rules! grammar {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::parse::Parse)]
+        pub(crate) mod $m {
+            #[decycle]
+            use crate::parse::Parse;
+
+            pub(crate) enum Expr {
+                Lit(crate::lexer::Integer),
+                Neg(Box<Expr>),
+                Block(Vec<Stmt>),
+            }
+
+            pub(crate) enum Stmt {
+                Expr(Expr),
+                Group(Group),
+            }
+
+            pub(crate) struct Group {
+                pub(crate) items: Vec<Expr>,
+                pub(crate) scale: i64,
+            }
+
+            impl<A> crate::parse::Parse<A> for Expr
+            where
+                Box<Expr>: crate::parse::Parse<A>,
+                Vec<Stmt>: crate::parse::Parse<A>,
+                crate::lexer::Integer: crate::parse::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> i64 {
+                    match self {
+                        Expr::Lit(i) => crate::parse::Parse::parse(i, input),
+                        Expr::Neg(e) => -e.parse(input),
+                        Expr::Block(stmts) => stmts.iter().map(|s| s.parse(input)).sum(),
+                    }
+                }
+            }
+
+            impl<A> crate::parse::Parse<A> for Stmt
+            where
+                Expr: crate::parse::Parse<A>,
+                Group: crate::parse::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> i64 {
+                    match self {
+                        Stmt::Expr(e) => e.parse(input),
+                        Stmt::Group(g) => g.parse(input),
+                    }
+                }
+            }
+
+            impl<A> crate::parse::Parse<A> for Group
+            where
+                Vec<Expr>: crate::parse::Parse<A>,
+                A: ::core::clone::Clone,
+            {
+                fn parse(&self, input: &A) -> i64 {
+                    let copy = input.clone();
+                    self.scale * self.items.iter().map(|e| e.parse(&copy)).sum::<i64>()
+                }
+            }
+        }
+    };
+}
+
+grammar!(grammar_ranked, ranked_with_graph);
+grammar!(grammar_structural, structural_with_graph);
+
+#[derive(Clone)]
+struct Tok;
+
+macro_rules! check_grammar {
+    ($m:ident) => {{
+        use crate::lexer::Integer;
+        use crate::parse::Parse;
+        use $m::{Expr, Group, Stmt};
+        let group = Group {
+            items: vec![Expr::Lit(Integer(3)), Expr::Lit(Integer(4))],
+            scale: 2,
+        };
+        let e = Expr::Neg(Box::new(Expr::Block(vec![
+            Stmt::Expr(Expr::Lit(Integer(1))),
+            Stmt::Group(group),
+        ])));
+        assert_eq!(e.parse(&Tok), -15, "{}", stringify!($m));
+        let mut deep = Expr::Lit(Integer(1));
+        for _ in 0..40 {
+            deep = Expr::Block(vec![Stmt::Group(Group {
+                items: vec![deep],
+                scale: 1,
+            })]);
+        }
+        assert_eq!(deep.parse(&Tok), 1, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_peels_wrappers_from_the_graph() {
+    check_grammar!(grammar_ranked);
+}
+
+#[test]
+fn structural_peels_wrappers_from_the_graph() {
+    check_grammar!(grammar_structural);
+}
+
+/// A generic cycle: the graph's edges carry the bound's type arguments (`<S>`) and trait
+/// arguments (`<A>`), which differ from the target impl's own names (`S2`, `A2`).
+macro_rules! generic {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::$m::Parse)]
+        pub mod $m {
+            #[decycle]
+            pub trait Parse<A> {
+                fn parse(&self, input: &A) -> usize;
+            }
+
+            pub struct Expr<S>(pub S, pub Option<Box<Stmt<S>>>);
+            pub struct Stmt<S>(pub Option<Box<Expr<S>>>);
+
+            impl<S: ::core::clone::Clone, A> crate::$m::Parse<A> for crate::$m::Expr<S>
+            where
+                crate::$m::Stmt<S>: crate::$m::Parse<A>,
+                A: ::core::fmt::Debug,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    let _shown = ::std::format!("{:?}", input);
+                    let _copy = self.0.clone();
+                    self.1.as_ref().map_or(0, |s| s.parse(input) + 1)
+                }
+            }
+
+            impl<S2, A2> crate::$m::Parse<A2> for crate::$m::Stmt<S2>
+            where
+                crate::$m::Expr<S2>: crate::$m::Parse<A2>,
+            {
+                fn parse(&self, input: &A2) -> usize {
+                    self.0.as_ref().map_or(0, |e| e.parse(input))
+                }
+            }
+        }
+    };
+}
+
+generic!(generic_ranked, ranked_with_graph);
+generic!(generic_structural, structural_with_graph);
+
+macro_rules! check_generic {
+    ($m:ident) => {{
+        use $m::{Expr, Parse, Stmt};
+        let mut e = Expr(0u8, None);
+        for k in 1..=25u8 {
+            e = Expr(k, Some(Box::new(Stmt(Some(Box::new(e))))));
+        }
+        assert_eq!(e.parse(&"input"), 25, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_keeps_the_arguments_of_a_generic_cycle() {
+    check_generic!(generic_ranked);
+}
+
+#[test]
+fn structural_keeps_the_arguments_of_a_generic_cycle() {
+    check_generic!(generic_structural);
+}
+
+/// A cycle through two traits: `Expr: Eval` needs `Term: Size`, which needs `Expr: Eval`.
+macro_rules! cross {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::$m::Eval, crate::$m::Size)]
+        pub mod $m {
+            #[decycle]
+            pub trait Eval {
+                fn eval(&self) -> i64;
+            }
+
+            #[decycle]
+            pub trait Size {
+                fn size(&self) -> usize;
+            }
+
+            pub enum Expr {
+                Lit(i64),
+                Of(Box<Term>),
+            }
+
+            pub struct Term(pub Vec<Expr>);
+
+            impl crate::$m::Eval for Expr
+            where
+                Term: crate::$m::Size,
+            {
+                fn eval(&self) -> i64 {
+                    match self {
+                        Expr::Lit(n) => *n,
+                        Expr::Of(t) => t.size() as i64,
+                    }
+                }
+            }
+
+            impl crate::$m::Size for Term
+            where
+                Expr: crate::$m::Eval,
+            {
+                fn size(&self) -> usize {
+                    self.0.iter().map(|e| e.eval() as usize).sum::<usize>() + 1
+                }
+            }
+        }
+    };
+}
+
+cross!(cross_ranked, ranked_with_graph);
+cross!(cross_structural, structural_with_graph);
+
+macro_rules! check_cross {
+    ($m:ident) => {{
+        use $m::{Eval, Expr, Term};
+        let mut e = Expr::Lit(2);
+        for _ in 0..20 {
+            e = Expr::Of(Box::new(Term(vec![e, Expr::Lit(1)])));
+        }
+        // Each level adds the `Lit(1)` and the `+ 1` of `size`.
+        assert_eq!(e.eval(), 2 + 20 * 2, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cross_trait_cycle_from_the_graph() {
+    check_cross!(cross_ranked);
+}
+
+#[test]
+fn structural_takes_a_cross_trait_cycle_from_the_graph() {
+    check_cross!(cross_structural);
+}

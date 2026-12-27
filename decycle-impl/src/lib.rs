@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use syn::visit_mut::VisitMut;
 use syn::*;
 
-// ===== Shared analysis: the obligation graph that `growth` reads the cycle members from =====
-mod analysis;
+// ===== The obligation graph: `analyze_items` for macro authors, and the one `growth` reads =====
+pub mod analysis;
 
 // ===== Ranked engine (default) =====
 pub mod ranked;

@@ -1,21 +1,37 @@
-//! A `#[decycle]` module's obligation graph, read without generating anything.
+//! The obligation graph of a set of impls, for macro authors who generate the impls they hand to
+//! an engine.
 //!
-//! It tells which types take part in a cyclic trait obligation, and which other participant each
-//! of their where-bounds reaches. `crate::growth` uses it to find the cycle members.
+//! [`analyze_items`] reads impls and a list of traits, and returns a [`Graph`]: one [`ImplNode`] per
+//! impl of a listed trait (a self type and a trait, with the where predicates that are not part of
+//! the cycle), and a [`BoundEdge`] for each bound that reaches another node. Paths are compared as
+//! [`PathKey`]s: by their segment names, without generic arguments, and only a leading `self::` is
+//! ignored. How a path is spelled decides nothing else.
 //!
-//! The graph is over type idents. An edge exists because an impl states a cyclic where-bound, not
-//! because one type contains another. A type with no impl of a routed trait is not a node.
+//! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
+//! graph, and solve the cycle it describes, not the one the module's spelling describes.
 //!
 //! ```text
 //! mod ast {
 //!     #[decycle] pub trait Tr { fn f(&self); }
-//!     pub enum Expr { … }   impl Tr for Expr where Vec<Box<Stmt>>: Tr { … }
-//!     pub enum Stmt { … }   impl Tr for Stmt where Expr: Tr          { … }
+//!     pub enum Expr { … }   impl crate::ast::Tr for Expr where Vec<Box<Stmt>>: crate::ast::Tr { … }
+//!     pub enum Stmt { … }   impl crate::ast::Tr for Stmt where Expr: crate::ast::Tr, Expr: Clone { … }
 //! }
-//! nodes: Expr, Stmt
-//! edges: Expr -> Stmt   (the bound was written on `Vec<Box<Stmt>>`)
-//!        Stmt -> Expr   (the bound named `Expr` itself)
+//! traits: { crate::ast::Tr }
+//! nodes:  (Expr, crate::ast::Tr, []), (Stmt, crate::ast::Tr, [Expr: Clone])
+//! edges:  Expr -> Stmt  Peeled(Vec<Box<Stmt>>)
+//!         Stmt -> Expr  Direct
 //! ```
+//!
+//! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
+//! find the cycle members for its growth check. That one is internal.
+
+mod items;
+mod rebuild;
+
+pub use items::{analyze_items, BoundEdge, EdgeKind, Graph, ImplNode, PathKey};
+pub(crate) use rebuild::rebuild;
+/// The graph crate [`Graph`] is built with, to read it.
+pub use safegraph;
 
 use crate::names::{bare_ident, is_routed_bound};
 use proc_macro2::Ident;

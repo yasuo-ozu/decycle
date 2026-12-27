@@ -468,6 +468,36 @@ pub fn process_module_at(
     )
 }
 
+/// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
+///
+/// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. Each
+/// impl of a node (found by its header: the node's trait path, and its ident as the last segment
+/// of the self type) is rewritten before the engine runs. Its trait and self type are spelled
+/// bare. Its where clause is replaced by the node's premises and one bound per edge, with node
+/// types spelled bare. The impl's own where clause is not read. Other items stay as written.
+///
+/// Limits:
+/// - each node's type must be nameable inside the module by its last segment, and two nodes of
+///   one trait must not share it;
+/// - each node's trait must be routed in the module by its last segment, with `#[decycle] trait`
+///   or `#[decycle] use`; otherwise the result is a compile error that says so;
+/// - premises are copied as written. A premise that names a routed trait bare, on a type the
+///   engine takes part in the cycle, is read by the engine as a cycle bound;
+/// - two impls with the same self type and trait are one node, so both get the merged where clause;
+/// - there is no `module = path` form.
+pub fn process_module_with_graph(
+    module: ItemMod,
+    graph: &crate::analysis::Graph,
+    decycle: &Path,
+    recurse_level: usize,
+    support_infinite_cycle: bool,
+) -> TokenStream {
+    match crate::analysis::rebuild(module, graph, decycle) {
+        Ok(module) => process_module(module, decycle, recurse_level, support_infinite_cycle),
+        Err(e) => e.to_compile_error(),
+    }
+}
+
 fn process_module_inner(
     mut module: ItemMod,
     module_path: Option<&Path>,

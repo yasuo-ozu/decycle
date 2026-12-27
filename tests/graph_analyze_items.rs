@@ -570,3 +570,37 @@ fn a_blanket_impl_is_no_node() {
         vec![("Expr".into(), "Tr".into())]
     );
 }
+
+/// Trimming `self::` from a qualified path trims it from the trait, and keeps the path's split
+/// between trait and projection: `<Stmt as self::Other>::Out` is `<Stmt as Other>::Out`.
+#[test]
+fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<T: Iterator<Item = <Stmt as self::Other>::Out>> Tr for Expr<T, { <Leaf as self::Other>::N }>
+            where
+                <Stmt as self::Other>::Out: Clone,
+                <self::Stmt as self::a::Other>::Out: Clone,
+                <Stmt>::Out: Clone,
+            {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    let node = &decompose(&g).0[0];
+    assert_eq!(
+        node.generics.params.to_token_stream().to_string(),
+        "T : Iterator < Item = < Stmt as Other > :: Out >"
+    );
+    assert_eq!(
+        node.ty.to_token_stream().to_string(),
+        "Expr < T , { < Leaf as Other > :: N } >"
+    );
+    assert_eq!(
+        premises(&g, 0),
+        vec![
+            "< Stmt as Other > :: Out : Clone",
+            "< Stmt as a :: Other > :: Out : Clone",
+            "< Stmt > :: Out : Clone",
+        ]
+    );
+}

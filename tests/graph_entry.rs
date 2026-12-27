@@ -350,3 +350,71 @@ fn ranked_takes_a_cross_trait_cycle_from_the_graph() {
 fn structural_takes_a_cross_trait_cycle_from_the_graph() {
     check_cross!(cross_structural);
 }
+
+/// A premise with a qualified path through a `self::` trait: the trimmed `self::` must leave it a
+/// qualified path (`<Stmt as Other>::Out`, not `<Stmt as Other::Out>`).
+macro_rules! qualified_premise {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::$m::Tr)]
+        pub mod $m {
+            #[decycle]
+            pub trait Tr {
+                fn depth(&self) -> usize;
+            }
+
+            pub trait Other {
+                type Out;
+            }
+
+            pub struct Expr(pub Option<Box<Stmt>>);
+            pub struct Stmt(pub Option<Box<Expr>>);
+
+            impl Other for Stmt {
+                type Out = u8;
+            }
+
+            impl crate::$m::Tr for Expr
+            where
+                Stmt: crate::$m::Tr,
+                <Stmt as self::Other>::Out: ::core::clone::Clone,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |s| s.depth() + 1)
+                }
+            }
+
+            impl crate::$m::Tr for Stmt
+            where
+                Expr: crate::$m::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |e| e.depth())
+                }
+            }
+        }
+    };
+}
+
+qualified_premise!(qualified_premise_ranked, ranked_with_graph);
+qualified_premise!(qualified_premise_structural, structural_with_graph);
+
+macro_rules! check_qualified_premise {
+    ($m:ident) => {{
+        use $m::{Expr, Stmt, Tr};
+        let mut e = Expr(None);
+        for _ in 0..10 {
+            e = Expr(Some(Box::new(Stmt(Some(Box::new(e))))));
+        }
+        assert_eq!(e.depth(), 10, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_keeps_a_qualified_path_through_a_self_trait() {
+    check_qualified_premise!(qualified_premise_ranked);
+}
+
+#[test]
+fn structural_keeps_a_qualified_path_through_a_self_trait() {
+    check_qualified_premise!(qualified_premise_structural);
+}

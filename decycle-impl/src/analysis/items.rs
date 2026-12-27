@@ -12,9 +12,9 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
-    parse_quote, ConstParam, GenericArgument, GenericParam, Generics, Item, ItemImpl, Path,
-    PredicateType, TraitBound, TraitBoundModifier, Type, TypeParam, TypeParamBound, TypePath,
-    WherePredicate,
+    parse_quote, ConstParam, ExprPath, ExprStruct, GenericArgument, GenericParam, Generics, Item,
+    ItemImpl, PatStruct, PatTupleStruct, Path, PredicateType, QSelf, TraitBound,
+    TraitBoundModifier, Type, TypeParam, TypeParamBound, TypePath, WherePredicate,
 };
 use template_quote::ToTokens;
 
@@ -217,7 +217,9 @@ pub type Graph = VecGraph<ImplNode, BoundEdge>;
 /// it goes in the where clause of the node's `generics`.
 ///
 /// Before matching, a leading `self::` is trimmed from each listed trait, and from every path in an
-/// impl's header and generics, so the node's premises and the edges hold the trimmed paths.
+/// impl's header and generics, so the node's premises and the edges hold the trimmed paths. In a
+/// qualified path it is trimmed from the trait: `<Stmt as self::Other>::Out` is
+/// `<Stmt as Other>::Out`.
 ///
 /// Bounds that reach no node, whatever they name:
 /// - a bound on `Self` (or a path starting with `Self`), or on a type parameter of the impl;
@@ -362,13 +364,95 @@ pub(crate) fn node_header(im: &ItemImpl) -> Option<(Path, Path)> {
     Some((trait_path, self_path))
 }
 
-/// Trims a leading `self::` from every path it visits.
+/// Trims a leading `self::` from every path it visits. In a qualified path, only from the trait:
+/// `<Stmt as self::Other>::Out` becomes `<Stmt as Other>::Out`.
 pub(crate) struct TrimSelf;
+
+impl TrimSelf {
+    /// The path of `<qself as path..>::rest`. Its first `qself.position` segments are the trait;
+    /// trimming its `self` makes the trait one segment shorter. With no trait (`<T>::Out`), the path
+    /// is the projection alone, and is left as it is.
+    fn visit_qualified_mut(&mut self, qself: &mut QSelf, path: &mut Path) {
+        self.visit_qself_mut(qself);
+        if qself.position >= 2 {
+            let len = path.segments.len();
+            strip_leading_self(path);
+            qself.position -= len - path.segments.len();
+        }
+        for segment in &mut path.segments {
+            self.visit_path_segment_mut(segment);
+        }
+    }
+}
 
 impl VisitMut for TrimSelf {
     fn visit_path_mut(&mut self, path: &mut Path) {
         strip_leading_self(path);
         syn::visit_mut::visit_path_mut(self, path);
+    }
+
+    // Each node with a `QSelf` (syn's `Pat::Path` is an `ExprPath`).
+
+    fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+        match &mut tp.qself {
+            Some(qself) => self.visit_qualified_mut(qself, &mut tp.path),
+            None => syn::visit_mut::visit_type_path_mut(self, tp),
+        }
+    }
+
+    fn visit_expr_path_mut(&mut self, ep: &mut ExprPath) {
+        let Some(qself) = &mut ep.qself else {
+            return syn::visit_mut::visit_expr_path_mut(self, ep);
+        };
+        for attr in &mut ep.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        self.visit_qualified_mut(qself, &mut ep.path);
+    }
+
+    fn visit_expr_struct_mut(&mut self, es: &mut ExprStruct) {
+        let Some(qself) = &mut es.qself else {
+            return syn::visit_mut::visit_expr_struct_mut(self, es);
+        };
+        for attr in &mut es.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        self.visit_qualified_mut(qself, &mut es.path);
+        for field in &mut es.fields {
+            self.visit_field_value_mut(field);
+        }
+        if let Some(rest) = &mut es.rest {
+            self.visit_expr_mut(rest);
+        }
+    }
+
+    fn visit_pat_struct_mut(&mut self, ps: &mut PatStruct) {
+        let Some(qself) = &mut ps.qself else {
+            return syn::visit_mut::visit_pat_struct_mut(self, ps);
+        };
+        for attr in &mut ps.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        self.visit_qualified_mut(qself, &mut ps.path);
+        for field in &mut ps.fields {
+            self.visit_field_pat_mut(field);
+        }
+        if let Some(rest) = &mut ps.rest {
+            self.visit_pat_rest_mut(rest);
+        }
+    }
+
+    fn visit_pat_tuple_struct_mut(&mut self, pt: &mut PatTupleStruct) {
+        let Some(qself) = &mut pt.qself else {
+            return syn::visit_mut::visit_pat_tuple_struct_mut(self, pt);
+        };
+        for attr in &mut pt.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        self.visit_qualified_mut(qself, &mut pt.path);
+        for elem in &mut pt.elems {
+            self.visit_pat_mut(elem);
+        }
     }
 }
 

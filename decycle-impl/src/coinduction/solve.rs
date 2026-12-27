@@ -293,11 +293,13 @@ struct Node {
     sides: Vec<WherePredicate>,
     /// An impl or a rule matched it, and none of their predicates was left out.
     matched: bool,
+    /// The node it was first reached from.
+    parent: Option<usize>,
 }
 
 impl Builder {
-    /// The node of `ob`, and whether it is new.
-    fn insert(&mut self, ob: Obligation) -> (usize, bool) {
+    /// The node of `ob`, reached from `parent`, and whether it is new.
+    fn insert(&mut self, ob: Obligation, parent: Option<usize>) -> (usize, bool) {
         if let Some(ix) = self.index.get(&ob.key) {
             return (*ix, false);
         }
@@ -307,6 +309,7 @@ impl Builder {
             ob,
             sides: Vec::new(),
             matched: false,
+            parent,
         });
         (ix, true)
     }
@@ -564,19 +567,19 @@ impl<'a> Solver<'a> {
         })
     }
 
-    /// Abort when `ob` (node `ix`) is a bound that comes back on a type that grows each time.
+    /// Abort when node `ix` is a bound that comes back on a type that grows each time: when, on the
+    /// way it was reached, the same trait was bounded on smaller types of its shape too often.
     fn check_growth(&self, graph: &Builder, ix: usize) {
         let ob = &graph.nodes[ix].ob;
-        let grown = graph
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(j, node)| {
-                *j != ix
-                    && node.ob.trait_key == ob.trait_key
-                    && grows(&node.ob.pred.ty, &ob.pred.ty)
-            })
-            .count();
+        let mut grown = 0;
+        let mut at = graph.nodes[ix].parent;
+        while let Some(j) = at {
+            let node = &graph.nodes[j];
+            if node.ob.trait_key == ob.trait_key && grows(&node.ob.pred.ty, &ob.pred.ty) {
+                grown += 1;
+            }
+            at = node.parent;
+        }
         if grown >= MAX_GROWTH {
             abort!(
                 ob.pred.ty,
@@ -609,11 +612,11 @@ impl<'a> Solver<'a> {
             },
             true,
         );
-        graph.insert(root);
+        graph.insert(root, None);
         let mut queue = VecDeque::new();
         let (preds, _) = split_predicates(&generics_predicates(&im.generics));
         for pred in &preds {
-            let (ix, new) = graph.insert(self.obligation(pred, true));
+            let (ix, new) = graph.insert(self.obligation(pred, true), Some(0));
             graph.edge(0, ix);
             if new {
                 queue.push_back(ix);
@@ -636,7 +639,7 @@ impl<'a> Solver<'a> {
                 graph.nodes[ix].sides = proof.sides;
                 graph.nodes[ix].matched = proof.complete;
                 for child in proof.children {
-                    let (cix, new) = graph.insert(child);
+                    let (cix, new) = graph.insert(child, Some(ix));
                     graph.edge(ix, cix);
                     if new {
                         queue.push_back(cix);

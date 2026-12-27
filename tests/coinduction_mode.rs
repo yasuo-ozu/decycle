@@ -875,3 +875,163 @@ fn items_as_written() {
     // The future is only built: proving `A: Walk` is what this checks.
     let _future = a.total();
 }
+
+// ----- `?Sized`, in impls, rules and announced impls ---------------------------------------------
+
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    meta = decycle::rules((($a:ty,)) => { $a: ?Sized + crate::Unsized })
+)]
+pub trait Unsized {
+    fn unsized_count(&self) -> usize;
+}
+
+impl<A: ?Sized + Unsized> Unsized for (A,) {
+    fn unsized_count(&self) -> usize {
+        self.0.unsized_count()
+    }
+}
+
+impl Unsized for str {
+    fn unsized_count(&self) -> usize {
+        self.len()
+    }
+}
+
+#[decycle::decycle(coinduction, module = crate::sized_wrappers)]
+pub mod sized_wrappers {
+    #[decycle]
+    use super::Unsized;
+
+    // `?Sized` inline, kept, and no part of the solving.
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Wrap<T: ?Sized>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+    impl<T: ?Sized + Unsized> Unsized for Wrap<T> {
+        fn unsized_count(&self) -> usize {
+            self.0.as_ref().map_or(0, |t| t.unsized_count()) + 1
+        }
+    }
+
+    // `?Sized` in the `where` clause.
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Pair<T: ?Sized>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+    impl<T> Unsized for Pair<T>
+    where
+        T: ?Sized + Unsized,
+    {
+        fn unsized_count(&self) -> usize {
+            self.0.as_ref().map_or(0, |t| t.unsized_count()) + 2
+        }
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod sized_user {
+    #[decycle]
+    use super::sized_wrappers::{Pair, Wrap};
+    #[decycle]
+    use super::Unsized;
+
+    // A -> Wrap<B> -> B -> (Pair<A>,) -> Pair<A> -> A
+    pub struct A(pub Wrap<B>);
+    pub struct B(pub Option<Box<(Pair<A>,)>>);
+
+    impl Unsized for A
+    where
+        Wrap<B>: Unsized,
+    {
+        fn unsized_count(&self) -> usize {
+            self.0.unsized_count() + 100
+        }
+    }
+
+    impl Unsized for B
+    where
+        (Pair<A>,): Unsized,
+    {
+        fn unsized_count(&self) -> usize {
+            self.0.as_ref().map_or(0, |p| p.unsized_count()) + 1000
+        }
+    }
+}
+
+#[test]
+fn maybe_sized() {
+    use sized_user::{A, B};
+    use sized_wrappers::{Pair, Wrap};
+    let s: Wrap<str> = Wrap(Some("abc".into()));
+    assert_eq!(s.unsized_count(), 4);
+    let b = B(Some(Box::new((Pair(Some(Box::new(A(Wrap(None))))),))));
+    assert_eq!(b.unsized_count(), 1 + 100 + 2 + 1000);
+}
+
+// ----- many bounds through the rules ---------------------------------------------------------------
+
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    meta = decycle::rules((($t:ty, $u:ty)) => { $t: crate::Deep, $u: crate::Deep }, (u8) => {})
+)]
+pub trait Deep {
+    fn deep(&self) -> usize;
+}
+
+impl Deep for u8 {
+    fn deep(&self) -> usize {
+        1
+    }
+}
+
+impl<T: Deep, U: Deep> Deep for (T, U) {
+    fn deep(&self) -> usize {
+        self.0.deep() + self.1.deep()
+    }
+}
+
+#[decycle::decycle(coinduction)]
+mod chain {
+    #[decycle]
+    use super::Deep;
+
+    pub struct A;
+
+    // 24 bounds, each through the rules of `Deep` back to `A: Deep`.
+    impl Deep for A
+    where
+        (u8, A): Deep,
+        (u8, (u8, A)): Deep,
+        (u8, (u8, (u8, A))): Deep,
+        (u8, (u8, (u8, (u8, A)))): Deep,
+        (u8, (u8, (u8, (u8, (u8, A))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, A)))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A))))))))))))))))))))))): Deep,
+        (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, A)))))))))))))))))))))))): Deep,
+    {
+        fn deep(&self) -> usize {
+            1
+        }
+    }
+}
+
+#[test]
+fn chain_depth() {
+    assert_eq!(chain::A.deep(), 1);
+    assert_eq!((0u8, (1u8, chain::A)).deep(), 3);
+}

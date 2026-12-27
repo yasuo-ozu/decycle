@@ -36,8 +36,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   nameable in the module by its last segment (two node types with one last segment are a compile
   error), and a node's trait must be routed there by its last
   segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a compile error that says
-  so). Premises are copied as written. Two impls with the same self type and trait share one
-  node. There is no `module = path` form.
+  so; two node traits with one last segment are a compile error too). Premises are copied as
+  written. Two impls with the same self type and trait share one node. There is no
+  `module = path` form.
 
 ## [0.9.1] — 2026-12-27
 

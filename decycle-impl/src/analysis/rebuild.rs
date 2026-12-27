@@ -24,9 +24,9 @@ use template_quote::ToTokens;
 ///
 /// An impl is a node's impl when its self type and its trait path equal the node's, as
 /// [`PathKey`]s. Other items are left as written. An error if two nodes have the same self type and
-/// trait, if two node types have the same last segment (they would be spelled alike), or if a
-/// node's trait is not routed in the module by its last segment (`#[decycle] trait` or
-/// `#[decycle] use`).
+/// trait, if two node types or two node traits have the same last segment (they would be spelled
+/// alike), or if a node's trait is not routed in the module by its last segment
+/// (`#[decycle] trait` or `#[decycle] use`).
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
@@ -34,6 +34,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     // Each node type spelled bare: its last segment.
     let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     let mut by_name: HashMap<String, &PathKey> = HashMap::new();
+    let mut traits_by_name: HashMap<String, &PathKey> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         let (ty, trait_path) = (
             PathKey::from_ref(&node.ty),
@@ -59,6 +60,19 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             }
         }
         bare_types.insert(ty.clone(), ident.clone());
+        let trait_ident = last_ident(&node.trait_path);
+        if let Some(other) = traits_by_name.insert(trait_ident.to_string(), trait_path) {
+            if other != trait_path {
+                return Err(syn::Error::new(
+                    node.trait_path.span(),
+                    format!(
+                        "decycle: the graph has two node traits named `{trait_ident}`, `{other}` \
+                         and `{trait_path}`; process_module_with_graph spells a node's trait by \
+                         its last segment, so these must differ"
+                    ),
+                ));
+            }
+        }
     }
 
     let routed: HashSet<Ident> = super::module_routes(&module, decycle)

@@ -174,3 +174,29 @@ fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
         expected.to_token_stream().to_string()
     );
 }
+
+/// Two node traits with one last segment would both be spelled `Parse`, which names one of them
+/// only (here `a::Parse`): an error, not a silent switch to the other trait.
+#[test]
+fn two_node_traits_with_one_name_are_an_error() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::a::Parse;
+            impl crate::a::Parse for Expr {}
+            impl crate::b::Parse for Stmt {}
+        }
+    };
+    let out = expanded(
+        &m.clone(),
+        m,
+        &[parse_quote!(crate::a::Parse), parse_quote!(crate::b::Parse)],
+    );
+    assert!(out.contains("compile_error"), "{out}");
+    assert!(
+        out.contains(
+            "decycle: the graph has two node traits named `Parse`, `crate :: a :: Parse` and \
+             `crate :: b :: Parse`"
+        ),
+        "{out}"
+    );
+}

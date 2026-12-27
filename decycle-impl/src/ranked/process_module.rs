@@ -492,7 +492,8 @@ pub fn process_module_at(
 /// - each node's type must be nameable inside the module by its last segment, and two node types
 ///   with one last segment are a compile error;
 /// - each node's trait must be routed in the module by its last segment, with `#[decycle] trait`
-///   or `#[decycle] use`; otherwise the result is a compile error that says so;
+///   or `#[decycle] use`; otherwise the result is a compile error that says so. Two node traits
+///   with one last segment are a compile error too;
 /// - premises are copied as written. A premise that names a routed trait bare, on a type the
 ///   engine takes part in the cycle, is read by the engine as a cycle bound;
 /// - two impls with the same self type and trait are one node, so both get the merged where clause;

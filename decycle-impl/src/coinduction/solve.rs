@@ -401,9 +401,26 @@ impl<'a> Solver<'a> {
             .or_else(|| self.traits.iter().position(|t| t.local == *last))
     }
 
-    /// `pred` as an obligation, its trait named as the module names it.
-    fn obligation(&self, pred: &TraitPred, by_module: bool) -> Obligation {
-        let working = self.trait_of(&pred.path, by_module);
+    /// The trait of the module that `path` names, written by the module (`own` is `None`), or by
+    /// a rule or an impl of an announced type of the trait `own`: its own name is that trait, also
+    /// when another trait of the module has the same name.
+    fn trait_written(&self, path: &Path, own: Option<usize>) -> Option<usize> {
+        let Some(own) = own else {
+            return self.trait_of(path, true);
+        };
+        let found = self.trait_of(path, false)?;
+        let last = &path.segments.last()?.ident;
+        Some(if self.traits[own].original == *last {
+            own
+        } else {
+            found
+        })
+    }
+
+    /// `pred` as an obligation, its trait named as the module names it. `own` is as for
+    /// [`trait_written`](Self::trait_written).
+    fn obligation(&self, pred: &TraitPred, own: Option<usize>) -> Obligation {
+        let working = self.trait_written(&pred.path, own);
         let mut pred = pred.clone();
         if let Some(ix) = working {
             let mut path = crate::ident_to_path(&self.traits[ix].local);
@@ -460,7 +477,7 @@ impl<'a> Solver<'a> {
                 &rule.trait_args,
                 &rule.preds,
                 &rule.sides,
-                false,
+                Some(ix),
                 ob,
                 receiver,
             );
@@ -504,15 +521,16 @@ impl<'a> Solver<'a> {
             &c.trait_args,
             &c.preds,
             &c.sides,
-            c.by_module,
+            (!c.by_module).then_some(c.trait_ix),
             ob,
             receiver,
         )
     }
 
     /// Match the head `self_ty: _<trait_args>` (variables `params`) against `ob`, and spell `preds`
-    /// and `sides` with the match. `None` when the head does not match, or when a predicate names a
-    /// variable that the match leaves open.
+    /// and `sides` with the match. `own` says who wrote them, as for
+    /// [`trait_written`](Self::trait_written). `None` when the head does not match, or when a
+    /// predicate names a variable that the match leaves open.
     #[allow(clippy::too_many_arguments)]
     fn substitute(
         &self,
@@ -521,7 +539,7 @@ impl<'a> Solver<'a> {
         trait_args: &PathArguments,
         preds: &[TraitPred],
         sides: &[WherePredicate],
-        by_module: bool,
+        own: Option<usize>,
         ob: &Obligation,
         receiver: &Params,
     ) -> Option<Proof> {
@@ -549,7 +567,7 @@ impl<'a> Solver<'a> {
                 }
                 return None;
             }
-            children.push(self.obligation(&pred, by_module));
+            children.push(self.obligation(&pred, own));
         }
         let mut out_sides = Vec::new();
         for side in sides {
@@ -611,13 +629,13 @@ impl<'a> Solver<'a> {
                 ty: (*normalized.self_ty).clone(),
                 path: trait_path.clone(),
             },
-            true,
+            None,
         );
         graph.insert(root, None);
         let mut queue = VecDeque::new();
         let (preds, _) = split_predicates(&generics_predicates(&normalized.generics));
         for pred in &preds {
-            let (ix, new) = graph.insert(self.obligation(pred, true), Some(0));
+            let (ix, new) = graph.insert(self.obligation(pred, None), Some(0));
             graph.edge(0, ix);
             if new {
                 queue.push_back(ix);
@@ -698,7 +716,7 @@ impl<'a> Solver<'a> {
             let mut pred = pred.clone();
             normalizer.ty(&mut pred.ty);
             normalizer.path(&mut pred.path);
-            let ob = self.obligation(&pred, true);
+            let ob = self.obligation(&pred, None);
             let ci = component_of[*graph.index.get(&ob.key)?]?;
             if !flattened.contains(&ci) {
                 flattened.push(ci);

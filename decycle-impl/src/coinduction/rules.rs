@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 use proc_macro_error::abort;
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::{
@@ -175,14 +176,14 @@ fn ident_type(ident: &Ident) -> Type {
     })
 }
 
-/// The ident a metavariable `$name` is spelled as.
+/// The ident a metavariable `$name` is spelled as (`$r#type` as `__decycle_rule_type`).
 fn placeholder(name: &Ident) -> Ident {
-    Ident::new(&format!("__decycle_rule_{}", name), name.span())
+    Ident::new(&format!("__decycle_rule_{}", name.unraw()), name.span())
 }
 
 /// The lifetime a metavariable `$name:lifetime` is spelled as.
 fn lifetime(name: &Ident) -> Lifetime {
-    Lifetime::new(&format!("'__decycle_rule_{}", name), name.span())
+    Lifetime::new(&format!("'__decycle_rule_{}", name.unraw()), name.span())
 }
 
 /// The tokens of a lifetime metavariable.
@@ -191,7 +192,10 @@ fn lifetime_tokens(name: &Ident) -> [TokenTree; 2] {
     quote.set_span(name.span());
     [
         TokenTree::Punct(quote),
-        TokenTree::Ident(Ident::new(&format!("__decycle_rule_{}", name), name.span())),
+        TokenTree::Ident(Ident::new(
+            &format!("__decycle_rule_{}", name.unraw()),
+            name.span(),
+        )),
     ]
 }
 

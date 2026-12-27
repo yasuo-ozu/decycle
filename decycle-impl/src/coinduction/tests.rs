@@ -275,3 +275,33 @@ fn an_elided_lifetime_of_the_header_is_named() {
     );
     assert_eq!(where_of(&out, "impl Look for Bar"), "where&'staticFoo:Copy");
 }
+
+/// A rule names its own trait by its name: that is the trait, also when the module has another
+/// trait of that name (`Tr`, and `other::Tr` used as `OtherTr`).
+#[test]
+fn a_rule_names_its_own_trait() {
+    let mut other = working("Tr", "(Vec<$t:ty>) => { $t: Tr }", parse_quote!());
+    other.local = parse_quote!(OtherTr);
+    let traits = [working("Tr", "", parse_quote!()), other];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl OtherTr for A where Vec<B>: OtherTr { }),
+        parse_quote!(impl OtherTr for B where A: OtherTr { }),
+        parse_quote!(impl Tr for C { }),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(where_of(&out, "impl OtherTr for A"), "");
+    assert_eq!(where_of(&out, "impl OtherTr for B"), "");
+}
+
+/// A raw identifier is a metavariable's name too.
+#[test]
+fn a_raw_metavariable() {
+    let rules = super::rules::parse_rules(
+        quote!((Vec<$r#type:ty>) => { $r#type: Tr }),
+        &parse_quote!(),
+    );
+    assert_eq!(
+        squish(&quote!(#{&rules[0].pattern}).to_string()),
+        "Vec<__decycle_rule_type>"
+    );
+}

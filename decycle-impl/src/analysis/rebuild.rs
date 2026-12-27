@@ -48,12 +48,12 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         .map(|(_, routed)| routed)
         .unwrap_or_default();
     for node in &nodes {
-        if !node
-            .trait_path
-            .last_ident()
-            .is_some_and(|i| routed.contains(i))
+        let path: &Path = node.trait_path.as_ref();
+        if !path
+            .segments
+            .last()
+            .is_some_and(|s| routed.contains(&s.ident))
         {
-            let path: &Path = node.trait_path.as_ref();
             let mut bare = path.clone();
             if let Some(last) = bare.segments.last_mut() {
                 last.arguments = PathArguments::None;
@@ -82,11 +82,11 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         let Some((trait_path, self_path)) = node_header(im) else {
             continue;
         };
-        let self_key = PathKey::new(self_path);
-        let Some(ident) = self_key.last_ident() else {
+        let Some(ident) = self_path.segments.last().map(|s| s.ident.to_string()) else {
             continue;
         };
-        if let Some(&n) = by_header.get(&(ident.to_string(), PathKey::new(trait_path))) {
+        let self_key = PathKey::new(self_path);
+        if let Some(&n) = by_header.get(&(ident, PathKey::new(trait_path))) {
             bare_types.insert(self_key.clone(), nodes[n].ident.clone());
             matched.push((k, n));
         }

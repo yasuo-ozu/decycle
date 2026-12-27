@@ -54,10 +54,6 @@ impl PathKey {
         self.0
     }
 
-    /// The last segment's ident. A parsed path always has one.
-    pub(crate) fn last_ident(&self) -> Option<&Ident> {
-        self.0.segments.last().map(|s| &s.ident)
-    }
 }
 
 impl AsRef<Path> for PathKey {
@@ -320,7 +316,7 @@ impl NodeImpl {
         TrimSelf.visit_generics_mut(&mut generics);
         let ty = PathKey::new(self_path);
         Some(NodeImpl {
-            ident: ty.last_ident()?.clone(),
+            ident: ty.0.segments.last()?.ident.clone(),
             ty,
             trait_path,
             generics,

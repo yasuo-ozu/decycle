@@ -1,11 +1,14 @@
-//! The module `process_module_with_graph` hands to an engine: each node's impl rewritten from the
-//! graph, its own where clause unread.
+//! The module `process_module_with_graph` hands to an engine: each impl node's impl rewritten from
+//! the graph, its own where clause unread.
 //!
 //! The modules here have no cycle, so `structural::process_module_with_graph` passes the rewritten
 //! module through as it is (it only drops the `#[decycle]` markers, and allows the routed `use`
 //! to be unused), and the tests see the rewrite itself.
 
-use decycle::analysis::{analyze_items, PathKey};
+use decycle::analysis::safegraph::graph::Graph as _;
+use decycle::analysis::{
+    analyze_items, peel_generic_args, Graph, NodeKind, ObligationNode, PathKey,
+};
 use quote::ToTokens;
 use std::collections::HashSet;
 use syn::{parse_quote, ItemMod, Path};
@@ -14,11 +17,50 @@ fn traits(paths: &[Path]) -> HashSet<PathKey> {
     paths.iter().cloned().map(PathKey::from).collect()
 }
 
+/// `module` through `structural::process_module_with_graph`, with `graph`.
+fn expanded_with(graph: &Graph, module: ItemMod) -> String {
+    decycle::structural::process_module_with_graph(module, graph, &parse_quote!(::decycle))
+        .to_string()
+}
+
 /// `module` through `structural::process_module_with_graph`, with the graph of `graph_of`.
 fn expanded(graph_of: &ItemMod, module: ItemMod, listed: &[Path]) -> String {
-    let graph = analyze_items(&graph_of.content.as_ref().unwrap().1, &traits(listed));
-    decycle::structural::process_module_with_graph(module, &graph, &parse_quote!(::decycle))
-        .to_string()
+    let items = &graph_of.content.as_ref().unwrap().1;
+    expanded_with(
+        &analyze_items(items, &traits(listed), peel_generic_args),
+        module,
+    )
+}
+
+fn node(kind: NodeKind, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
+    ObligationNode {
+        kind,
+        generics,
+        ty,
+        trait_path,
+    }
+}
+
+fn empty_path() -> Path {
+    Path {
+        leading_colon: None,
+        segments: Default::default(),
+    }
+}
+
+/// A graph with `nodes`, and an edge `a -> b` for each pair of positions in `edges`.
+fn hand_built(nodes: Vec<ObligationNode>, edges: &[(usize, usize)]) -> Graph {
+    let mut g = Graph::default();
+    g.scope_mut(|mut ctx| {
+        let ixs: Vec<_> = nodes
+            .into_iter()
+            .map(|n| ctx.insert_node(n).unwrap())
+            .collect();
+        for &(a, b) in edges {
+            ctx.insert_edge((), [ixs[a], ixs[b]]).unwrap();
+        }
+    });
+    g
 }
 
 /// A generic module that spells every path in full, as generated code does, comes out in the
@@ -229,6 +271,162 @@ fn node_types_in_the_headers_arguments_are_spelled_bare() {
     };
     assert_eq!(
         expanded(&m.clone(), m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// An impl is an impl node's impl only when its whole header is the node's, generic parameters
+/// included. A bound node is never matched to an impl, even one with its self type and trait.
+#[test]
+fn only_an_impl_nodes_whole_header_is_matched() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl<T> crate::m::Tr for Expr<T> where u8: Copy {}
+            impl crate::m::Tr for Stmt where u16: Copy {}
+        }
+    };
+    let g = hand_built(
+        vec![
+            node(
+                NodeKind::Impl,
+                parse_quote!(<U>),
+                parse_quote!(Expr<U>),
+                parse_quote!(crate::m::Tr),
+            ),
+            node(
+                NodeKind::Bound,
+                Default::default(),
+                parse_quote!(Stmt),
+                parse_quote!(crate::m::Tr),
+            ),
+        ],
+        &[],
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr {}
+            impl<T> crate::m::Tr for Expr<T> where u8: Copy {}
+            impl crate::m::Tr for Stmt where u16: Copy {}
+        }
+    };
+    assert_eq!(
+        expanded_with(&g, module),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A hand-built graph that `analyze_items` would never give is a compile error that says what is
+/// wrong, not a panic or a silent drop.
+#[test]
+fn a_malformed_graph_is_an_error() {
+    let module = || -> ItemMod {
+        parse_quote! {
+            mod m {
+                #[decycle] pub trait Tr {}
+                impl Tr for Expr {}
+                impl Tr for Stmt {}
+            }
+        }
+    };
+    let impl_node = |ty: Path| node(NodeKind::Impl, Default::default(), ty, parse_quote!(Tr));
+    let cases = [
+        (
+            hand_built(vec![impl_node(empty_path())], &[]),
+            "decycle: node 0 of the graph has an empty self type; every node needs a self type \
+             and a trait",
+        ),
+        (
+            hand_built(
+                vec![
+                    impl_node(parse_quote!(Expr)),
+                    node(
+                        NodeKind::Bound,
+                        Default::default(),
+                        parse_quote!(Stmt),
+                        empty_path(),
+                    ),
+                ],
+                &[(0, 1)],
+            ),
+            "decycle: node 1 of the graph has an empty trait; every node needs a self type and a \
+             trait",
+        ),
+        (
+            hand_built(
+                vec![impl_node(parse_quote!(Expr)), impl_node(parse_quote!(Stmt))],
+                &[(0, 1)],
+            ),
+            "decycle: the graph has an edge from the impl node `impl Tr for Expr` to the impl \
+             node `impl Tr for Stmt`; an edge from an impl node must go to a bound node",
+        ),
+        (
+            hand_built(
+                vec![
+                    impl_node(parse_quote!(Expr)),
+                    impl_node(parse_quote!(self::Expr)),
+                ],
+                &[],
+            ),
+            "decycle: the graph has two impl nodes with the header `impl Tr for Expr`",
+        ),
+    ];
+    for (g, message) in cases {
+        let out = expanded_with(&g, module());
+        assert!(out.contains("compile_error"), "{out}");
+        assert!(out.contains(message), "{out}");
+    }
+}
+
+/// A bound node an impl node has an edge to is copied as written, with node types and the trait
+/// spelled bare. Only the impl node's own edges count, and a bound node's edges are not read.
+#[test]
+fn a_hand_built_bound_node_is_copied_as_written() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl<A> crate::m::Tr<A> for Expr where A: Clone {}
+            impl crate::m::Tr<u8> for crate::m::Stmt {}
+        }
+    };
+    let g = hand_built(
+        vec![
+            node(
+                NodeKind::Impl,
+                parse_quote!(<A>),
+                parse_quote!(Expr),
+                parse_quote!(crate::m::Tr<A>),
+            ),
+            node(
+                NodeKind::Impl,
+                Default::default(),
+                parse_quote!(crate::m::Stmt),
+                parse_quote!(crate::m::Tr<u8>),
+            ),
+            node(
+                NodeKind::Bound,
+                parse_quote!(<A>),
+                parse_quote!(Pair<crate::m::Stmt, A>),
+                parse_quote!(crate::m::Tr<Vec<crate::m::Stmt>>),
+            ),
+            node(
+                NodeKind::Bound,
+                parse_quote!(<A>),
+                parse_quote!(crate::m::Stmt),
+                parse_quote!(crate::m::Tr<u8>),
+            ),
+        ],
+        &[(0, 2), (2, 3), (3, 1), (0, 2)],
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<X> {}
+            impl<A> Tr<A> for Expr where Pair<Stmt, A>: Tr<Vec<Stmt>> {}
+            impl Tr<u8> for Stmt {}
+        }
+    };
+    assert_eq!(
+        expanded_with(&g, module),
         expected.to_token_stream().to_string()
     );
 }

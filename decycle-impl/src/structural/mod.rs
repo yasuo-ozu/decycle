@@ -52,9 +52,12 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
 ///
 /// The module is rewritten from `graph` first, as `crate::ranked::process_module_with_graph`
-/// does, with the same limits: each impl of a node gets its trait and self type spelled bare (node
-/// types in their arguments too), and its where clause replaced by the node's where clause and one
-/// bound per edge. The impl's own where clause is not read.
+/// does, with the same limits: each impl of an impl node (found by its whole header) gets its
+/// trait and self type spelled bare (node types in their arguments too), and its where clause
+/// replaced by the node's where clause and one bound for each bound node the impl node has an
+/// edge to, copied as the graph holds it. The impl's own where clause is not read. A bound on a
+/// type parameter that spells a node's trait by path is copied as written, and the engine reads it
+/// as an opt-out; spell such a bound bare.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,

@@ -5,7 +5,7 @@
 //! call is made here, inside a real `#[proc_macro_error]` function, exactly the way a wrapper macro
 //! crate would make it.
 
-use decycle_impl::analysis::{analyze_items, Graph, PathKey};
+use decycle_impl::analysis::{analyze_items, peel_generic_args, Graph, PathKey};
 use decycle_impl::ranked::process_module;
 use proc_macro::TokenStream;
 use proc_macro_error::proc_macro_error;
@@ -40,7 +40,7 @@ fn graph_of(attr: TokenStream, module: &ItemMod) -> syn::Result<Graph> {
     let traits = syn::parse::Parser::parse(Punctuated::<Path, Token![,]>::parse_terminated, attr)?;
     let traits = traits.into_iter().map(PathKey::from).collect();
     let items = module.content.as_ref().map_or(&[][..], |(_, items)| items);
-    Ok(analyze_items(items, &traits))
+    Ok(analyze_items(items, &traits, peel_generic_args))
 }
 
 /// Expands the module with `ranked::process_module_with_graph` (`recurse_level` 2, unbounded),

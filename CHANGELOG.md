@@ -8,37 +8,53 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 ### Added
 
 - **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
-  `api` feature). `analyze_items(items, &traits)` takes impls and a set of trait paths, and
-  returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is re-exported to read it):
-  - an `ImplNode` for each impl of a listed trait, one per (self type, trait): the impl's header,
-    as written (its `Generics`, self type and trait), where the `Generics`' where clause holds only
-    the predicates that are not part of the cycle;
-  - a `BoundEdge` for each where bound that reaches another node: `Direct` (`Stmt<S>: Parse<A>`)
-    or `Peeled` with the whole bounded type (`Vec<Box<Stmt<S>>>: Parse<A>`), and one argument for
-    each of the target's generic parameters: `Stmt<S>: Parse<Vec<A>>`, toward
-    `impl<S2, A2> Parse<A2> for Stmt<S2>`, gives `[S, Vec<A>]`. A bound reaches a node only when
-    the node's header matches it. The edge's trait is the target node's trait.
+  `api` feature). `analyze_items(items, &traits, peel)` takes impls, a set of trait paths, and a
+  `peel` closure, and returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is
+  re-exported to read it). Its nodes are `ObligationNode`s, each with a `kind` (`NodeKind::Impl`
+  or `NodeKind::Bound`), `generics`, `ty` and `trait_path`. Its edges carry no data.
+  - An impl node for each impl of a listed trait, one per impl: the impl's header as written. The
+    where clause of its `generics` holds only the predicates that are not part of the cycle (its
+    premises). Two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>` for `A`) are
+    two nodes, each with its own premises.
+  - Bound nodes for each where bound that reaches an impl node. The bound is peeled into a chain,
+    one bound node per part, each with the bound's trait as written (associated-type constraints
+    like `Out = u8` kept) and the impl's generics: `Vec<Box<Stmt<S>>>: Parse<A>` gives
+    `Vec<Box<Stmt<S>>>: Parse<A>` -> `Box<Stmt<S>>: Parse<A>` -> `Stmt<S>: Parse<A>` -> the `Stmt`
+    impl node. Within one impl, one obligation is one bound node.
+  - `peel` decides the parts: given the path of a type, it returns the paths of the types inside
+    it to look at next. `peel_generic_args` gives the path types in the generic arguments
+    (`Vec<Box<Stmt>>` gives `Box<Stmt>`), so every path type inside a type is looked at. A closure
+    can peel less (only `Box`, say) or name other types. It should return parts of its input: one
+    that keeps returning new, larger paths never ends.
+  - A part reaches an impl node when its path equals the node's type, the traits are equal, and
+    the two headers match: one side's generic parameters can be given arguments that make it the
+    other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above. A `Self` inside a bound
+    (`Box<Self>: Tr`) stands for the impl's own type.
 
   Paths are compared as `PathKey`s: by segment names, without generic arguments. A leading
   `self::` is trimmed from the items and the listed traits first. `PathKey` is
   `#[repr(transparent)]` over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`.
-  Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a
-  type that implements two listed traits is two nodes: a cycle needs the same pairs to come back.
-  Bounds on `Self` or a type parameter, under `for<..>`, or on a type that is not a path
-  (`(A, Stmt): Tr`) are always premises, and an impl for one of its own type parameters
+  Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a type that implements
+  two listed traits has two impl nodes: a cycle needs the same pairs to come back. Bounds on `Self`
+  itself, on a type parameter or on a projection (`T::Out`), under `for<..>`, or on a type that is
+  not a path (`(A, Stmt): Tr`) are always premises, and an impl for one of its own type parameters
   (`impl<T> Tr for T`) is no node.
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
-  every trait by its full path. Each impl of a node, found by its self type and trait, gets its
-  trait and self type spelled bare (node types in their arguments too), and its where clause
-  replaced by the node's where clause and one bound per edge (the target's self type and trait,
-  with the edge's arguments put in, node types spelled bare); its own where clause is not read.
-  Then the plain engine runs. Limits: a node's type must be nameable in the module by its last
-  segment (two node types with one last segment are a compile error), and a node's trait must be
-  routed there by its last segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a
+  every trait by its full path. Each impl of an impl node, found by its whole header (generic
+  parameters, self type and trait), gets its trait and self type spelled bare (node types in
+  their arguments too). Its where clause is replaced by the node's premises and one bound for
+  each bound node the impl node has an edge to. Each bound is copied as written, with the trait
+  and node types spelled bare; nothing is put in or taken out. The impl's own where clause is not
+  read. Then the plain engine runs. Limits: a node's type must be nameable in the module by its
+  last segment (two node types with one last segment are a compile error), and a node's trait must
+  be routed there by its last segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a
   compile error that says so; two node traits with one last segment are a compile error too).
-  Premises are copied as written. Two impls with the same self type and trait share one node.
-  There is no `module = path` form.
+  Premises are copied as written. A bound on a type parameter is copied as written too, so one
+  that spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as
+  an opt-out, and the ranked engine fails with `E0275`; spell such a bound bare (`T: Tr`). A
+  malformed hand-built graph (a node with an empty type or trait, an edge between two impl nodes,
+  two impl nodes with one header) is a compile error. There is no `module = path` form.
 
 ## [0.9.1] — 2026-12-27
 

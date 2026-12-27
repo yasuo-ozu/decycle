@@ -482,11 +482,14 @@ pub fn process_module_at(
 /// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
 ///
 /// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. Each
-/// impl of a node (found by its header: its self type and trait path equal the node's, as
-/// [`PathKey`](crate::analysis::PathKey)s) is rewritten before the engine runs. Its trait and
-/// self type are spelled bare, and so is each node type in their arguments. Its where clause is
-/// replaced by the node's where clause (its premises) and one bound per edge, with node types
-/// spelled bare. The impl's own where clause is not read. Other items stay as written.
+/// impl of an impl node is rewritten before the engine runs. An impl is found by its whole header:
+/// its generic parameters, self type and trait equal the node's, token for token (`self::`
+/// trimmed). Its trait and self type are spelled bare, and so is each node type in their
+/// arguments. Its where clause is replaced by the node's where clause (its premises) and one bound
+/// for each bound node the impl node has an edge to. Each such bound is copied as the graph holds
+/// it, with the trait and each node type spelled bare: no argument is put in or taken out. The
+/// impl's own where clause is not read. Bound nodes are never matched to impls, and other items
+/// stay as written.
 ///
 /// Limits:
 /// - each node's type must be nameable inside the module by its last segment, and two node types
@@ -496,7 +499,12 @@ pub fn process_module_at(
 ///   with one last segment are a compile error too;
 /// - premises are copied as written. A premise that names a routed trait bare, on a type the
 ///   engine takes part in the cycle, is read by the engine as a cycle bound;
-/// - two impls with the same self type and trait are one node, so both get the merged where clause;
+/// - a bound on a type parameter is copied as written too, inline or in the where clause. When it
+///   spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`), the engine
+///   reads it as an opt-out, and this engine fails with `E0275`. Spell such a bound bare
+///   (`impl<T: Tr> crate::m::Tr for Wrap<T>`);
+/// - a hand-built graph with a node with an empty self type or trait, an edge from an impl node to
+///   an impl node, or two impl nodes with one whole header is a compile error;
 /// - there is no `module = path` form.
 pub fn process_module_with_graph(
     module: ItemMod,

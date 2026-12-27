@@ -1,11 +1,21 @@
 //! The obligation graph of a set of impls, for macro authors who generate the impls they hand to
 //! an engine.
 //!
-//! [`analyze_items`] reads impls and a list of traits, and returns a [`Graph`]: one [`ImplNode`] per
-//! impl of a listed trait (a self type and a trait, with the where predicates that are not part of
-//! the cycle), and a [`BoundEdge`] for each bound that reaches another node. Paths are compared as
-//! [`PathKey`]s: by their segment names, without generic arguments. A leading `self::` is trimmed
-//! from the items and the listed traits first. How a path is spelled decides nothing else.
+//! [`analyze_items`] reads impls, a list of traits, and a `peel` closure, and returns a [`Graph`]
+//! of [`ObligationNode`]s. There are two kinds of node ([`NodeKind`]):
+//! - an impl node for each impl of a listed trait: its header, with the where predicates that are
+//!   not part of the cycle (its premises);
+//! - bound nodes for each where bound that reaches an impl node: the whole bound as written, and
+//!   each part peeled from it on the way down to a type that reaches an impl node.
+//!
+//! Edges carry no data. They go from an impl node to its bounds, from a bound to its peeled parts,
+//! and from a part to each impl node it reaches. `peel` says which parts a type has: given the
+//! path of a type, it returns the paths of the types inside it to look at next.
+//! [`peel_generic_args`] gives the path types in the generic arguments.
+//!
+//! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. A leading
+//! `self::` is trimmed from the items and the listed traits first. How a path is spelled decides
+//! nothing else.
 //!
 //! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
 //! graph, and solve the cycle it describes, not the one the module's spelling describes.
@@ -17,10 +27,15 @@
 //!     impl<B> crate::ast::Tr<B> for Stmt where Expr: crate::ast::Tr<Vec<B>>, Expr: Clone { … }
 //! }
 //! traits: { crate::ast::Tr }
-//! nodes:  0: impl<A> crate::ast::Tr<A> for Expr
-//!         1: impl<B> crate::ast::Tr<B> for Stmt where Expr: Clone
-//! edges:  0 -> 1  Peeled(Vec<Box<Stmt>>), args [A]
-//!         1 -> 0  Direct, args [Vec<B>]
+//! peel:   peel_generic_args
+//! nodes:  0: impl   <A> Expr: crate::ast::Tr<A>
+//!         1: impl   <B> Stmt: crate::ast::Tr<B>    where Expr: Clone
+//!         2: bound  <A> Vec<Box<Stmt>>: crate::ast::Tr<A>
+//!         3: bound  <A> Box<Stmt>: crate::ast::Tr<A>
+//!         4: bound  <A> Stmt: crate::ast::Tr<A>
+//!         5: bound  <B> Expr: crate::ast::Tr<Vec<B>>
+//! edges:  0 -> 2 -> 3 -> 4 -> 1
+//!         1 -> 5 -> 0
 //! ```
 //!
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
@@ -29,7 +44,7 @@
 mod items;
 mod rebuild;
 
-pub use items::{analyze_items, BoundEdge, EdgeKind, Graph, ImplNode, PathKey};
+pub use items::{analyze_items, peel_generic_args, Graph, NodeKind, ObligationNode, PathKey};
 pub(crate) use rebuild::rebuild;
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;

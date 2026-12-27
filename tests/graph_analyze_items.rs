@@ -1,7 +1,10 @@
-//! `decycle::analysis::analyze_items` and `PathKey`: the nodes, edges and premises of the graph.
+//! `decycle::analysis::analyze_items`, `peel_generic_args` and `PathKey`: the impl nodes, bound
+//! nodes, edges and premises of the graph.
 
 use decycle::analysis::safegraph::graph::Graph as _;
-use decycle::analysis::{analyze_items, BoundEdge, Graph, ImplNode, PathKey};
+use decycle::analysis::{
+    analyze_items, peel_generic_args, Graph, NodeKind, ObligationNode, PathKey,
+};
 use quote::ToTokens;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -9,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use syn::{parse_quote, Path};
 
 /// The nodes in order, and the edges by node position.
-fn decompose(g: &Graph) -> (Vec<ImplNode>, Vec<(usize, usize, BoundEdge)>) {
+fn decompose(g: &Graph) -> (Vec<ObligationNode>, Vec<(usize, usize)>) {
     g.scope(|ctx| {
         let order: Vec<_> = ctx.node_indices().map(|ix| ix.to_ix()).collect();
         let pos: HashMap<_, usize> = order.iter().enumerate().map(|(i, ix)| (*ix, i)).collect();
@@ -17,10 +20,8 @@ fn decompose(g: &Graph) -> (Vec<ImplNode>, Vec<(usize, usize, BoundEdge)>) {
         let edges = ctx
             .edge_indices()
             .map(|e| {
-                let e = e.to_ix();
-                let mut ends = ctx.endpoints(e).map(|n| pos[&n.to_ix()]);
-                let (a, b) = (ends.next().unwrap(), ends.next().unwrap());
-                (a, b, ctx.edge(e).clone())
+                let mut ends = ctx.endpoints(e.to_ix()).map(|n| pos[&n.to_ix()]);
+                (ends.next().unwrap(), ends.next().unwrap())
             })
             .collect();
         (nodes, edges)
@@ -33,8 +34,8 @@ fn cyclic_components(g: &Graph) -> Vec<Vec<usize>> {
     let self_looped: HashSet<usize> = decompose(g)
         .1
         .iter()
-        .filter(|(a, b, _)| a == b)
-        .map(|(a, _, _)| *a)
+        .filter(|(a, b)| a == b)
+        .map(|(a, _)| *a)
         .collect();
     let mut out: Vec<Vec<usize>> = g.scope(|ctx| {
         let order: Vec<_> = ctx.node_indices().map(|ix| ix.to_ix()).collect();
@@ -66,21 +67,29 @@ fn traits(paths: &[Path]) -> HashSet<PathKey> {
     paths.iter().cloned().map(PathKey::from).collect()
 }
 
-fn graph(module: &syn::ItemMod, listed: &[Path]) -> Graph {
-    let items = &module.content.as_ref().unwrap().1;
-    analyze_items(items, &traits(listed))
+fn items(module: &syn::ItemMod) -> &[syn::Item] {
+    &module.content.as_ref().unwrap().1
 }
 
-/// `(self type, trait)` of each node, in order.
-fn nodes(g: &Graph) -> Vec<(String, String)> {
+fn graph(module: &syn::ItemMod, listed: &[Path]) -> Graph {
+    analyze_items(items(module), &traits(listed), peel_generic_args)
+}
+
+fn tokens(t: &impl ToTokens) -> String {
+    t.to_token_stream().to_string()
+}
+
+/// Each node in order, as `impl ty : trait` or `bound ty : trait`.
+fn nodes(g: &Graph) -> Vec<String> {
     decompose(g)
         .0
         .iter()
         .map(|n| {
-            (
-                n.ty.to_token_stream().to_string(),
-                n.trait_path.to_token_stream().to_string(),
-            )
+            let kind = match n.kind {
+                NodeKind::Impl => "impl",
+                NodeKind::Bound => "bound",
+            };
+            format!("{kind} {} : {}", tokens(&n.ty), tokens(&n.trait_path))
         })
         .collect()
 }
@@ -95,22 +104,18 @@ fn premises(g: &Graph, i: usize) -> Vec<String> {
         !where_clause.predicates.is_empty(),
         "an empty where clause is `None`"
     );
-    where_clause
-        .predicates
-        .iter()
-        .map(|p| p.to_token_stream().to_string())
-        .collect()
+    where_clause.predicates.iter().map(tokens).collect()
 }
 
-/// `from -> to: edge`, by node position, sorted.
+/// Each edge as `from -> to`, by node position, sorted by position.
 fn edges(g: &Graph) -> Vec<String> {
-    let mut out: Vec<String> = decompose(g)
-        .1
-        .iter()
-        .map(|(a, b, e)| format!("{a} -> {b}: {e:?}"))
-        .collect();
-    out.sort();
-    out
+    let mut edges = decompose(g).1;
+    edges.sort_unstable();
+    edges.iter().map(|(a, b)| format!("{a} -> {b}")).collect()
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
 }
 
 #[test]
@@ -134,10 +139,7 @@ fn path_key_compares_segment_names_only() {
     assert!(PathKey::from(ident) == key(parse_quote!(Tr)));
     // Arguments are kept, only not compared.
     assert_eq!(
-        key(parse_quote!(::syan::Parse<A>))
-            .into_path()
-            .to_token_stream()
-            .to_string(),
+        tokens(&key(parse_quote!(::syan::Parse<A>)).into_path()),
         ":: syan :: Parse < A >"
     );
 }
@@ -154,10 +156,48 @@ fn path_key_views_a_path_in_place() {
 
     let mut path: Path = parse_quote!(Tr);
     *PathKey::from_mut(&mut path).as_mut() = parse_quote!(Other<u8>);
-    assert_eq!(path.to_token_stream().to_string(), "Other < u8 >");
+    assert_eq!(tokens(&path), "Other < u8 >");
     let mut k = key(parse_quote!(Tr));
     k.as_mut().leading_colon = Some(Default::default());
     assert!(k == key(parse_quote!(::Tr)));
+}
+
+/// `peel_generic_args` gives the path types nearest inside the arguments, one level at a time.
+#[test]
+fn peel_generic_args_gives_the_nearest_path_types() {
+    let peel = |p: Path| -> Vec<String> { peel_generic_args(&p).iter().map(tokens).collect() };
+    assert_eq!(
+        peel(parse_quote!(Vec<Box<Stmt>>)),
+        strings(&["Box < Stmt >"])
+    );
+    assert_eq!(peel(parse_quote!(Box<Stmt>)), strings(&["Stmt"]));
+    assert_eq!(
+        peel(parse_quote!(HashMap<K, (A, &'a B)>)),
+        strings(&["K", "A", "B"])
+    );
+    assert_eq!(peel(parse_quote!(Wrap<[Stmt; 3]>)), strings(&["Stmt"]));
+    assert_eq!(
+        peel(parse_quote!(
+            Pair<*const [Leaf], Box<dyn Fn(Stmt) -> Expr<u8>>>
+        )),
+        strings(&["Leaf", "Box < dyn Fn (Stmt) -> Expr < u8 > >"])
+    );
+    assert_eq!(
+        peel(parse_quote!(Box<dyn Fn(Stmt) -> Expr<u8>>)),
+        strings(&["Stmt", "Expr < u8 >"])
+    );
+    // A qualified path is no path type, but its parts are searched.
+    assert_eq!(
+        peel(parse_quote!(Vec<<Stmt as Other<Leaf>>::Out>)),
+        strings(&["Stmt", "Leaf"])
+    );
+    // Every segment's arguments, and associated-type constraints.
+    assert_eq!(
+        peel(parse_quote!(m<Leaf>::Iter<Item = Stmt>)),
+        strings(&["Leaf", "Stmt"])
+    );
+    assert!(peel(parse_quote!(Stmt)).is_empty());
+    assert!(peel(parse_quote!(crate::m::Stmt)).is_empty());
 }
 
 /// `analyze_items` trims `self::` from the listed traits too, so `self::Tr` lists `Tr`.
@@ -172,16 +212,13 @@ fn a_listed_trait_is_trimmed_of_self() {
     let g = graph(&m, &[parse_quote!(self::Tr)]);
     assert_eq!(
         nodes(&g),
-        vec![("A".into(), "Tr".into()), ("B".into(), "Tr".into())]
+        strings(&["impl A : Tr", "impl B : Tr", "bound B : Tr"])
     );
-    assert_eq!(
-        edges(&g),
-        vec![r#"0 -> 1: BoundEdge { kind: Direct, args: [] }"#]
-    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
 }
 
 #[test]
-fn one_node_per_type_and_trait() {
+fn only_impls_of_listed_traits_for_path_types_are_nodes() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl Eval for A {}
@@ -195,16 +232,79 @@ fn one_node_per_type_and_trait() {
     };
     assert_eq!(
         nodes(&graph(&m, &[parse_quote!(Eval), parse_quote!(Size)])),
-        vec![
-            ("A".into(), "Eval".into()),
-            ("A".into(), "Size".into()),
-            ("B".into(), "Eval".into()),
-        ]
+        strings(&["impl A : Eval", "impl A : Size", "impl B : Eval"])
     );
 }
 
+/// Each impl is its own node, with its own premises, even when two impls have one self type and
+/// one trait. Each bound reaches the impl its header matches.
+#[test]
+fn one_node_per_impl_each_with_its_own_premises() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<u8> for X where u8: Clone, Y: Tr<u8> {}
+            impl Tr<u16> for X where u16: Clone, Y: Tr<u16> {}
+            impl<T> Tr<T> for Y where X: Tr<u16> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "impl X : Tr < u8 >",
+            "impl X : Tr < u16 >",
+            "impl Y : Tr < T >",
+            "bound Y : Tr < u8 >",
+            "bound Y : Tr < u16 >",
+            "bound X : Tr < u16 >",
+        ])
+    );
+    assert_eq!(premises(&g, 0), strings(&["u8 : Clone"]));
+    assert_eq!(premises(&g, 1), strings(&["u16 : Clone"]));
+    assert!(premises(&g, 2).is_empty());
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 3", "1 -> 4", "2 -> 5", "3 -> 2", "4 -> 2", "5 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![1, 2, 4, 5]]);
+}
+
+/// A bound reaches every impl whose header matches it either way: `A: Tr<V>`, with `V` a
+/// parameter, reaches both impls of `Tr` for `A`. The generic parameters of each impl stay apart.
+#[test]
+fn a_bound_reaches_every_impl_it_matches() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<T: Clone> Tr<Vec<T>> for A where B: Tr<Vec<T>> {}
+            impl<U: Copy> Tr<Option<U>> for A where U: Default {}
+            impl<V> Tr<V> for B where A: Tr<V> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "impl A : Tr < Vec < T > >",
+            "impl A : Tr < Option < U > >",
+            "impl B : Tr < V >",
+            "bound B : Tr < Vec < T > >",
+            "bound A : Tr < V >",
+        ])
+    );
+    assert!(premises(&g, 0).is_empty());
+    assert_eq!(premises(&g, 1), strings(&["U : Default"]));
+    let (all, _) = decompose(&g);
+    assert_eq!(tokens(&all[0].generics), "< T : Clone >");
+    assert_eq!(tokens(&all[1].generics), "< U : Copy >");
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 3", "2 -> 4", "3 -> 2", "4 -> 0", "4 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 2, 3, 4]]);
+}
+
 /// `A: Eval` needs `B: Eval`, which needs nothing; `B: Size` needs `A: Size`, which needs nothing.
-/// Over types alone this is a cycle `A <-> B`; over (type, trait) nodes it is none.
+/// Over types alone this is a cycle `A <-> B`; over (type, trait) pairs it is none.
 #[test]
 fn two_traits_through_two_types_are_no_cycle() {
     let m: syn::ItemMod = parse_quote! {
@@ -218,19 +318,18 @@ fn two_traits_through_two_types_are_no_cycle() {
     let g = graph(&m, &[parse_quote!(Eval), parse_quote!(Size)]);
     assert_eq!(
         nodes(&g),
-        vec![
-            ("A".into(), "Eval".into()),
-            ("B".into(), "Eval".into()),
-            ("B".into(), "Size".into()),
-            ("A".into(), "Size".into()),
-        ]
+        strings(&[
+            "impl A : Eval",
+            "impl B : Eval",
+            "impl B : Size",
+            "impl A : Size",
+            "bound B : Eval",
+            "bound A : Size",
+        ])
     );
     assert_eq!(
         edges(&g),
-        vec![
-            r#"0 -> 1: BoundEdge { kind: Direct, args: [] }"#,
-            r#"2 -> 3: BoundEdge { kind: Direct, args: [] }"#,
-        ]
+        strings(&["0 -> 4", "2 -> 5", "4 -> 1", "5 -> 3"])
     );
     assert!(cyclic_components(&g).is_empty());
 }
@@ -245,40 +344,102 @@ fn a_cross_trait_cycle_is_a_cycle() {
     };
     let g = graph(&m, &[parse_quote!(Eval), parse_quote!(Size)]);
     assert_eq!(
-        edges(&g),
-        vec![
-            r#"0 -> 1: BoundEdge { kind: Direct, args: ["T"] }"#,
-            r#"1 -> 0: BoundEdge { kind: Direct, args: ["U"] }"#,
-        ]
+        nodes(&g),
+        strings(&[
+            "impl Expr : Eval < T >",
+            "impl Term : Size < U >",
+            "bound Term : Size < T >",
+            "bound Expr : Eval < U >",
+        ])
     );
-    assert_eq!(cyclic_components(&g), vec![vec![0, 1]]);
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "1 -> 3", "2 -> 1", "3 -> 0"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2, 3]]);
 }
 
+/// A bound on a wrapper is peeled into a chain of bound nodes, one per path type on the way down,
+/// each with the bound's trait and the generics of the impl the bound is on. A bound directly on a
+/// node type is one bound node.
 #[test]
-fn edges_give_the_targets_parameters_their_arguments() {
+fn a_bound_is_peeled_into_a_chain() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
-            impl<S, A> Parse<A> for Expr<S>
-            where
-                Stmt<S>: Parse<A>,
-                Vec<Box<Stmt<S>>>: Parse<Vec<A>>,
-            {}
-            impl<S, A> Parse<A> for Stmt<S> {}
+            impl<S, A> Parse<A> for Expr<S> where Vec<Box<Stmt<S>>>: Parse<A> {}
+            impl<S2, A2> Parse<A2> for Stmt<S2> {}
+            impl<T, B> Parse<B> for Item<T> where Expr<T>: Parse<Vec<B>> {}
         }
     };
     let g = graph(&m, &[parse_quote!(Parse)]);
     assert_eq!(
-        edges(&g),
-        vec![
-            r#"0 -> 1: BoundEdge { kind: Direct, args: ["S", "A"] }"#,
-            r#"0 -> 1: BoundEdge { kind: Peeled(Vec < Box < Stmt < S > > >), args: ["S", "Vec < A >"] }"#,
-        ]
+        nodes(&g),
+        strings(&[
+            "impl Expr < S > : Parse < A >",
+            "impl Stmt < S2 > : Parse < A2 >",
+            "impl Item < T > : Parse < B >",
+            "bound Vec < Box < Stmt < S > > > : Parse < A >",
+            "bound Box < Stmt < S > > : Parse < A >",
+            "bound Stmt < S > : Parse < A >",
+            "bound Expr < T > : Parse < Vec < B > >",
+        ])
     );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 3", "2 -> 6", "3 -> 4", "4 -> 5", "5 -> 1", "6 -> 0"])
+    );
+    let (all, _) = decompose(&g);
+    for bound in &all[3..6] {
+        assert_eq!(bound.kind, NodeKind::Bound);
+        assert_eq!(tokens(&bound.generics), "< S , A >");
+        assert!(bound.generics.where_clause.is_none());
+    }
+    assert_eq!(tokens(&all[6].generics), "< T , B >");
     assert!(premises(&g, 0).is_empty());
 }
 
-/// A bound reaches every node it names: `Wrap<Stmt>: Tr`, where `Wrap` is a node too, is a direct
-/// edge to `Wrap` and a peeled one to `Stmt`. A node off every cycle is still reached.
+/// Within one impl, one obligation is one bound node, whether it is a whole bound or a peeled
+/// part, and an edge is made once. Another impl's bound nodes are its own.
+#[test]
+fn one_obligation_is_one_bound_node_within_an_impl() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<S> Tr for Expr<S>
+            where
+                Vec<Stmt<S>>: Tr,
+                Stmt<S>: Tr,
+                Pair<Stmt<S>, Box<Stmt<S>>>: Tr,
+                Stmt<S>: Tr,
+            {}
+            impl<S> Tr for Stmt<S> where Stmt<S>: Tr, Vec<Stmt<S>>: Tr {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "impl Expr < S > : Tr",
+            "impl Stmt < S > : Tr",
+            "bound Vec < Stmt < S > > : Tr",
+            "bound Stmt < S > : Tr",
+            "bound Pair < Stmt < S > , Box < Stmt < S > > > : Tr",
+            "bound Box < Stmt < S > > : Tr",
+            "bound Stmt < S > : Tr",
+            "bound Vec < Stmt < S > > : Tr",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&[
+            "0 -> 2", "0 -> 3", "0 -> 4", "1 -> 6", "1 -> 7", "2 -> 3", "3 -> 1", "4 -> 3",
+            "4 -> 5", "5 -> 3", "6 -> 1", "7 -> 6",
+        ])
+    );
+}
+
+/// A bound reaches every node it names, and a candidate that reaches is still peeled:
+/// `Wrap<Stmt>: Tr`, where `Wrap` is a node too, reaches `Wrap` and, through `Stmt: Tr`, `Stmt`.
+/// A node off every cycle is still reached.
 #[test]
 fn a_bound_reaches_every_node_it_names() {
     let m: syn::ItemMod = parse_quote! {
@@ -291,12 +452,16 @@ fn a_bound_reaches_every_node_it_names() {
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
     assert_eq!(
+        nodes(&g)[4..],
+        strings(&[
+            "bound Wrap < Stmt > : Tr",
+            "bound Stmt : Tr",
+            "bound Leaf : Tr"
+        ])
+    );
+    assert_eq!(
         edges(&g),
-        vec![
-            r#"0 -> 1: BoundEdge { kind: Direct, args: ["Stmt"] }"#,
-            r#"0 -> 2: BoundEdge { kind: Peeled(Wrap < Stmt >), args: [] }"#,
-            r#"0 -> 3: BoundEdge { kind: Direct, args: [] }"#,
-        ]
+        strings(&["0 -> 4", "0 -> 6", "4 -> 1", "4 -> 5", "5 -> 2", "6 -> 3"])
     );
 }
 
@@ -311,14 +476,15 @@ fn a_nested_type_reaches_only_its_impl_of_the_bounds_trait() {
     };
     let g = graph(&m, &[parse_quote!(Eval), parse_quote!(Size)]);
     assert_eq!(
-        edges(&g),
-        vec![r#"0 -> 1: BoundEdge { kind: Peeled(Vec < Stmt >), args: [] }"#]
+        nodes(&g)[2..],
+        strings(&["bound Vec < Stmt > : Size", "bound Stmt : Size"])
     );
-    assert_eq!(premises(&g, 0), vec!["Vec < Stmt > : Eval"]);
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 3", "3 -> 1"]));
+    assert_eq!(premises(&g, 0), strings(&["Vec < Stmt > : Eval"]));
 }
 
 #[test]
-fn a_predicate_is_split_into_edge_and_premise() {
+fn a_predicate_is_split_into_bound_node_and_premise() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<T> Tr for Expr where Stmt: Tr + Clone + Other<T>, Stmt: Tr {}
@@ -326,12 +492,10 @@ fn a_predicate_is_split_into_edge_and_premise() {
         }
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(premises(&g, 0), vec!["Stmt : Clone + Other < T >"]);
-    // The repeated `Stmt: Tr` gives one edge.
-    assert_eq!(
-        edges(&g),
-        vec![r#"0 -> 1: BoundEdge { kind: Direct, args: [] }"#]
-    );
+    assert_eq!(premises(&g, 0), strings(&["Stmt : Clone + Other < T >"]));
+    // The repeated `Stmt: Tr` is one bound node.
+    assert_eq!(nodes(&g)[2..], strings(&["bound Stmt : Tr"]));
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
 }
 
 #[test]
@@ -343,7 +507,9 @@ fn bounds_that_reach_no_node_are_premises() {
                 'a: 'b,
                 Self: Tr,
                 Self::Out: Tr,
+                Box<Self::Out>: Tr,
                 T: Tr,
+                Vec<T::Out>: Tr,
                 Stmt: Tr,
                 for<'x> Leaf: Tr,
                 Leaf: for<'x> Tr,
@@ -360,11 +526,13 @@ fn bounds_that_reach_no_node_are_premises() {
     let g = graph(&m, &[parse_quote!(Tr)]);
     assert_eq!(
         premises(&g, 0),
-        vec![
+        strings(&[
             "'a : 'b",
             "Self : Tr",
             "Self :: Out : Tr",
+            "Box < Self :: Out > : Tr",
             "T : Tr",
+            "Vec < T :: Out > : Tr",
             "Stmt : Tr",
             "for < 'x > Leaf : Tr",
             "Leaf : for < 'x > Tr",
@@ -373,9 +541,48 @@ fn bounds_that_reach_no_node_are_premises() {
             "Leaf : ? Sized",
             "< Leaf as Other > :: Out : Tr",
             "Leaf : Unlisted",
-        ]
+        ])
     );
     assert!(edges(&g).is_empty());
+    assert_eq!(nodes(&g).len(), 3);
+}
+
+/// A bare `Self` below the bounded type stands for the impl's own self type, so it reaches that
+/// impl: `Box<Self>: Tr` -> `Self: Tr` -> the impl.
+#[test]
+fn a_nested_self_is_the_impls_type() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for List where Box<Self>: Tr, Self: Tr {}
+            impl<T> Tr for Tree<T> where Vec<Box<Self>>: Tr {}
+            impl Tr for Leaf where Vec<Self>: Tr {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "impl List : Tr",
+            "impl Tree < T > : Tr",
+            "impl Leaf : Tr",
+            "bound Box < Self > : Tr",
+            "bound Self : Tr",
+            "bound Vec < Box < Self > > : Tr",
+            "bound Box < Self > : Tr",
+            "bound Self : Tr",
+            "bound Vec < Self > : Tr",
+            "bound Self : Tr",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&[
+            "0 -> 3", "1 -> 5", "2 -> 8", "3 -> 4", "4 -> 0", "5 -> 6", "6 -> 7", "7 -> 1",
+            "8 -> 9", "9 -> 2",
+        ])
+    );
+    // `Self: Tr` itself stays a premise.
+    assert_eq!(premises(&g, 0), strings(&["Self : Tr"]));
 }
 
 /// Types and traits are matched by full path; only a leading `self::` is ignored, and it is
@@ -400,31 +607,30 @@ fn paths_are_matched_in_full() {
     let g = graph(&m, &[parse_quote!(crate::m::Tr)]);
     assert_eq!(
         nodes(&g),
-        vec![
-            ("Expr".into(), "crate :: m :: Tr".into()),
-            ("Stmt".into(), "crate :: m :: Tr".into()),
-            ("crate :: m :: Stmt".into(), "crate :: m :: Tr".into()),
-        ]
+        strings(&[
+            "impl Expr : crate :: m :: Tr",
+            "impl Stmt : crate :: m :: Tr",
+            "impl crate :: m :: Stmt : crate :: m :: Tr",
+            "bound Stmt : crate :: m :: Tr",
+            "bound crate :: m :: Stmt : crate :: m :: Tr",
+        ])
     );
     assert_eq!(
         edges(&g),
-        vec![
-            r#"0 -> 1: BoundEdge { kind: Direct, args: [] }"#,
-            r#"0 -> 2: BoundEdge { kind: Direct, args: [] }"#,
-        ]
+        strings(&["0 -> 3", "0 -> 4", "3 -> 1", "4 -> 2"])
     );
     assert_eq!(
         premises(&g, 0),
-        vec![
+        strings(&[
             "crate :: other :: Stmt : crate :: m :: Tr",
             "Leaf : Tr",
             "Leaf : Clone",
-        ]
+        ])
     );
 }
 
 #[test]
-fn premises_hold_no_bound_that_made_an_edge() {
+fn premises_hold_no_bound_that_made_a_bound_node() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<A> Parse<A> for Expr
@@ -441,56 +647,37 @@ fn premises_hold_no_bound_that_made_an_edge() {
     let g = graph(&m, &[parse_quote!(Parse)]);
     assert_eq!(
         premises(&g, 0),
-        vec![
+        strings(&[
             "Box < Expr > : Send",
             "crate :: lexer :: Integer : Parse < A >",
             "A : Clone",
-        ]
+        ])
     );
-    assert_eq!(premises(&g, 1), vec!["A : Default"]);
-    for p in premises(&g, 0).iter().chain(&premises(&g, 1)) {
-        assert!(!p.starts_with("Box < Expr > : Parse"), "{p}");
-        assert!(!p.starts_with("Vec < Stmt >"), "{p}");
-        assert!(!p.starts_with("Stmt"), "{p}");
-        assert!(!p.starts_with("Expr"), "{p}");
-    }
+    assert_eq!(premises(&g, 1), strings(&["A : Default"]));
+    assert_eq!(
+        nodes(&g)[2..],
+        strings(&[
+            "bound Box < Expr > : Parse < A >",
+            "bound Expr : Parse < A >",
+            "bound Vec < Stmt > : Parse < A >",
+            "bound Stmt : Parse < A >",
+            "bound Stmt : Parse < u8 >",
+            "bound Expr : Parse < A >",
+        ])
+    );
     assert_eq!(
         edges(&g),
-        vec![
-            r#"0 -> 0: BoundEdge { kind: Peeled(Box < Expr >), args: ["A"] }"#,
-            r#"0 -> 1: BoundEdge { kind: Direct, args: ["A"] }"#,
-            r#"0 -> 1: BoundEdge { kind: Direct, args: ["u8"] }"#,
-            r#"0 -> 1: BoundEdge { kind: Peeled(Vec < Stmt >), args: ["A"] }"#,
-            r#"1 -> 0: BoundEdge { kind: Direct, args: ["A"] }"#,
-        ]
+        strings(&[
+            "0 -> 2", "0 -> 4", "0 -> 5", "0 -> 6", "1 -> 7", "2 -> 3", "3 -> 0", "4 -> 5",
+            "5 -> 1", "6 -> 1", "7 -> 0",
+        ])
     );
 }
 
+/// An impl node holds the impl's header: its generic parameters (inline bounds kept), self type
+/// and trait, arguments and all.
 #[test]
-fn two_impls_with_one_key_are_one_node() {
-    let m: syn::ItemMod = parse_quote! {
-        mod m {
-            impl Tr<u8> for X where u8: Clone, Y: Tr<u8> {}
-            impl Tr<u16> for X where u16: Clone, Y: Tr<u16> {}
-            impl<T> Tr<T> for Y {}
-        }
-    };
-    let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(
-        nodes(&g),
-        vec![
-            ("X".into(), "Tr < u8 >".into()),
-            ("Y".into(), "Tr < T >".into())
-        ]
-    );
-    assert_eq!(premises(&g, 0), vec!["u8 : Clone", "u16 : Clone"]);
-    assert_eq!(edges(&g).len(), 2);
-}
-
-/// The node holds the impl's header: its generic parameters (inline bounds kept), self type and
-/// trait, arguments and all.
-#[test]
-fn a_node_holds_its_impls_header() {
+fn an_impl_node_holds_its_impls_header() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<'a, S: Clone, const N: usize> self::Parse<&'a [S; N]> for crate::ast::Expr<'a, S> {}
@@ -498,43 +685,50 @@ fn a_node_holds_its_impls_header() {
     };
     let g = graph(&m, &[parse_quote!(Parse)]);
     let node = &decompose(&g).0[0];
+    assert_eq!(node.kind, NodeKind::Impl);
     assert_eq!(
-        node.generics.to_token_stream().to_string(),
+        tokens(&node.generics),
         "< 'a , S : Clone , const N : usize >"
     );
     assert!(node.generics.where_clause.is_none());
-    assert_eq!(
-        node.ty.to_token_stream().to_string(),
-        "crate :: ast :: Expr < 'a , S >"
-    );
-    assert_eq!(
-        node.trait_path.to_token_stream().to_string(),
-        "Parse < & 'a [S ; N] >"
-    );
+    assert_eq!(tokens(&node.ty), "crate :: ast :: Expr < 'a , S >");
+    assert_eq!(tokens(&node.trait_path), "Parse < & 'a [S ; N] >");
 }
 
-/// An edge holds one argument per generic parameter of its target, lifetimes and consts too. A
-/// lifetime the target's header leaves free is `'_`.
+/// A bound node holds the bound as written: lifetimes, consts and associated-type constraints in
+/// its arguments are kept, whatever the target's header says.
 #[test]
-fn edge_arguments_cover_every_parameter() {
+fn a_bound_node_holds_the_bound_as_written() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
-            impl<'x, T> Tr<T> for Expr<'x> where Arr<'x, Vec<T>, 4>: Tr<Vec<T>>, Leaf: Tr<T> {}
-            impl<'a, U, const N: usize> Tr<U> for Arr<'a, U, N> {}
-            impl<'free, U> Tr<U> for Leaf {}
+            impl<'x, T> crate::m::Tr<T> for Expr<'x>
+            where
+                Arr<'x, Vec<T>, 4>: crate::m::Tr<Vec<T>, Out = u8>,
+                Vec<Leaf>: crate::m::Tr<T, Out = u8>,
+                Stmt<'x>: crate::m::Tr<T>,
+            {}
+            impl<'a, U, const N: usize> crate::m::Tr<U> for Arr<'a, U, N> {}
+            impl<'free, U> crate::m::Tr<U> for Leaf {}
+            impl<U> crate::m::Tr<U> for Stmt<'_> {}
         }
     };
-    let g = graph(&m, &[parse_quote!(Tr)]);
+    let g = graph(&m, &[parse_quote!(crate::m::Tr)]);
+    assert_eq!(
+        nodes(&g)[4..],
+        strings(&[
+            "bound Arr < 'x , Vec < T > , 4 > : crate :: m :: Tr < Vec < T > , Out = u8 >",
+            "bound Vec < Leaf > : crate :: m :: Tr < T , Out = u8 >",
+            "bound Leaf : crate :: m :: Tr < T , Out = u8 >",
+            "bound Stmt < 'x > : crate :: m :: Tr < T >",
+        ])
+    );
     assert_eq!(
         edges(&g),
-        vec![
-            r#"0 -> 1: BoundEdge { kind: Direct, args: ["'x", "Vec < T >", "4"] }"#,
-            r#"0 -> 2: BoundEdge { kind: Direct, args: ["'_", "T"] }"#,
-        ]
+        strings(&["0 -> 4", "0 -> 5", "0 -> 7", "4 -> 1", "5 -> 6", "6 -> 2", "7 -> 3"])
     );
 }
 
-/// A bound reaches a node only when the node's header matches it: `Stmt<u8>: Tr` does not reach
+/// A bound reaches a node only when the headers match: `Stmt<u8>: Tr` does not reach
 /// `impl Tr for Stmt<u16>`, so it is a premise.
 #[test]
 fn a_bound_the_header_does_not_match_is_a_premise() {
@@ -546,13 +740,11 @@ fn a_bound_the_header_does_not_match_is_a_premise() {
         }
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(
-        edges(&g),
-        vec![r#"0 -> 1: BoundEdge { kind: Direct, args: [] }"#]
-    );
+    assert_eq!(nodes(&g)[3..], strings(&["bound Stmt < u16 > : Tr"]));
+    assert_eq!(edges(&g), strings(&["0 -> 3", "3 -> 1"]));
     assert_eq!(
         premises(&g, 0),
-        vec!["Stmt < u8 > : Tr", "Pair < u8 , u16 > : Tr"]
+        strings(&["Stmt < u8 > : Tr", "Pair < u8 , u16 > : Tr"])
     );
 }
 
@@ -567,7 +759,7 @@ fn a_blanket_impl_is_no_node() {
     };
     assert_eq!(
         nodes(&graph(&m, &[parse_quote!(Tr)])),
-        vec![("Expr".into(), "Tr".into())]
+        strings(&["impl Expr : Tr"])
     );
 }
 
@@ -588,19 +780,171 @@ fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
     let g = graph(&m, &[parse_quote!(Tr)]);
     let node = &decompose(&g).0[0];
     assert_eq!(
-        node.generics.params.to_token_stream().to_string(),
+        tokens(&node.generics.params),
         "T : Iterator < Item = < Stmt as Other > :: Out >"
     );
-    assert_eq!(
-        node.ty.to_token_stream().to_string(),
-        "Expr < T , { < Leaf as Other > :: N } >"
-    );
+    assert_eq!(tokens(&node.ty), "Expr < T , { < Leaf as Other > :: N } >");
     assert_eq!(
         premises(&g, 0),
-        vec![
+        strings(&[
             "< Stmt as Other > :: Out : Clone",
             "< Stmt as a :: Other > :: Out : Clone",
             "< Stmt > :: Out : Clone",
-        ]
+        ])
+    );
+}
+
+/// A `peel` that peels nothing looks at the bounded type alone: `Vec<Stmt>: Tr` is a premise.
+#[test]
+fn a_peel_that_peels_nothing_keeps_only_direct_bounds() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Vec<Stmt>: Tr, Stmt: Tr {}
+            impl Tr for Stmt {}
+        }
+    };
+    let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), |_: &Path| {
+        Vec::new()
+    });
+    assert_eq!(
+        nodes(&g),
+        strings(&["impl Expr : Tr", "impl Stmt : Tr", "bound Stmt : Tr"])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
+    assert_eq!(premises(&g, 0), strings(&["Vec < Stmt > : Tr"]));
+}
+
+/// A `peel` that peels `Box` only: `Box<Stmt>: Tr` reaches `Stmt`, `Vec<Stmt>: Tr` does not, and
+/// neither does `Box<Vec<Stmt>>: Tr`, which stops at `Vec<Stmt>`.
+#[test]
+fn a_peel_that_peels_some_wrappers() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Box<Stmt>: Tr, Vec<Stmt>: Tr, Box<Vec<Stmt>>: Tr {}
+            impl Tr for Stmt {}
+        }
+    };
+    let only_box = |ty: &Path| {
+        let last = ty.segments.last().unwrap();
+        if last.ident == "Box" {
+            peel_generic_args(ty)
+        } else {
+            Vec::new()
+        }
+    };
+    let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), only_box);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "impl Expr : Tr",
+            "impl Stmt : Tr",
+            "bound Box < Stmt > : Tr",
+            "bound Stmt : Tr",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 3", "3 -> 1"]));
+    assert_eq!(
+        premises(&g, 0),
+        strings(&["Vec < Stmt > : Tr", "Box < Vec < Stmt > > : Tr"])
+    );
+}
+
+/// `peel` decides what a type stands for, even a path not written in it: here `Ast` (an alias, say)
+/// peels to `Stmt`.
+#[test]
+fn the_peel_closure_decides() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Ast: Tr {}
+            impl Tr for Stmt {}
+        }
+    };
+    let alias = |ty: &Path| -> Vec<Path> {
+        if ty.is_ident("Ast") {
+            vec![parse_quote!(Stmt)]
+        } else {
+            peel_generic_args(ty)
+        }
+    };
+    let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), alias);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "impl Expr : Tr",
+            "impl Stmt : Tr",
+            "bound Ast : Tr",
+            "bound Stmt : Tr",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 3", "3 -> 1"]));
+    assert!(premises(&g, 0).is_empty());
+}
+
+/// Within one impl, `peel` is called once per path, and a path it returns again is not looked at
+/// again, so a `peel` that goes round in a circle still ends. A path with no segments is left out.
+#[test]
+fn peel_is_called_once_per_path_within_an_impl() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Ring<A>: Tr, Ring<A>: Other, Ring<B>: Tr {}
+            impl Tr for Leaf where Ring<A>: Tr {}
+            impl Tr for Stmt {}
+            impl Other for Stmt {}
+        }
+    };
+    let mut calls: Vec<String> = Vec::new();
+    // `Ring<A>` -> `Ring<B>` -> `Ring<A>`, and `Ring<B>` -> `Stmt`.
+    let ring = |ty: &Path| -> Vec<Path> {
+        calls.push(tokens(ty));
+        match tokens(ty).as_str() {
+            "Ring < A >" => vec![
+                parse_quote!(Ring<B>),
+                Path {
+                    leading_colon: None,
+                    segments: Default::default(),
+                },
+            ],
+            "Ring < B >" => vec![parse_quote!(Ring<A>), parse_quote!(Stmt)],
+            _ => Vec::new(),
+        }
+    };
+    let g = analyze_items(
+        items(&m),
+        &traits(&[parse_quote!(Tr), parse_quote!(Other)]),
+        ring,
+    );
+    assert_eq!(
+        calls,
+        strings(&[
+            // Expr's impl.
+            "Ring < A >",
+            "Ring < B >",
+            "Stmt",
+            // Leaf's impl.
+            "Ring < A >",
+            "Ring < B >",
+            "Stmt",
+        ])
+    );
+    assert_eq!(
+        nodes(&g)[4..],
+        strings(&[
+            "bound Ring < A > : Tr",
+            "bound Ring < B > : Tr",
+            "bound Stmt : Tr",
+            "bound Ring < A > : Other",
+            "bound Ring < B > : Other",
+            "bound Stmt : Other",
+            "bound Ring < A > : Tr",
+            "bound Ring < B > : Tr",
+            "bound Stmt : Tr",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&[
+            "0 -> 4", "0 -> 5", "0 -> 7", "1 -> 10", "4 -> 5", "5 -> 4", "5 -> 6", "6 -> 2",
+            "7 -> 8", "8 -> 7", "8 -> 9", "9 -> 3", "10 -> 11", "11 -> 10", "11 -> 12", "12 -> 2",
+        ])
     );
 }

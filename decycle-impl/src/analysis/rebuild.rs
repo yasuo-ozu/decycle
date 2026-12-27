@@ -2,53 +2,94 @@
 //! `process_module_with_graph`s.
 //!
 //! The engines read a cycle from how the module spells it: a bare trait and a bare type are part
-//! of it, a path is not. `rebuild` writes each node's impl in that spelling from the graph alone.
-//! It reads the impl headers, to find each node's impl, but never an impl's own where clause.
+//! of it, a path is not. `rebuild` writes the impl of each impl node in that spelling from the
+//! graph alone. It reads the impl headers, to find each node's impl, but never an impl's own where
+//! clause.
 
-use super::items::{node_header, BoundEdge, EdgeKind, Graph, ImplNode, PathKey, TrimSelf};
-use crate::unify::{Apply, Params, Reading, Subst, Value};
-use proc_macro2::Ident;
+use super::items::{node_header, Graph, NodeKind, ObligationNode, PathKey, TrimSelf};
+use proc_macro2::{Ident, Span};
 use std::collections::{HashMap, HashSet};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit_mut::VisitMut;
 use syn::{
-    parse_quote, GenericArgument, GenericParam, Item, ItemMod, Path, PathArguments, PathSegment,
-    Type, TypePath, WhereClause, WherePredicate,
+    GenericParam, Item, ItemMod, Path, PathArguments, PathSegment, PredicateType, Token,
+    TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath, WhereClause, WherePredicate,
 };
 use template_quote::ToTokens;
 
-/// `module` with each impl of a node rewritten from `graph`:
+/// `module` with the impl of each impl node rewritten from `graph`:
 /// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
-///   each type in the arguments that names a node spelled bare too;
-/// - the where clause is replaced by the node's where clause (its premises) and one bound per
-///   edge, each bound's types that name a node also spelled bare. So a header and a bound toward
-///   it spell a node type alike, wherever it is (`Wrap<Leaf>` in both, never
-///   `Wrap<crate::m::Leaf>` in one).
+///   each type in the arguments that names an impl node's type spelled bare too;
+/// - the where clause is replaced by the node's where clause (its premises), and one bound for
+///   each bound node the impl node has an edge to. The bound is that node's `ty: trait_path` as
+///   written, with the trait spelled bare, and each type in it that names an impl node's type
+///   spelled bare too. So a header and a bound toward it spell a node type alike, wherever it is
+///   (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not changed in any
+///   other way: no argument is put in or taken out.
 ///
-/// An impl is a node's impl when its self type and its trait path equal the node's, as
-/// [`PathKey`]s. Other items are left as written. An error if two nodes have the same self type and
-/// trait, if two node types or two node traits have the same last segment (they would be spelled
-/// alike), or if a node's trait is not routed in the module by its last segment
-/// (`#[decycle] trait` or `#[decycle] use`).
+/// An impl is an impl node's impl when its whole header (generic parameters, self type and trait,
+/// `self::` trimmed) is the node's, token for token. Bound nodes are never matched to an impl.
+/// Other items are left as written.
+///
+/// An error if a node has an empty self type or trait, if an impl node has an edge to an impl
+/// node, if two impl nodes have one whole header, if two impl node types or two impl node traits
+/// have the same last segment (they would be spelled alike), or if an impl node's trait is not
+/// routed in the module by its last segment (`#[decycle] trait` or `#[decycle] use`).
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
-    let mut by_header: HashMap<(&PathKey, &PathKey), usize> = HashMap::new();
-    // Each node type spelled bare: its last segment.
+    for (i, node) in nodes.iter().enumerate() {
+        for (what, path) in [("self type", &node.ty), ("trait", &node.trait_path)] {
+            if path.segments.is_empty() {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    format!(
+                        "decycle: node {i} of the graph has an empty {what}; every node needs a \
+                         self type and a trait"
+                    ),
+                ));
+            }
+        }
+    }
+    for (from, to, ()) in &edges {
+        let (from, to) = (&nodes[*from], &nodes[*to]);
+        if from.kind == NodeKind::Impl && to.kind == NodeKind::Impl {
+            return Err(syn::Error::new(
+                from.ty.span(),
+                format!(
+                    "decycle: the graph has an edge from the impl node `{}` to the impl node \
+                     `{}`; an edge from an impl node must go to a bound node",
+                    header_of(from),
+                    header_of(to)
+                ),
+            ));
+        }
+    }
+    let impls = || {
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.kind == NodeKind::Impl)
+    };
+
+    let mut by_header: HashMap<String, usize> = HashMap::new();
+    // Each impl node's type spelled bare: its last segment.
     let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     let mut by_name: HashMap<String, &PathKey> = HashMap::new();
     let mut traits_by_name: HashMap<String, &PathKey> = HashMap::new();
-    for (i, node) in nodes.iter().enumerate() {
+    for (i, node) in impls() {
+        let header = header_of(node);
+        if by_header.insert(header.clone(), i).is_some() {
+            return Err(syn::Error::new(
+                node.ty.span(),
+                format!("decycle: the graph has two impl nodes with the header `{header}`"),
+            ));
+        }
         let (ty, trait_path) = (
             PathKey::from_ref(&node.ty),
             PathKey::from_ref(&node.trait_path),
         );
-        if by_header.insert((ty, trait_path), i).is_some() {
-            return Err(syn::Error::new(
-                node.ty.span(),
-                format!("decycle: the graph has two nodes for `{ty}` with trait `{trait_path}`"),
-            ));
-        }
         let ident = last_ident(&node.ty);
         if let Some(other) = by_name.insert(ident.to_string(), ty) {
             if other != ty {
@@ -81,13 +122,9 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     let routed: HashSet<Ident> = super::module_routes(&module, decycle)
         .map(|(_, routed)| routed)
         .unwrap_or_default();
-    for node in &nodes {
+    for (_, node) in impls() {
         let path = &node.trait_path;
-        if !path
-            .segments
-            .last()
-            .is_some_and(|s| routed.contains(&s.ident))
-        {
+        if !routed.contains(last_ident(path)) {
             let mut bare = path.clone();
             if let Some(last) = bare.segments.last_mut() {
                 last.arguments = PathArguments::None;
@@ -108,18 +145,15 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         return Ok(module);
     };
 
-    // Each node's impl, by header only.
+    // Each impl node's impl, by its whole header.
     let mut matched: Vec<(usize, usize)> = Vec::new();
     for (k, item) in items.iter().enumerate() {
         let Item::Impl(im) = item else { continue };
         let Some((trait_path, self_path)) = node_header(im) else {
             continue;
         };
-        let key = (
-            PathKey::from_ref(&self_path),
-            PathKey::from_ref(&trait_path),
-        );
-        if let Some(&n) = by_header.get(&key) {
+        let header = header_key(&im.generics.params, &self_path, &trait_path);
+        if let Some(&n) = by_header.get(&header) {
             matched.push((k, n));
         }
     }
@@ -140,13 +174,13 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
 
         let mut predicates: Vec<WherePredicate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let edge_bounds = edges
+        let bounds = edges
             .iter()
-            .filter(|(from, _, _)| *from == n)
-            .filter_map(|(_, to, edge)| edge_bound(&nodes[n], &nodes[*to], edge, &bare_types));
+            .filter(|(from, to, ())| *from == n && nodes[*to].kind == NodeKind::Bound)
+            .map(|(_, to, ())| bound_predicate(&nodes[*to], &bare_types));
         let premises = nodes[n].generics.where_clause.iter();
         let premises = premises.flat_map(|w| w.predicates.iter().cloned());
-        for pred in premises.chain(edge_bounds) {
+        for pred in premises.chain(bounds) {
             if seen.insert(pred.to_token_stream().to_string()) {
                 predicates.push(pred);
             }
@@ -159,68 +193,71 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     Ok(module)
 }
 
-/// The bound `edge` of `source` stands for: `target`'s self type (or the peeled type) and trait,
-/// with the edge's arguments for `target`'s generic parameters, and node types spelled bare.
-/// `None` if an argument cannot be put in (not for an edge `analyze_items` made).
-fn edge_bound(
-    source: &ImplNode,
-    target: &ImplNode,
-    edge: &BoundEdge,
-    bare_types: &HashMap<PathKey, Ident>,
-) -> Option<WherePredicate> {
-    let vars = Params::of_params(&target.generics.params);
-    let receiver = Params::of_params(&source.generics.params);
-    let subst: Subst = target
-        .generics
-        .params
-        .iter()
-        .zip(&edge.args)
-        .map(|(param, arg)| {
-            let name = match param {
-                GenericParam::Lifetime(l) => l.lifetime.to_string(),
-                GenericParam::Type(t) => t.ident.to_string(),
-                GenericParam::Const(c) => c.ident.to_string(),
-            };
-            let value = match arg {
-                GenericArgument::Lifetime(l) => Value::Lifetime(l.clone()),
-                GenericArgument::Const(e) => Value::Const(e.clone()),
-                GenericArgument::Type(t) => Value::Type(t.clone()),
-                _ => return None,
-            };
-            Some((name, value))
-        })
-        .collect::<Option<_>>()?;
-    let mut apply = Apply::new(&subst, &vars, &receiver, Reading::Premises);
-    let mut trait_path = target.trait_path.clone();
-    apply.visit_path_mut(&mut trait_path);
-    let mut bounded = match &edge.kind {
-        EdgeKind::Direct => {
-            let mut ty = target.ty.clone();
-            apply.visit_path_mut(&mut ty);
-            Type::Path(TypePath {
-                qself: None,
-                path: ty,
-            })
-        }
-        EdgeKind::Peeled(path) => Type::Path(TypePath {
-            qself: None,
-            path: path.clone(),
-        }),
-    };
-    if apply.failed {
-        return None;
-    }
-    BareTypes(bare_types).visit_type_mut(&mut bounded);
-    let trait_path = bare(&trait_path, bare_types);
-    Some(parse_quote!(#bounded: #trait_path))
+/// The whole header of an impl node, `self::` trimmed, as [`header_key`] spells it.
+fn header_of(node: &ObligationNode) -> String {
+    header_key(&node.generics.params, &node.ty, &node.trait_path)
 }
 
-/// The ident of `path`'s last segment. A parsed path always has one.
+/// A whole header, `self::` trimmed, as one string: `impl < S , A > Parse < A > for Expr < S >`.
+/// Two impls have one header when they have one string.
+fn header_key(
+    params: &Punctuated<GenericParam, Token![,]>,
+    ty: &Path,
+    trait_path: &Path,
+) -> String {
+    let params: Vec<String> = params
+        .iter()
+        .map(|param| {
+            let mut param = param.clone();
+            TrimSelf.visit_generic_param_mut(&mut param);
+            param.to_token_stream().to_string()
+        })
+        .collect();
+    let (mut ty, mut trait_path) = (ty.clone(), trait_path.clone());
+    TrimSelf.visit_path_mut(&mut ty);
+    TrimSelf.visit_path_mut(&mut trait_path);
+    let params = if params.is_empty() {
+        String::new()
+    } else {
+        format!("< {} > ", params.join(" , "))
+    };
+    format!(
+        "impl {params}{} for {}",
+        trait_path.to_token_stream(),
+        ty.to_token_stream()
+    )
+}
+
+/// The bound a bound node stands for: its `ty: trait_path` as written, `self::` trimmed, with the
+/// trait spelled bare and each type that names an impl node's type spelled bare.
+fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) -> WherePredicate {
+    let mut bounded = Type::Path(TypePath {
+        qself: None,
+        path: node.ty.clone(),
+    });
+    TrimSelf.visit_type_mut(&mut bounded);
+    BareTypes(bare_types).visit_type_mut(&mut bounded);
+    let mut trait_path = node.trait_path.clone();
+    TrimSelf.visit_path_mut(&mut trait_path);
+    WherePredicate::Type(PredicateType {
+        lifetimes: None,
+        bounded_ty: bounded,
+        colon_token: Default::default(),
+        bounds: Punctuated::from_iter([TypeParamBound::Trait(TraitBound {
+            paren_token: None,
+            modifier: TraitBoundModifier::None,
+            lifetimes: None,
+            path: bare(&trait_path, bare_types),
+        })]),
+    })
+}
+
+/// The ident of `path`'s last segment. `rebuild` has checked that every node's paths have one.
 fn last_ident(path: &Path) -> &Ident {
     &path
         .segments
         .last()
-        .expect("a parsed path has a segment")
+        .expect("rebuild checks that a node's path has a segment")
         .ident
 }
 
@@ -229,15 +266,15 @@ fn bare(path: &Path, bare_types: &HashMap<PathKey, Ident>) -> Path {
     let mut path = Path::from(
         path.segments
             .last()
-            .expect("a parsed path has a segment")
+            .expect("rebuild checks that a node's path has a segment")
             .clone(),
     );
     BareTypes(bare_types).visit_path_mut(&mut path);
     path
 }
 
-/// Spells each path type that names a node's self type (by [`PathKey`]) by its last segment,
-/// arguments kept.
+/// Spells each path type that names an impl node's self type (by [`PathKey`]) by its last
+/// segment, arguments kept.
 struct BareTypes<'a>(&'a HashMap<PathKey, Ident>);
 
 impl VisitMut for BareTypes<'_> {

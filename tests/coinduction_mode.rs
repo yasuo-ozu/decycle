@@ -1035,3 +1035,31 @@ fn chain_depth() {
     assert_eq!(chain::A.deep(), 1);
     assert_eq!((0u8, (1u8, chain::A)).deep(), 3);
 }
+
+// ----- a trait renamed by its `use` ---------------------------------------------------------------
+
+#[decycle::decycle(coinduction)]
+mod renamed {
+    // The rules of `Size` name it `Size`; this module names it `Measure`.
+    #[decycle]
+    use super::Size as Measure;
+
+    #[allow(clippy::vec_box)]
+    pub struct Tree(pub Vec<Box<Tree>>);
+
+    impl Measure for Tree
+    where
+        Vec<Box<Tree>>: Measure,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[test]
+fn renamed_trait() {
+    use renamed::Tree;
+    let tree = Tree(vec![Box::new(Tree(Vec::new())), Box::new(Tree(Vec::new()))]);
+    assert_eq!(tree.size(), 3);
+}

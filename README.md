@@ -673,10 +673,12 @@ announcement (`decycle::impls(..)`). Another `#[decycle(coinduction)]` module br
 `#[decycle] use path::Type;`, and follows each bound on the type through them, with the type's
 parameters taken from the bound. This works across crates.
 
-- The impls are read as their module writes them. A relative path in a bound of theirs (a type of
-  that module, `Helper<T>`) does not resolve in the module that reads them, so it is an error there.
-  Give the announcing module `module = path`: it then writes its own types as `path::X`. Parameters,
-  primitive types and the types of the prelude (`Box`, `Vec`, `Option`, ..) are fine.
+- The impls are read as their module writes them. A relative name in their bounds (a type or
+  trait of that module, `Helper<T>`, or a name it imports, `Debug`) does not resolve in the module
+  that reads them, so it is an error there. Write such names by their absolute paths
+  (`::core::fmt::Debug`), or give the announcing module `module = path`: it then writes its own
+  types and traits as `path::X`. Parameters, primitive types, and the types and traits of the
+  prelude (`Box`, `Vec`, `Clone`, ..) are fine.
 - Bring in every announced type that the cycle goes through. A bound on an announced type that the
   module does not `#[decycle] use` is left as written.
 - A type announced outside a `#[decycle(coinduction)]` module carries no impls, and its

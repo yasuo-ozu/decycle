@@ -4484,7 +4484,7 @@ mod coinduction {
         ::decycle,
         error_count = 1,
         should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
-        should_error = "give the `#[decycle(coinduction)]` module that announces them its absolute path, as `module = crate::path::to::module`, so that it announces its impls with absolute paths",
+        should_error = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(coinduction)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths",
         should_spanned = "Data"
     )]
     mod relative_announced_path {
@@ -4534,6 +4534,59 @@ mod coinduction {
                 Data<S>: Count,
             {
                 fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A trait that the announcing module imports is relative too: a bound on it may reach the
+    // `where` clauses of the module reading the impls, where `Debug` names nothing.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Debug`, in the impls announced with `Tree`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+        should_spanned = "Tree"
+    )]
+    mod relative_announced_trait {
+        #[decycle::decycle]
+        pub trait Size {
+            fn size(&self) -> usize;
+        }
+
+        #[decycle::decycle(coinduction, module = crate::trees)]
+        pub mod trees {
+            #[decycle]
+            use super::Size;
+            use std::fmt::Debug;
+
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Tree<T>(pub ::std::vec::Vec<T>);
+
+            impl<T: Debug> Size for Tree<T> {
+                fn size(&self) -> usize {
+                    self.0.len()
+                }
+            }
+        }
+
+        #[decycle::decycle(coinduction)]
+        mod user {
+            #[decycle]
+            use super::trees::Tree;
+            #[decycle]
+            use super::Size;
+
+            #[derive(Debug)]
+            pub struct S;
+
+            impl Size for S
+            where
+                Tree<S>: Size,
+            {
+                fn size(&self) -> usize {
                     0
                 }
             }

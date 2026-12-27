@@ -13,7 +13,7 @@ use syn::{
 };
 use template_quote::quote;
 
-use super::solve::{generics_predicates, split_predicates};
+use super::solve::generics_predicates;
 
 /// The version of the `decycle::impls(..)` format. A module reads only the impls written in the
 /// same format.
@@ -221,31 +221,86 @@ const PRELUDE_TYPES: &[&str] = &[
     "i128", "isize", "f32", "f64", "Box", "Option", "Result", "String", "Vec",
 ];
 
+/// The traits of the prelude (of the 2021 edition), which the impls of an announced type may name by
+/// their names.
+const PRELUDE_TRAITS: &[&str] = &[
+    "Copy",
+    "Send",
+    "Sized",
+    "Sync",
+    "Unpin",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Clone",
+    "Default",
+    "Eq",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "AsMut",
+    "AsRef",
+    "From",
+    "Into",
+    "ToOwned",
+    "ToString",
+    "TryFrom",
+    "TryInto",
+    "FromIterator",
+];
+
+/// The paths of the types, and of the traits, that a part of an impl names. The expressions in it
+/// (array lengths, const arguments) are not read.
+#[derive(Default)]
+struct Paths {
+    types: Vec<Path>,
+    traits: Vec<Path>,
+}
+
+impl<'ast> Visit<'ast> for Paths {
+    fn visit_type_path(&mut self, type_path: &'ast TypePath) {
+        match &type_path.qself {
+            // `<T as Tr>::X`: `T`, and the trait.
+            Some(qself) => {
+                self.visit_type(&qself.ty);
+                if qself.position > 0 {
+                    let mut tr = type_path.path.clone();
+                    tr.segments = tr.segments.into_iter().take(qself.position).collect();
+                    self.traits.push(tr);
+                }
+            }
+            None => {
+                self.types.push(type_path.path.clone());
+                syn::visit::visit_path(self, &type_path.path);
+            }
+        }
+    }
+    fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
+        self.traits.push(bound.path.clone());
+        syn::visit::visit_path(self, &bound.path);
+    }
+    fn visit_expr(&mut self, _: &'ast syn::Expr) {}
+}
+
 /// Check the impls of the announced type `name`, as another module wrote them, before the module
-/// reads them. A relative name in a type of a bound on a trait the module works on
-/// (`is_working`), or in the arguments of the self type, resolves only in the module that
-/// announced them, so this module cannot follow it: an error at `at`, which tells to give that
-/// module `module = <path>`. A parameter of the impl, a primitive type, a type of the prelude, and
-/// `crate::`, `$crate::` and `::` paths are fine.
+/// reads them. Their bounds may reach the `where` clauses of this module, so a relative name in
+/// them resolves only in the module that announced them, and this module cannot follow it: an
+/// error at `at`. That is a type in the arguments of the self type or in a bound, or a trait
+/// (other than one this module works on, `is_working`, which it names its own way). Fine are a
+/// parameter of the impl, `Self`, a primitive type, a type or trait of the prelude, and `crate::`,
+/// `$crate::` and `::` paths.
 pub(crate) fn check_relative(
     name: &Ident,
     impls: &[ItemImpl],
     is_working: impl Fn(&Path) -> bool,
     at: Span,
 ) {
-    struct TypePaths(Vec<Path>);
-    impl<'ast> Visit<'ast> for TypePaths {
-        fn visit_type_path(&mut self, type_path: &'ast TypePath) {
-            match &type_path.qself {
-                Some(qself) => self.visit_type(&qself.ty),
-                None => {
-                    self.0.push(type_path.path.clone());
-                    syn::visit::visit_path(self, &type_path.path);
-                }
-            }
-        }
-        fn visit_expr(&mut self, _: &'ast syn::Expr) {}
-    }
     for im in impls {
         let Some((_, trait_path, _)) = &im.trait_ else {
             continue;
@@ -260,27 +315,35 @@ pub(crate) fn check_relative(
                 GenericParam::Lifetime(_) => false,
             })
         };
-        let mut paths = TypePaths(Vec::new());
+        let mut paths = Paths::default();
         if let syn::Type::Path(TypePath { path, .. }) = &*im.self_ty {
             for segment in &path.segments {
                 paths.visit_path_arguments(&segment.arguments);
             }
         }
-        let (preds, _) = split_predicates(&generics_predicates(&im.generics));
-        for pred in preds.iter().filter(|p| is_working(&p.path)) {
-            paths.visit_type(&pred.ty);
+        for pred in generics_predicates(&im.generics) {
+            paths.visit_where_predicate(&pred);
         }
-        for path in &paths.0 {
+        let absolute = |path: &Path| {
             let first = &path.segments[0].ident;
-            if path.leading_colon.is_some()
-                || first == "$crate"
-                || first == "crate"
+            path.leading_colon.is_some() || first == "$crate" || first == "crate"
+        };
+        let relative_type = paths.types.iter().find(|path| {
+            let first = &path.segments[0].ident;
+            !(absolute(path)
                 || first == "Self"
                 || is_param(first)
-                || (path.segments.len() == 1 && PRELUDE_TYPES.iter().any(|n| first == n))
-            {
-                continue;
-            }
+                || (path.segments.len() == 1 && PRELUDE_TYPES.iter().any(|n| first == n)))
+        });
+        let relative_trait = || {
+            paths.traits.iter().find(|path| {
+                let first = &path.segments[0].ident;
+                !(absolute(path)
+                    || is_working(path)
+                    || (path.segments.len() == 1 && PRELUDE_TRAITS.iter().any(|n| first == n)))
+            })
+        };
+        if let Some(path) = relative_type.or_else(relative_trait) {
             let mut bare = path.clone();
             for segment in bare.segments.iter_mut() {
                 segment.arguments = PathArguments::None;
@@ -290,7 +353,7 @@ pub(crate) fn check_relative(
                 "decycle: `{}`, in the impls announced with `{}`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
                 super::solve::display(&bare),
                 name;
-                help = "give the `#[decycle(coinduction)]` module that announces them its absolute path, as `module = crate::path::to::module`, so that it announces its impls with absolute paths"
+                help = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(coinduction)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths"
             );
         }
     }

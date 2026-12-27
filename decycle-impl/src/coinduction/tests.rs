@@ -1,0 +1,238 @@
+//! Unit tests of the coinduction engine's own passes.
+
+use syn::{parse_quote, ItemImpl};
+use template_quote::quote;
+
+use super::solve::{self, AnnouncedType, WorkingTrait};
+
+fn expand(module: syn::ItemMod) -> String {
+    super::process(module, None, &parse_quote!(::decycle), false).to_string()
+}
+
+/// The tokens without spaces, to compare with.
+fn squish(s: &str) -> String {
+    s.split_whitespace().collect()
+}
+
+/// The `where` clause of the impl of `trait_` for `ty` in `out` (squished), or `""` without one.
+fn where_of(out: &str, head: &str) -> String {
+    let squished = squish(out);
+    let at = squished
+        .find(&squish(head))
+        .unwrap_or_else(|| panic!("no `{head}` in {squished}"));
+    let rest = &squished[at + squish(head).len()..];
+    let body = rest.find('{').unwrap();
+    rest[..body].to_string()
+}
+
+fn working(local: &str, rules: &str, generics: syn::Generics) -> WorkingTrait {
+    let local = syn::Ident::new(local, proc_macro2::Span::call_site());
+    WorkingTrait {
+        original: local.clone(),
+        local,
+        rules: super::rules::parse_rules(rules.parse().unwrap(), &generics),
+    }
+}
+
+fn solve(traits: &[WorkingTrait], announced: &[AnnouncedType], impls: &[ItemImpl]) -> String {
+    solve::solve(traits, announced, impls).to_string()
+}
+
+#[test]
+fn a_two_impl_cycle_loses_its_bounds() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Eval { fn eval(&self) -> i32; }
+            pub struct Expr; pub struct Term;
+            impl Eval for Expr where Term: Eval { fn eval(&self) -> i32 { Term.eval() } }
+            impl Eval for Term where Expr: Eval { fn eval(&self) -> i32 { 1 } }
+        }
+    });
+    assert_eq!(where_of(&out, "impl Eval for Expr"), "");
+    assert_eq!(where_of(&out, "impl Eval for Term"), "");
+}
+
+/// A bound outside the cycle stays, and the cycle's leaves reach every impl on it.
+#[test]
+fn a_cycle_keeps_its_leaves() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Eval { fn eval(&self) -> i32; }
+            pub struct A<T>(T); pub struct B<T>(T); pub struct C<T>(T);
+            impl<T> Eval for A<T> where B<T>: Eval, T: Clone { fn eval(&self) -> i32 { 0 } }
+            impl<T> Eval for B<T> where A<T>: Eval, T: Default { fn eval(&self) -> i32 { 0 } }
+            impl<T> Eval for C<T> where A<T>: Eval { fn eval(&self) -> i32 { 0 } }
+        }
+    });
+    assert_eq!(
+        where_of(&out, "impl<T> Eval for A<T>"),
+        "whereT:Clone,T:Default"
+    );
+    assert_eq!(
+        where_of(&out, "impl<T> Eval for B<T>"),
+        "whereT:Default,T:Clone"
+    );
+    // `C` is not on the cycle, but its bound is: it is replaced by the cycle's leaves too, which
+    // is what rustc needs to prove `A<T>: Eval` with `A`'s impl.
+    assert_eq!(
+        where_of(&out, "impl<T> Eval for C<T>"),
+        "whereT:Clone,T:Default"
+    );
+}
+
+/// `Vec<Box<Stmt>>: Tr` goes through the rules of `Tr`, `Vec<$t>` then `Box<$t>`, to `Stmt: Tr`.
+#[test]
+fn rules_lead_through_wrappers() {
+    let traits = [working(
+        "Tr",
+        "(Vec<$t:ty>) => { $t: Tr }, (Box<$t>) => { $t: crate::Tr }",
+        parse_quote!(),
+    )];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for Expr where Vec<Box<Stmt>>: Tr { }),
+        parse_quote!(impl Tr for Stmt where Expr: Tr, u8: Clone { }),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(where_of(&out, "impl Tr for Expr"), "whereu8:Clone");
+    assert_eq!(where_of(&out, "impl Tr for Stmt"), "whereu8:Clone");
+}
+
+/// Without a rule for `Vec`, `Vec<Stmt>: Tr` is a leaf: it stays as written, and nothing peels it
+/// to `Stmt: Tr`.
+#[test]
+fn an_unmatched_bound_is_a_leaf() {
+    let traits = [working("Tr", "(Box<$t:ty>) => { $t: Tr }", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for Expr where Vec<Stmt>: Tr { }),
+        parse_quote!(impl Tr for Stmt where Expr: Tr { }),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(where_of(&out, "impl Tr for Expr"), "whereVec<Stmt>:Tr");
+    assert_eq!(where_of(&out, "impl Tr for Stmt"), "whereExpr:Tr");
+}
+
+/// The parameters of a trait are variables of its rules: `X: TraitA<S>` gives `S`. `u8: TraitA<U>`,
+/// which an impl without bounds proves, is left out.
+#[test]
+fn rules_take_the_arguments_of_the_trait() {
+    let traits = [
+        working(
+            "TraitA",
+            "(($a:ty, $b:ty)) => { $a: TraitA<S>, $b: TraitB<S>, S: Default }",
+            parse_quote!(<S>),
+        ),
+        working(
+            "TraitB",
+            "(($a:ty, $b:ty)) => { $a: TraitB<S>, $b: TraitA<S>, S: Default }",
+            parse_quote!(<S>),
+        ),
+    ];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(
+            impl<U> TraitA<U> for X where (Y, u8): TraitB<U> {}
+        ),
+        parse_quote!(
+            impl<V> TraitB<V> for Y where (u8, X): TraitB<V> {}
+        ),
+        parse_quote!(
+            impl<W> TraitA<W> for u8 {}
+        ),
+        parse_quote!(
+            impl<W> TraitB<W> for u8 {}
+        ),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(where_of(&out, "impl<U> TraitA<U> for X"), "whereU:Default");
+    assert_eq!(where_of(&out, "impl<V> TraitB<V> for Y"), "whereV:Default");
+}
+
+/// A bound on an announced type follows its impl, with the parameters of the impl replaced.
+#[test]
+fn announced_impls_are_followed() {
+    let traits = [working("Pd", "", parse_quote!())];
+    let announced = [AnnouncedType {
+        local: parse_quote!(Data),
+        impls: vec![parse_quote!(
+            impl<T> Pd for crate::types::Data<T> where T: Pd {}
+        )],
+    }];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(
+            impl<T> Pd for A<T>
+            where
+                T: Clone,
+                Data<B<T>>: Pd,
+            {
+            }
+        ),
+        parse_quote!(
+            impl<T> Pd for B<T>
+            where
+                T: Clone,
+                Data<A<T>>: Pd,
+            {
+            }
+        ),
+    ];
+    let out = solve(&traits, &announced, &impls);
+    assert_eq!(where_of(&out, "impl<T> Pd for A<T>"), "whereT:Clone");
+    assert_eq!(where_of(&out, "impl<T> Pd for B<T>"), "whereT:Clone");
+}
+
+/// Lifetime bounds of what proves a flattened bound are kept.
+#[test]
+fn lifetime_bounds_of_a_flattened_cycle_stay() {
+    let traits = [working(
+        "Count",
+        "(($a:ty, $b:ty)) => { $a: Count + 'static, $b: Count }",
+        parse_quote!(),
+    )];
+    let impls: Vec<ItemImpl> = vec![parse_quote!(
+        impl<T> Count for W<T> where (T, W<T>): Count {}
+    )];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(
+        where_of(&out, "impl<T> Count for W<T>"),
+        "whereT:Count,T:'static"
+    );
+}
+
+#[test]
+fn the_impls_of_an_announced_type_are_added_to_its_announcement() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Pd { fn p(&self); }
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(T);
+            impl<T> Pd for Data<T> where T: Pd { fn p(&self) {} }
+        }
+    });
+    let squished = squish(&out);
+    assert!(
+        squished.contains(&squish(
+            &quote!(#[decycle::announce::announce(meta = decycle::impls("1", impl<T> Pd for Data<T> where T: Pd {}), announce = ::decycle::announce)]).to_string()
+        )),
+        "{squished}"
+    );
+}
+
+#[test]
+fn rules_read_their_metavariables() {
+    let generics: syn::Generics = parse_quote!(<'x, const K: usize>);
+    let rules = super::rules::parse_rules(
+        quote!(([$t:ty; $n:expr]) => { $t: Tr<'x, K> }, (&$l:lifetime $u) => { $u: $l }),
+        &generics,
+    );
+    assert_eq!(rules.len(), 2);
+    assert_eq!(
+        squish(&quote!(#{&rules[0].pattern}).to_string()),
+        "[__decycle_rule_t;__decycle_rule_n]"
+    );
+    assert!(rules[0].params.consts.contains("__decycle_rule_n"));
+    assert!(rules[0].params.consts.contains("K"));
+    assert!(rules[0].params.lifetimes.contains("'x"));
+    assert_eq!(rules[0].preds.len(), 1);
+    assert!(rules[1].params.lifetimes.contains("'__decycle_rule_l"));
+    assert_eq!(rules[1].preds.len(), 0);
+    assert_eq!(rules[1].sides.len(), 1);
+}

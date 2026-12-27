@@ -24,7 +24,16 @@ pub use structural::{
     process_module as process_module_structural, process_module_at as process_module_structural_at,
 };
 
-// Shared by both engines from here on.
+// ===== Coinduction engine (`#[decycle(coinduction)]`) =====
+mod coinduction;
+// Root re-exports for `decycle-macro`.
+#[doc(hidden)]
+pub use coinduction::{
+    callback as coinduction_callback, process_module as process_module_coinduction,
+    process_module_at as process_module_coinduction_at,
+};
+
+// Shared by the engines from here on.
 // Rendering `syn::Generics` as tokens.
 mod generics_fmt;
 // The small directed graphs that a module's cycles are read from.
@@ -176,7 +185,7 @@ fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     proc_macro_error::abort!(
         args,
         "#[decycle] takes no arguments on an item inside a #[decycle] module";
-        hint = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        hint = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )
 }
 

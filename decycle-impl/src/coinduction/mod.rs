@@ -1,0 +1,599 @@
+//! The coinduction engine (`#[decycle(coinduction)]`), after the `coinduction` crate.
+//!
+//! It reads the whole obligation graph of each impl from what the module and the definitions it
+//! uses say, and peels nothing:
+//!
+//! - the impls of the module;
+//! - the rules of a trait, `#[announce(meta = decycle::rules((<pattern>) => { <predicates> }))]`
+//!   on its definition ([`rules`]);
+//! - the impls of an announced type, which a `#[decycle(coinduction)]` module adds to the
+//!   announcement of each of its announced structs, enums and unions (`decycle::impls(..)`,
+//!   [`announced`]).
+//!
+//! The module marks the traits it works on as the other engines do (`#[decycle] trait`,
+//! `#[decycle] use`). A `#[decycle] use` may also bring in an announced type, whose impls the
+//! module then follows. The definitions of what the `#[decycle] use` items name are fetched with
+//! one announce chain, which ends in `decycle::__coinduction` ([`callback`]). It solves the impls
+//! ([`solve`]): each bound on a cycle is replaced by the bounds that the cycle depends on outside
+//! itself. The output is the impls with these `where` clauses, and nothing else: no helper trait,
+//! nothing at run time.
+
+mod announced;
+mod rules;
+mod solve;
+#[cfg(test)]
+mod tests;
+
+use proc_macro2::{Span, TokenStream};
+use proc_macro_error::abort;
+use std::collections::HashSet;
+use syn::parse::{Parse, ParseStream};
+use syn::visit_mut::VisitMut;
+use syn::*;
+use template_quote::{quote, ToTokens};
+
+use solve::{AnnouncedType, WorkingTrait};
+
+/// The first token of the state that the module passes to `__coinduction`.
+const STATE_TAG: &str = "decycle-coinduction";
+
+/// Apply `#[decycle(coinduction)]` to `module`. `decycle` is the path to the decycle crate.
+pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
+    process(module, None, decycle, true)
+}
+
+/// `process_module` for `#[decycle(coinduction, module = path)]`. The items emitted as written,
+/// and the impls added to the announcements of the module's types, name the module's own types
+/// and traits by `<module_path>::X`.
+pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) -> TokenStream {
+    process(module, Some(module_path), decycle, true)
+}
+
+/// A `#[decycle]` trait of the module, as the state carries it to `__coinduction`.
+struct LocalTrait {
+    ident: Ident,
+    generics: Generics,
+    /// The arguments of each `meta = decycle::rules(..)` of its announcements.
+    rules: Vec<TokenStream>,
+}
+
+impl LocalTrait {
+    fn working(&self) -> WorkingTrait {
+        WorkingTrait {
+            local: self.ident.clone(),
+            original: self.ident.clone(),
+            rules: self
+                .rules
+                .iter()
+                .flat_map(|args| rules::parse_rules(args.clone(), &self.generics))
+                .collect(),
+        }
+    }
+}
+
+/// What the module passes to `__coinduction` (the REST of the announce chain): its `#[decycle]`
+/// traits and the impls that take part.
+struct State {
+    traits: Vec<LocalTrait>,
+    impls: Vec<ItemImpl>,
+}
+
+impl ToTokens for State {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let version = env!("CARGO_PKG_VERSION");
+        tokens.extend(quote! {
+            #STATE_TAG #version
+            {
+                #(for t in &self.traits) {
+                    trait #{&t.ident} #{&t.generics} { #(for r in &t.rules) { [#r] } }
+                }
+            }
+            { #(for im in &self.impls) { #im } }
+        });
+    }
+}
+
+impl Parse for State {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let tag: LitStr = input.parse()?;
+        let version: LitStr = input.parse()?;
+        if tag.value() != STATE_TAG || version.value() != env!("CARGO_PKG_VERSION") {
+            return Err(Error::new(
+                version.span(),
+                format!(
+                    "decycle: version mismatch: expected '{}', got '{}'",
+                    env!("CARGO_PKG_VERSION"),
+                    version.value()
+                ),
+            ));
+        }
+        let content;
+        braced!(content in input);
+        let mut traits = Vec::new();
+        while !content.is_empty() {
+            content.parse::<Token![trait]>()?;
+            let ident = content.parse()?;
+            let generics = content.parse()?;
+            let body;
+            braced!(body in content);
+            let mut rules = Vec::new();
+            while !body.is_empty() {
+                let rule;
+                bracketed!(rule in body);
+                rules.push(rule.parse()?);
+            }
+            traits.push(LocalTrait {
+                ident,
+                generics,
+                rules,
+            });
+        }
+        let content;
+        braced!(content in input);
+        let mut impls = Vec::new();
+        while !content.is_empty() {
+            impls.push(content.parse()?);
+        }
+        Ok(State { traits, impls })
+    }
+}
+
+/// Whether `im` takes part: an impl (not a negative one) of a trait the module works on, named as
+/// the module names it, bare or as `self::Name`. An impl of a trait named by another path
+/// (`impl path::Tr for X`) is the opt-out, and is emitted as written.
+fn takes_part(im: &ItemImpl, working: &HashSet<Ident>) -> bool {
+    matches!(&im.trait_, Some((None, path, _))
+        if crate::names::bare_ident(path).is_some_and(|ident| working.contains(ident)))
+}
+
+/// The names of the traits that `items` mark (`#[decycle] trait`, `#[decycle] use`), the markers
+/// left in place.
+fn marked_names(items: &[Item], decycle_crate: &Ident) -> HashSet<Ident> {
+    let marked = |attrs: &[Attribute]| {
+        attrs
+            .iter()
+            .any(|a| crate::names_decycle_attribute(a, Some(decycle_crate)))
+    };
+    let mut out = HashSet::new();
+    for item in items {
+        match item {
+            Item::Trait(t) if marked(&t.attrs) => {
+                out.insert(t.ident.clone());
+            }
+            Item::Use(u) if marked(&u.attrs) => {
+                out.extend(crate::names::use_names(&u.tree).cloned())
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `item` is an impl that takes part, under `#[cfg(..)]`.
+fn is_conditional(item: &Item, working: &HashSet<Ident>) -> bool {
+    matches!(item, Item::Impl(im)
+        if takes_part(im, working) && im.attrs.iter().any(|a| a.path().is_ident("cfg")))
+}
+
+/// Evaluate the `#[cfg(..)]` of the impls that take part in `module`, and apply the attribute
+/// again to the module with the impls that exist. An attribute macro sees the impls that a `cfg`
+/// removes, and they would take part in the solving and in the impls announced for the types.
+/// Other items keep their `cfg`s, for rustc.
+///
+/// The `cfg`s are evaluated by a chain of `macro_rules!`, one for each conditional impl: the one
+/// defined under `#[cfg(P)]` adds the impl to the list it passes on, and the one under
+/// `#[cfg(not(P))]` drops it. The last one emits the module. The items are passed as input, so
+/// that a `$` in them is not read by the chain.
+fn eval_cfg_impls(
+    module: &ItemMod,
+    module_path: Option<&Path>,
+    decycle: &Path,
+    working: &HashSet<Ident>,
+) -> TokenStream {
+    let nonce = crate::identity_to_u64(&module.to_token_stream().to_string());
+    let module_name = syn::ext::IdentExt::unraw(&module.ident);
+    let name =
+        |ix: usize| crate::suffixed_ident(&format!("__decycle_cfg_{}_{}_", module_name, ix), nonce);
+    let (inner_attrs, outer_attrs): (Vec<_>, Vec<_>) = module
+        .attrs
+        .iter()
+        .partition(|attr| matches!(attr.style, AttrStyle::Inner(_)));
+    let (conditional, items): (Vec<&Item>, Vec<&Item>) = module
+        .content
+        .iter()
+        .flat_map(|(_, items)| items)
+        .partition(|item| is_conditional(item, working));
+    let conditional: Vec<(TokenStream, ItemImpl)> = conditional
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Impl(im) => Some(im.clone()),
+            _ => None,
+        })
+        .map(|mut im| {
+            let (cfgs, attrs): (Vec<_>, Vec<_>) = std::mem::take(&mut im.attrs)
+                .into_iter()
+                .partition(|attr| attr.path().is_ident("cfg"));
+            im.attrs = attrs;
+            let cfgs = cfgs
+                .iter()
+                .map(|attr| {
+                    attr.meta
+                        .require_list()
+                        .map(|list| list.tokens.clone())
+                        .unwrap_or_else(|e| abort!(e.span(), "{}", e))
+                })
+                .collect::<Vec<_>>();
+            (quote!(all(#(#cfgs),*)), im)
+        })
+        .collect();
+    let last = name(conditional.len());
+    quote! {
+        #(for (ix, (cfg, _)) in conditional.iter().enumerate()) {
+            #[cfg(#cfg)]
+            macro_rules! #{name(ix)} {
+                (
+                    [$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}
+                    {$($__decycle_impl:tt)*} $($__decycle_rest:tt)*
+                ) => {
+                    #{name(ix + 1)}! {
+                        [$($__decycle_impls)* $($__decycle_impl)*]
+                        {$($__decycle_items)*} $($__decycle_rest)*
+                    }
+                };
+            }
+            #[cfg(not(#cfg))]
+            macro_rules! #{name(ix)} {
+                (
+                    [$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}
+                    {$($__decycle_impl:tt)*} $($__decycle_rest:tt)*
+                ) => {
+                    #{name(ix + 1)}! {
+                        [$($__decycle_impls)*] {$($__decycle_items)*} $($__decycle_rest)*
+                    }
+                };
+            }
+        }
+        macro_rules! #last {
+            ([$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}) => {
+                #[#decycle::decycle(
+                    coinduction, decycle = #decycle
+                    #(if let Some(module_path) = module_path) { , module = #module_path }
+                )]
+                #(#outer_attrs)*
+                #{&module.vis} #{&module.unsafety} #{&module.mod_token} #{&module.ident} {
+                    $($__decycle_items)*
+                    $($__decycle_impls)*
+                }
+            };
+        }
+        #{name(0)}! {
+            [] { #(#inner_attrs)* #(#items)* }
+            #(for (_, im) in &conditional) { {#im} }
+        }
+    }
+}
+
+/// `im` as the solver reads it: `self::X` is `X` (unless a parameter of the impl is named `X`),
+/// and `Self` in its generics and trait arguments is its self type.
+fn normalize(im: &mut ItemImpl) {
+    struct StripSelf(HashSet<String>);
+    impl StripSelf {
+        fn strip(&self, path: &mut Path) {
+            if path.leading_colon.is_none()
+                && path.segments.len() > 1
+                && path.segments[0].ident == "self"
+                && path.segments[0].arguments.is_none()
+                && !self.0.contains(&path.segments[1].ident.to_string())
+            {
+                crate::names::strip_leading_self(path);
+            }
+        }
+    }
+    impl VisitMut for StripSelf {
+        fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+            if tp.qself.is_none() {
+                self.strip(&mut tp.path);
+            }
+            syn::visit_mut::visit_type_path_mut(self, tp);
+        }
+        fn visit_trait_bound_mut(&mut self, tb: &mut TraitBound) {
+            self.strip(&mut tb.path);
+            syn::visit_mut::visit_trait_bound_mut(self, tb);
+        }
+        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+    }
+    struct ReplaceSelf<'a>(&'a Type);
+    impl VisitMut for ReplaceSelf<'_> {
+        fn visit_type_mut(&mut self, ty: &mut Type) {
+            if matches!(ty, Type::Path(TypePath { qself: None, path }) if path.is_ident("Self")) {
+                *ty = self.0.clone();
+            } else {
+                syn::visit_mut::visit_type_mut(self, ty);
+            }
+        }
+        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+    }
+    let params = crate::generics_fmt::type_const_idents(&im.generics)
+        .iter()
+        .map(|i| i.to_string())
+        .collect();
+    let mut strip = StripSelf(params);
+    strip.visit_type_mut(&mut im.self_ty);
+    strip.visit_generics_mut(&mut im.generics);
+    if let Some((_, path, _)) = &mut im.trait_ {
+        strip.visit_path_mut(path);
+        crate::names::strip_leading_self(path);
+    }
+    let self_ty = (*im.self_ty).clone();
+    let mut replace = ReplaceSelf(&self_ty);
+    replace.visit_generics_mut(&mut im.generics);
+    if let Some((_, path, _)) = &mut im.trait_ {
+        replace.visit_path_mut(path);
+    }
+}
+
+/// `im` for the fallback emitted with an error: without its bounds on the traits `working`, except
+/// those on a type parameter of the impl, which its body relies on. On a cycle, each of the bounds
+/// dropped would be an `E0275` of its own. Without them the impls hold, which is all the bodies
+/// need, and the error stays alone.
+fn quiet(im: &ItemImpl, working: &HashSet<Ident>) -> ItemImpl {
+    let mut im = im.clone();
+    let params = crate::names::type_param_idents(&im.generics);
+    if let Some(wc) = &mut im.generics.where_clause {
+        let preds = std::mem::take(&mut wc.predicates);
+        for mut pred in preds {
+            if let WherePredicate::Type(pt) = &mut pred {
+                let on_param = matches!(&pt.bounded_ty, Type::Path(TypePath { qself: None, path })
+                    if path.get_ident().is_some_and(|i| params.contains(i)));
+                if !on_param {
+                    pt.bounds = std::mem::take(&mut pt.bounds)
+                        .into_iter()
+                        .filter(|bound| {
+                            !matches!(bound, TypeParamBound::Trait(TraitBound { path, .. })
+                                if path.segments.last().is_some_and(|seg| working.contains(&seg.ident)))
+                        })
+                        .collect();
+                    if pt.bounds.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            wc.predicates.push(pred);
+        }
+        if wc.predicates.is_empty() {
+            im.generics.where_clause = None;
+        }
+    }
+    im
+}
+
+/// The expansion of `module`. With `dummy`, it installs the fallback that an error emits, which
+/// needs a `#[proc_macro_error]` entry point (the unit tests have none).
+fn process(
+    mut module: ItemMod,
+    module_path: Option<&Path>,
+    decycle: &Path,
+    dummy: bool,
+) -> TokenStream {
+    let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));
+    let path_check = scope.as_ref().map(|scope| scope.path_check());
+    let decycle_crate = decycle.segments.first().map_or_else(
+        || Ident::new("decycle", Span::call_site()),
+        |s| s.ident.clone(),
+    );
+    if let Some((_, items)) = &module.content {
+        let working = marked_names(items, &decycle_crate);
+        if items.iter().any(|item| is_conditional(item, &working)) {
+            return eval_cfg_impls(&module, module_path, decycle, &working);
+        }
+    }
+    let Some((_, contents)) = module.content.as_mut() else {
+        abort!(Span::call_site(), "#[decycle] requires an inline module")
+    };
+    let mut traits = Vec::new();
+    let mut uses = Vec::new();
+    for marked in crate::markers::take_marked(contents, &decycle_crate) {
+        match marked {
+            crate::markers::Marked::Trait(item_trait) => traits.push(item_trait.clone()),
+            crate::markers::Marked::Use(item_use, names) => {
+                item_use.attrs.push(parse_quote!(#[allow(unused_imports)]));
+                uses.extend(names);
+            }
+        }
+    }
+    for item in contents.iter() {
+        if let Item::Mod(item_mod) = item {
+            crate::markers::check_submodule(item_mod, &decycle_crate);
+        }
+    }
+    if traits.is_empty() && uses.is_empty() {
+        abort!(Span::call_site(), crate::NO_DECYCLE_TRAITS_MSG)
+    }
+    let names = announced::AnnounceNames::new(contents);
+    let working: HashSet<Ident> = traits
+        .iter()
+        .map(|t| t.ident.clone())
+        .chain(uses.iter().cloned())
+        .collect();
+    let local_traits: Vec<LocalTrait> = traits
+        .iter()
+        .map(|t| LocalTrait {
+            ident: t.ident.clone(),
+            generics: t.generics.clone(),
+            rules: names.rules(&t.attrs),
+        })
+        .collect();
+
+    let mut impls = Vec::new();
+    let mut others = Vec::new();
+    for item in std::mem::take(contents) {
+        match item {
+            Item::Impl(mut im) if takes_part(&im, &working) => {
+                normalize(&mut im);
+                impls.push(im);
+            }
+            other => others.push(other),
+        }
+    }
+    // The announced types of the module carry their impls, for the modules that use them.
+    for item in others.iter_mut() {
+        let (attrs, ident) = match item {
+            Item::Struct(ItemStruct { attrs, ident, .. })
+            | Item::Enum(ItemEnum { attrs, ident, .. })
+            | Item::Union(ItemUnion { attrs, ident, .. }) => (attrs, ident.clone()),
+            _ => continue,
+        };
+        if !names.is_announced(attrs) {
+            continue;
+        }
+        let own: Vec<ItemImpl> = impls
+            .iter()
+            .filter(|im| crate::names::local_type_head_ident(&im.self_ty).as_ref() == Some(&ident))
+            .map(|im| match &scope {
+                Some(scope) => match scope.qualify_item(&Item::Impl(im.clone())) {
+                    Item::Impl(im) => im,
+                    _ => unreachable!("qualifying keeps the kind of the item"),
+                },
+                None => im.clone(),
+            })
+            .collect();
+        names.add_meta(attrs, &announced::impls_meta(&own));
+    }
+    let others: Vec<Item> = others
+        .iter()
+        .map(|item| match &scope {
+            Some(scope) => scope.qualify_item(item),
+            None => item.clone(),
+        })
+        .collect();
+    let (inner_attrs, outer_attrs): (Vec<_>, Vec<_>) = module
+        .attrs
+        .iter()
+        .partition(|attr| matches!(attr.style, AttrStyle::Inner(_)));
+    let emit = |solved: TokenStream| {
+        quote! {
+            #(#outer_attrs)*
+            #{&module.vis} #{&module.unsafety} #{&module.mod_token} #{&module.ident} {
+                #(#inner_attrs)*
+                #(#others)*
+                #path_check
+                #solved
+            }
+        }
+    };
+    if dummy {
+        proc_macro_error::set_dummy(emit(
+            impls
+                .iter()
+                .map(|im| quiet(im, &working).into_token_stream())
+                .collect(),
+        ));
+    }
+    // Read the rules here, so that an error in them is reported once, by this expansion.
+    let working_traits: Vec<WorkingTrait> = local_traits.iter().map(LocalTrait::working).collect();
+    let solved = if uses.is_empty() {
+        solve::solve(&working_traits, &[], &impls)
+    } else {
+        let state = State {
+            traits: local_traits,
+            impls,
+        };
+        let list: announce::format::ContList = uses
+            .iter()
+            .map(|name| announce::format::Cont::bang(crate::ident_to_path(name)))
+            .chain(std::iter::once(announce::format::Cont::bang(
+                parse_quote!(#decycle::__coinduction),
+            )))
+            .collect();
+        list.invoke(quote!(#state))
+    };
+    emit(solved)
+}
+
+/// `decycle::__coinduction`: the end of the announce chain that a `#[decycle(coinduction)]` module
+/// with `#[decycle] use` items starts. It receives the definitions of what they name, and the
+/// module's state as REST, and emits the module's rewritten impls.
+pub fn callback(input: TokenStream) -> TokenStream {
+    let input: announce::format::Input =
+        syn::parse2(input).unwrap_or_else(|e| abort!(e.span(), "{}", e));
+    let state: State = input
+        .rest_as()
+        .unwrap_or_else(|e| abort!(e.span(), "{}", e));
+    // On an error, the impls without the bounds that could overflow, so that the error stays
+    // alone.
+    let names: HashSet<Ident> = state
+        .traits
+        .iter()
+        .map(|t| t.ident.clone())
+        .chain(
+            input
+                .entries
+                .iter()
+                .filter_map(|entry| entry.key.path().segments.last().map(|s| s.ident.clone())),
+        )
+        .collect();
+    let quieted = state.impls.iter().map(|im| quiet(im, &names));
+    proc_macro_error::set_dummy(quote!(#(#quieted)*));
+    let mut traits: Vec<WorkingTrait> = state.traits.iter().map(LocalTrait::working).collect();
+    let mut types = Vec::new();
+    for entry in input.entries_in_order() {
+        let at = syn::spanned::Spanned::span(&entry.key);
+        let Some(local) = entry.key.path().segments.last().map(|s| s.ident.clone()) else {
+            abort!(at, "decycle: empty path in `#[decycle] use`")
+        };
+        match entry.item() {
+            Ok(Item::Trait(item_trait)) => {
+                let rules = entry
+                    .meta
+                    .iter()
+                    .filter(|meta| rules::is_rules_meta(&meta.path))
+                    .flat_map(|meta| {
+                        rules::parse_rules(meta.args.clone().unwrap_or_default(), &item_trait.generics)
+                    })
+                    .collect();
+                traits.push(WorkingTrait {
+                    local,
+                    original: item_trait.ident,
+                    rules,
+                });
+            }
+            Ok(Item::Struct(_) | Item::Enum(_) | Item::Union(_)) => {
+                let Some(meta) = entry
+                    .meta
+                    .iter()
+                    .find(|meta| rules::ends_with(&meta.path, "impls"))
+                else {
+                    abort!(
+                        at,
+                        "decycle: `{}` is announced without its impls", local;
+                        help = "announce the type in a `#[decycle(coinduction)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`"
+                    )
+                };
+                let impls =
+                    announced::parse_impls_meta(meta.args.clone().unwrap_or_default(), at, &local);
+                types.push((at, AnnouncedType { local, impls }));
+            }
+            _ => abort!(
+                at,
+                "decycle: `#[decycle] use` in a `#[decycle(coinduction)]` module brings in a trait, or a struct, enum or union announced by such a module, and `{}` is neither",
+                local
+            ),
+        }
+    }
+    let types: Vec<AnnouncedType> = {
+        let solver = solve::Solver::new(&traits, &[], &[]);
+        types
+            .into_iter()
+            .map(|(at, ty)| {
+                announced::check_relative(
+                    &ty.local,
+                    &ty.impls,
+                    |path| solver.trait_of(path, false).is_some(),
+                    at,
+                );
+                ty
+            })
+            .collect()
+    };
+    solve::solve(&traits, &types, &state.impls)
+}

@@ -251,7 +251,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`"
     )]
@@ -295,7 +295,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_error = "overflow evaluating the requirement `B: Ev`"
     )]
@@ -343,7 +343,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args {
         use decycle::decycle;
@@ -372,7 +372,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args_structural {
         use decycle::decycle;

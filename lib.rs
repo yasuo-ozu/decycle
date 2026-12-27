@@ -6,6 +6,9 @@
 #[doc(hidden)]
 pub use decycle_macro::__finalize;
 
+#[doc(hidden)]
+pub use decycle_macro::__coinduction;
+
 /// Re-export of the [`announce`](https://docs.rs/announce) crate, which `#[decycle]` on a trait
 /// outside a module uses.
 #[cfg(feature = "announce")]

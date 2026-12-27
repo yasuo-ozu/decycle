@@ -160,6 +160,34 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   taken, so code that uses the module's items gets no follow-on `E0432`. The nodes' impls keep only
   their premises there, so the cycle does not overflow (`E0275`) on top. There is no
   `module = path` form.
+- **New engine: `#[decycle(coinduction)]`, after the [coinduction](https://crates.io/crates/coinduction)
+  crate.** It peels no bound. It builds the graph of what each impl of the module needs, and
+  replaces each bound on a cycle by the bounds that the cycle needs outside itself. It emits only
+  your impls with new `where` clauses: no helper trait, no cast, nothing at run time. So it builds
+  for `no_std`, and accepts `async fn` and return-position `impl Trait`.
+  - A bound on a trait of the module is followed through an impl of the module, a rule of the
+    trait, or an impl of an announced type, and through nothing else. A bound that none of them
+    matches is left as written, and rustc proves it. If it closes a cycle, rustc reports `E0275`.
+    (coinduction reports an error for such a bound instead.)
+  - **Rules** are a `META` element of an announced trait:
+    `#[announce(meta = decycle::rules((Vec<$t:ty>) => { $t: Size }, ...))]`. The pattern is a type
+    with metavariables (`$t:ty` or `$t`, `$l:lifetime`, `$n:expr`), compared with the type as the
+    bound writes it. The predicates may also name the generic parameters of the trait, which take
+    the arguments of the bound. Repetitions (`$(..)*`) are not supported.
+  - **Announced types**: in a `#[decycle(coinduction)]` module, a struct, enum or union with
+    `#[announce]` carries its impls of the module's traits (`decycle::impls(..)`). Another such
+    module, also in another crate, follows the bounds on it after `#[decycle] use path::Type;`.
+    With `module = path`, the impls name the module's own types by `path::X`, so they can name
+    other announced types of the module.
+  - Impls under `#[cfg(..)]` are evaluated first: only the impls that exist take part and are
+    announced.
+  - Errors, each one alone: a type announced without its impls, a relative path in announced
+    impls, a rule that cannot be read, and a bound that grows without end. `coinduction` cannot be
+    combined with `structural`, `recurse_level` or `support_infinite_cycle`, nor written on a
+    trait.
+  - New hidden macro `decycle::__coinduction`: the end of the announce chain that fetches what the
+    `#[decycle] use` items of such a module name.
+- The error for an argument on an inner `#[decycle]` lists `coinduction` among the engine options.
 
 ### Fixed
 

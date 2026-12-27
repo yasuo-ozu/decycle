@@ -817,3 +817,61 @@ fn across_crates() {
     // Node(1) + 3 + [Node(1) + 2] + [Node(1) + 4]
     assert_eq!(node.weight(), 12);
 }
+
+// ----- the items of the impls are left as written ------------------------------------------------
+
+// `async fn` and return-position `impl Trait`, which the other engines reject, are fine: only the
+// `where` clauses change.
+#[decycle::decycle(coinduction)]
+mod items_as_written {
+    #[decycle]
+    pub trait Walk {
+        fn depth(&self) -> u32;
+        fn values(&self) -> impl Iterator<Item = u32>;
+        #[allow(async_fn_in_trait)]
+        async fn total(&self) -> u32;
+    }
+
+    pub struct A(pub Option<Box<B>>);
+    pub struct B(pub u32, pub Option<Box<A>>);
+
+    impl Walk for A
+    where
+        B: Walk,
+    {
+        fn depth(&self) -> u32 {
+            1 + self.0.as_ref().map_or(0, |b| b.depth())
+        }
+        fn values(&self) -> impl Iterator<Item = u32> {
+            self.0.iter().map(|b| b.0)
+        }
+        async fn total(&self) -> u32 {
+            self.0.as_ref().map_or(0, |b| b.0)
+        }
+    }
+
+    impl Walk for B
+    where
+        A: Walk,
+    {
+        fn depth(&self) -> u32 {
+            1 + self.1.as_ref().map_or(0, |a| a.depth())
+        }
+        fn values(&self) -> impl Iterator<Item = u32> {
+            std::iter::once(self.0)
+        }
+        async fn total(&self) -> u32 {
+            self.0
+        }
+    }
+}
+
+#[test]
+fn items_as_written() {
+    use items_as_written::{Walk, A, B};
+    let a = A(Some(Box::new(B(5, Some(Box::new(A(None)))))));
+    assert_eq!(a.depth(), 3);
+    assert_eq!(a.values().collect::<Vec<_>>(), vec![5]);
+    // The future is only built: proving `A: Walk` is what this checks.
+    let _future = a.total();
+}

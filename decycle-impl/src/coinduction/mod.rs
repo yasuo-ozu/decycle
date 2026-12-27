@@ -350,6 +350,9 @@ impl Normalizer {
     }
 }
 
+/// The prefix of the names that [`name_elided`] gives.
+pub(crate) const ELIDED: &str = "__decycle_elided_";
+
 /// `im` with the elided lifetimes of its header named, and declared: `impl Tr for &Foo` is
 /// `impl<'__decycle_elided_0> Tr for &'__decycle_elided_0 Foo`, which is the same impl. A bound of
 /// the impl may then be written elsewhere, where the match gives the lifetime a value.
@@ -357,7 +360,7 @@ pub(crate) fn name_elided(im: &ItemImpl) -> ItemImpl {
     struct Namer(Vec<Lifetime>);
     impl Namer {
         fn fresh(&mut self, span: Span) -> Lifetime {
-            let lifetime = Lifetime::new(&format!("'__decycle_elided_{}", self.0.len()), span);
+            let lifetime = Lifetime::new(&format!("'{}{}", ELIDED, self.0.len()), span);
             self.0.push(lifetime.clone());
             lifetime
         }

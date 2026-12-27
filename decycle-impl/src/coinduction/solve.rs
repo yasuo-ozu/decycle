@@ -611,7 +611,7 @@ impl<'a> Solver<'a> {
 
     /// `im` with its `where` clause rewritten: each bound on a cycle of its graph is replaced by the
     /// bounds that the cycle depends on outside itself. `normalized` is `im` as the solver reads
-    /// it. An impl of a trait that the module does not work on is returned as it is.
+    /// it, with the elided lifetimes of its header named. An impl of a trait that the module does not work on is returned as it is.
     pub(crate) fn rewrite(&self, im: &ItemImpl, normalized: &ItemImpl) -> ItemImpl {
         let Some((None, trait_path, _)) = &normalized.trait_ else {
             return im.clone();
@@ -619,7 +619,7 @@ impl<'a> Solver<'a> {
         if self.trait_of(trait_path, true).is_none() {
             return im.clone();
         }
-        let normalizer = super::Normalizer::of(im);
+        let normalizer = super::Normalizer::of(&super::name_elided(im));
         let receiver = Params::of(normalized);
         let mut graph = Builder::default();
         let root = self.obligation(
@@ -738,6 +738,13 @@ impl<'a> Solver<'a> {
             out.generics.make_where_clause().predicates.extend(sides);
         }
         dedup(&mut out.generics);
+        // A bound that names an elided lifetime of the header needs it named. The impl is the same
+        // (`impl<'a> Tr for &'a Foo` is `impl Tr for &Foo`), which clippy points out.
+        if key(&out.generics.where_clause, false).contains(super::ELIDED) {
+            out = super::name_elided(&out);
+            out.attrs
+                .push(syn::parse_quote!(#[allow(clippy::needless_lifetimes)]));
+        }
         out
     }
 }
@@ -970,10 +977,12 @@ pub(crate) fn solve(
     announced: &[AnnouncedType],
     impls: &[ItemImpl],
 ) -> TokenStream {
-    let named: Vec<ItemImpl> = impls.iter().map(super::name_elided).collect();
-    let normalized: Vec<ItemImpl> = named.iter().map(super::normalized).collect();
+    let normalized: Vec<ItemImpl> = impls
+        .iter()
+        .map(|im| super::normalized(&super::name_elided(im)))
+        .collect();
     let solver = Solver::new(traits, &normalized, announced);
-    let rewritten = named
+    let rewritten = impls
         .iter()
         .zip(&normalized)
         .map(|(im, normalized)| solver.rewrite(im, normalized));

@@ -255,9 +255,10 @@ fn a_dependency_with_a_bound_left_to_rustc_stays() {
     assert_eq!(where_of(&out, "impl Tr for B"), "whereL<A>:Tr");
 }
 
-/// The impl keeps `Self` as written (`&Foo` cannot be written in a `where` clause), and the
-/// elided lifetime of its header is named, so that a bound of it can be written in another impl,
-/// with the lifetime that the match gives it.
+/// The impl keeps `Self` as written (`&Foo` cannot be written in a `where` clause). The elided
+/// lifetime of its header is named for the solver, so that a bound of it can be written in another
+/// impl, with the lifetime that the match gives it. The impl keeps its header, as no bound of it
+/// names the lifetime.
 #[test]
 fn an_elided_lifetime_of_the_header_is_named() {
     let traits = [working("Look", "", parse_quote!())];
@@ -267,10 +268,7 @@ fn an_elided_lifetime_of_the_header_is_named() {
     ];
     let out = solve(&traits, &[], &impls);
     assert_eq!(
-        where_of(
-            &out,
-            "impl<'__decycle_elided_0> Look for &'__decycle_elided_0 Foo"
-        ),
+        where_of(&out, "impl Look for &Foo"),
         "whereSelf:Copy,&'staticFoo:Copy"
     );
     assert_eq!(where_of(&out, "impl Look for Bar"), "where&'staticFoo:Copy");
@@ -303,5 +301,26 @@ fn a_raw_metavariable() {
     assert_eq!(
         squish(&quote!(#{&rules[0].pattern}).to_string()),
         "Vec<__decycle_rule_type>"
+    );
+}
+
+/// When a bound that replaces a cyclic one names an elided lifetime of the header, the header names
+/// it, which is the same impl.
+#[test]
+fn a_bound_that_needs_an_elided_lifetime_names_it() {
+    let traits = [working("Look", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Look for &Foo where Self: Copy, Wrap<Self>: Look { }),
+        parse_quote!(
+            impl<'a> Look for Wrap<&'a Foo> where &'a Foo: Look {}
+        ),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(
+        where_of(
+            &out,
+            "#[allow(clippy::needless_lifetimes)] impl<'__decycle_elided_0> Look for &'__decycle_elided_0 Foo"
+        ),
+        "whereSelf:Copy,&'__decycle_elided_0Foo:Copy"
     );
 }

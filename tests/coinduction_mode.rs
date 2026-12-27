@@ -1103,3 +1103,43 @@ fn elided_self_type() {
     let foo = Foo(Some(Box::new(Bar(Some(&INNER)))));
     assert_eq!((&foo).look(), 3);
 }
+
+#[decycle::decycle(coinduction)]
+mod elided_named {
+    #[decycle]
+    pub trait Look {
+        fn look(&self) -> usize;
+    }
+
+    pub struct Foo(pub usize);
+    pub struct Wrap<T>(pub T);
+
+    // `Wrap<Self>: Look` is on a cycle through the impl below, which needs `Self: Copy`: the
+    // rewritten impl states it with the elided lifetime of its header named.
+    impl Look for &Foo
+    where
+        Self: Copy,
+        Wrap<Self>: Look,
+    {
+        fn look(&self) -> usize {
+            self.0
+        }
+    }
+
+    impl<'a> Look for Wrap<&'a Foo>
+    where
+        &'a Foo: Look,
+    {
+        fn look(&self) -> usize {
+            self.0.look() + 1
+        }
+    }
+}
+
+#[test]
+fn elided_lifetime_named() {
+    use elided_named::{Foo, Look, Wrap};
+    let foo = Foo(4);
+    assert_eq!((&foo).look(), 4);
+    assert_eq!(Wrap(&foo).look(), 5);
+}

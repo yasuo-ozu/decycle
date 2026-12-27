@@ -12,14 +12,15 @@
 //!
 //! ```text
 //! mod ast {
-//!     #[decycle] pub trait Tr { fn f(&self); }
-//!     pub enum Expr { … }   impl crate::ast::Tr for Expr where Vec<Box<Stmt>>: crate::ast::Tr { … }
-//!     pub enum Stmt { … }   impl crate::ast::Tr for Stmt where Expr: crate::ast::Tr, Expr: Clone { … }
+//!     #[decycle] pub trait Tr<A> { fn f(&self); }
+//!     impl<A> crate::ast::Tr<A> for Expr where Vec<Box<Stmt>>: crate::ast::Tr<A> { … }
+//!     impl<B> crate::ast::Tr<B> for Stmt where Expr: crate::ast::Tr<Vec<B>>, Expr: Clone { … }
 //! }
 //! traits: { crate::ast::Tr }
-//! nodes:  (Expr, crate::ast::Tr, []), (Stmt, crate::ast::Tr, [Expr: Clone])
-//! edges:  Expr -> Stmt  Peeled(Vec<Box<Stmt>>)
-//!         Stmt -> Expr  Direct
+//! nodes:  0: impl<A> crate::ast::Tr<A> for Expr, premises []
+//!         1: impl<B> crate::ast::Tr<B> for Stmt, premises [Expr: Clone]
+//! edges:  0 -> 1  Peeled(Vec<Box<Stmt>>), args [A]
+//!         1 -> 0  Direct, args [Vec<B>]
 //! ```
 //!
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to

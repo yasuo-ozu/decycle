@@ -6,13 +6,14 @@
 //! It reads the impl headers, to find each node's impl, but never an impl's own where clause.
 
 use super::items::{node_header, BoundEdge, EdgeKind, Graph, ImplNode, PathKey, TrimSelf};
+use crate::unify::{Apply, Params, Reading, Subst, Value};
 use proc_macro2::Ident;
 use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::visit_mut::VisitMut;
 use syn::{
-    parse_quote, Item, ItemMod, Path, PathArguments, PathSegment, Type, TypePath, WhereClause,
-    WherePredicate,
+    parse_quote, GenericArgument, GenericParam, Item, ItemMod, Path, PathArguments, PathSegment,
+    Type, TypePath, WhereClause, WherePredicate,
 };
 use template_quote::ToTokens;
 
@@ -21,34 +22,50 @@ use template_quote::ToTokens;
 /// - the where clause is replaced by the node's premises and one bound per edge, each bound's
 ///   types that name a node also spelled bare.
 ///
-/// An impl is a node's impl when its trait path equals the node's (as a [`PathKey`]) and the last
-/// segment of its self type is the node's ident. Other items are left as written. An error if two
-/// nodes have the same ident and trait, or if a node's trait is not routed in the module by its
-/// last segment (`#[decycle] trait` or `#[decycle] use`).
+/// An impl is a node's impl when its self type and its trait path equal the node's, as
+/// [`PathKey`]s. Other items are left as written. An error if two nodes have the same self type and
+/// trait, if two node types have the same last segment (they would be spelled alike), or if a
+/// node's trait is not routed in the module by its last segment (`#[decycle] trait` or
+/// `#[decycle] use`).
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
-    let mut by_header: HashMap<(String, PathKey), usize> = HashMap::new();
+    let mut by_header: HashMap<(&PathKey, &PathKey), usize> = HashMap::new();
+    // Each node type spelled bare: its last segment.
+    let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
+    let mut by_name: HashMap<String, &PathKey> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        let key = (node.ident.to_string(), node.trait_path.clone());
-        if by_header.insert(key, i).is_some() {
+        let (ty, trait_path) = (
+            PathKey::from_ref(&node.ty),
+            PathKey::from_ref(&node.trait_path),
+        );
+        if by_header.insert((ty, trait_path), i).is_some() {
             return Err(syn::Error::new(
-                node.ident.span(),
-                format!(
-                    "decycle: the graph has two nodes for `{}` with trait `{}`; \
-                     process_module_with_graph names a node's type by its last segment, so these \
-                     must differ",
-                    node.ident, node.trait_path
-                ),
+                node.ty.span(),
+                format!("decycle: the graph has two nodes for `{ty}` with trait `{trait_path}`"),
             ));
         }
+        let ident = last_ident(&node.ty);
+        if let Some(other) = by_name.insert(ident.to_string(), ty) {
+            if other != ty {
+                return Err(syn::Error::new(
+                    node.ty.span(),
+                    format!(
+                        "decycle: the graph has two node types named `{ident}`, `{other}` and \
+                         `{ty}`; process_module_with_graph spells a node's type by its last \
+                         segment, so these must differ"
+                    ),
+                ));
+            }
+        }
+        bare_types.insert(ty.clone(), ident.clone());
     }
 
     let routed: HashSet<Ident> = super::module_routes(&module, decycle)
         .map(|(_, routed)| routed)
         .unwrap_or_default();
     for node in &nodes {
-        let path: &Path = node.trait_path.as_ref();
+        let path = &node.trait_path;
         if !path
             .segments
             .last()
@@ -63,7 +80,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
                 format!(
                     "decycle: the trait `{}` of the graph is not routed in this module by its last \
                      segment; add `#[decycle] use {};` (or mark the module's trait `#[decycle]`)",
-                    node.trait_path,
+                    PathKey::from_ref(path),
                     bare.to_token_stream()
                 ),
             ));
@@ -74,20 +91,18 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         return Ok(module);
     };
 
-    // Each node's impl, by header only, and the full path of its self type.
+    // Each node's impl, by header only.
     let mut matched: Vec<(usize, usize)> = Vec::new();
-    let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     for (k, item) in items.iter().enumerate() {
         let Item::Impl(im) = item else { continue };
         let Some((trait_path, self_path)) = node_header(im) else {
             continue;
         };
-        let Some(ident) = self_path.segments.last().map(|s| s.ident.to_string()) else {
-            continue;
-        };
-        let self_key = PathKey::new(self_path);
-        if let Some(&n) = by_header.get(&(ident, PathKey::new(trait_path))) {
-            bare_types.insert(self_key.clone(), nodes[n].ident.clone());
+        let key = (
+            PathKey::from_ref(&self_path),
+            PathKey::from_ref(&trait_path),
+        );
+        if let Some(&n) = by_header.get(&key) {
             matched.push((k, n));
         }
     }
@@ -99,11 +114,11 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         TrimSelf.visit_generics_mut(&mut im.generics);
         let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
         TrimSelf.visit_path_mut(trait_path);
-        *trait_path = bare(trait_path, None);
+        *trait_path = bare(trait_path);
         let (_, self_path) = node_header(im).expect("matched only node headers");
         *im.self_ty = Type::Path(TypePath {
             qself: None,
-            path: bare(&self_path, None),
+            path: bare(&self_path),
         });
 
         let mut predicates: Vec<WherePredicate> = Vec::new();
@@ -111,7 +126,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         let edge_bounds = edges
             .iter()
             .filter(|(from, _, _)| *from == n)
-            .map(|(_, to, edge)| edge_bound(&nodes[*to], edge, &bare_types));
+            .filter_map(|(_, to, edge)| edge_bound(&nodes[n], &nodes[*to], edge, &bare_types));
         for pred in nodes[n].premises.iter().cloned().chain(edge_bounds) {
             if seen.insert(pred.to_token_stream().to_string()) {
                 predicates.push(pred);
@@ -125,40 +140,81 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     Ok(module)
 }
 
-/// The bound `edge` stands for, toward `target`, with node types spelled bare.
+/// The bound `edge` of `source` stands for: `target`'s self type (or the peeled type) and trait,
+/// with the edge's arguments for `target`'s generic parameters, and node types spelled bare.
+/// `None` if an argument cannot be put in (not for an edge `analyze_items` made).
 fn edge_bound(
+    source: &ImplNode,
     target: &ImplNode,
     edge: &BoundEdge,
     bare_types: &HashMap<PathKey, Ident>,
-) -> WherePredicate {
+) -> Option<WherePredicate> {
+    let vars = Params::of_params(&target.generics);
+    let receiver = Params::of_params(&source.generics);
+    let subst: Subst = target
+        .generics
+        .iter()
+        .zip(&edge.args)
+        .map(|(param, arg)| {
+            let name = match param {
+                GenericParam::Lifetime(l) => l.lifetime.to_string(),
+                GenericParam::Type(t) => t.ident.to_string(),
+                GenericParam::Const(c) => c.ident.to_string(),
+            };
+            let value = match arg {
+                GenericArgument::Lifetime(l) => Value::Lifetime(l.clone()),
+                GenericArgument::Const(e) => Value::Const(e.clone()),
+                GenericArgument::Type(t) => Value::Type(t.clone()),
+                _ => return None,
+            };
+            Some((name, value))
+        })
+        .collect::<Option<_>>()?;
+    let mut apply = Apply::new(&subst, &vars, &receiver, Reading::Premises);
+    let mut trait_path = target.trait_path.clone();
+    apply.visit_path_mut(&mut trait_path);
     let mut bounded = match &edge.kind {
-        EdgeKind::Direct(args) => Type::Path(TypePath {
-            qself: None,
-            path: Path::from(PathSegment {
-                ident: target.ident.clone(),
-                arguments: args.clone(),
-            }),
-        }),
+        EdgeKind::Direct => {
+            let mut ty = target.ty.clone();
+            apply.visit_path_mut(&mut ty);
+            Type::Path(TypePath {
+                qself: None,
+                path: ty,
+            })
+        }
         EdgeKind::Peeled(path) => Type::Path(TypePath {
             qself: None,
             path: path.clone(),
         }),
     };
+    if apply.failed {
+        return None;
+    }
     BareTypes(bare_types).visit_type_mut(&mut bounded);
-    let trait_path = bare(target.trait_path.as_ref(), Some(&edge.trait_args));
-    parse_quote!(#bounded: #trait_path)
+    let trait_path = bare(&trait_path);
+    Some(parse_quote!(#bounded: #trait_path))
 }
 
-/// `path`'s last segment alone, with `args` or else its own arguments.
-fn bare(path: &Path, args: Option<&PathArguments>) -> Path {
-    let last = path.segments.last().expect("a parsed path has a segment");
-    Path::from(PathSegment {
-        ident: last.ident.clone(),
-        arguments: args.unwrap_or(&last.arguments).clone(),
-    })
+/// The ident of `path`'s last segment. A parsed path always has one.
+fn last_ident(path: &Path) -> &Ident {
+    &path
+        .segments
+        .last()
+        .expect("a parsed path has a segment")
+        .ident
 }
 
-/// Spells each path type that names a node's self type (by [`PathKey`]) by the node's ident,
+/// `path`'s last segment alone, with its arguments.
+fn bare(path: &Path) -> Path {
+    Path::from(
+        path.segments
+            .last()
+            .expect("a parsed path has a segment")
+            .clone(),
+    )
+}
+
+/// Spells each path type that names a node's self type (by [`PathKey`]) by its last segment,
 /// arguments kept.
 struct BareTypes<'a>(&'a HashMap<PathKey, Ident>);
 

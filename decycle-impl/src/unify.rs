@@ -56,8 +56,13 @@ pub(crate) struct Params {
 
 impl Params {
     pub(crate) fn of(im: &ItemImpl) -> Self {
+        Self::of_params(&im.generics.params)
+    }
+
+    /// The parameters among `params`.
+    pub(crate) fn of_params<'p>(params: impl IntoIterator<Item = &'p GenericParam>) -> Self {
         let mut p = Params::none();
-        for param in &im.generics.params {
+        for param in params {
             match param {
                 GenericParam::Type(t) => {
                     p.names.insert(t.ident.to_string());

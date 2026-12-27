@@ -10,11 +10,14 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
   `api` feature). `analyze_items(items, &traits)` takes impls and a set of trait paths, and
   returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is re-exported to read it):
-  - an `ImplNode` for each impl of a listed trait, one per (self type, trait): the self type's last
-    segment, the trait path, and the impl's where predicates that are not part of the cycle;
-  - a `BoundEdge` for each where bound that reaches another node: `Direct` with the type's arguments
-    (`Stmt<S>: Parse<A>`), or `Peeled` with the whole bounded type (`Vec<Box<Stmt<S>>>: Parse<A>`),
-    and the bound's trait arguments. The edge's trait is the target node's trait.
+  - an `ImplNode` for each impl of a listed trait, one per (self type, trait): the impl's header
+    (its generic parameters, self type and trait, as written) and its where predicates that are not
+    part of the cycle;
+  - a `BoundEdge` for each where bound that reaches another node: `Direct` (`Stmt<S>: Parse<A>`)
+    or `Peeled` with the whole bounded type (`Vec<Box<Stmt<S>>>: Parse<A>`), and one argument for
+    each of the target's generic parameters: `Stmt<S>: Parse<Vec<A>>`, toward
+    `impl<S2, A2> Parse<A2> for Stmt<S2>`, gives `[S, Vec<A>]`. A bound reaches a node only when
+    the node's header matches it. The edge's trait is the target node's trait.
 
   Paths are compared as `PathKey`s: by segment names, without generic arguments. A leading
   `self::` is trimmed from the items and the listed traits first. `PathKey` is
@@ -22,13 +25,16 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a
   type that implements two listed traits is two nodes: a cycle needs the same pairs to come back.
   Bounds on `Self` or a type parameter, under `for<..>`, or on a type that is not a path
-  (`(A, Stmt): Tr`) are always premises.
+  (`(A, Stmt): Tr`) are always premises, and an impl for one of its own type parameters
+  (`impl<T> Tr for T`) is no node.
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
-  every trait by its full path. Each impl of a node, found by its header, gets its trait and self
-  type spelled bare, and its where clause replaced by the node's premises and one bound per edge;
-  its own where clause is not read. Then the plain engine runs. Limits: a node's type must be
-  nameable in the module by its last segment, and a node's trait must be routed there by its last
+  every trait by its full path. Each impl of a node, found by its self type and trait, gets its trait and self
+  type spelled bare, and its where clause replaced by the node's premises and one bound per edge
+  (the target's self type and trait, with the edge's arguments put in); its own where clause is
+  not read. Then the plain engine runs. Limits: a node's type must be
+  nameable in the module by its last segment (two node types with one last segment are a compile
+  error), and a node's trait must be routed there by its last
   segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a compile error that says
   so). Premises are copied as written. Two impls with the same self type and trait share one
   node. There is no `module = path` form.

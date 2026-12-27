@@ -138,5 +138,11 @@ fn two_nodes_with_one_name_are_an_error() {
     };
     let out = expanded(&m.clone(), m, &[parse_quote!(Tr)]);
     assert!(out.contains("compile_error"), "{out}");
-    assert!(out.contains("two nodes for `Stmt`"), "{out}");
+    assert!(
+        out.contains(
+            "decycle: the graph has two node types named `Stmt`, `Stmt` and `crate :: other :: \
+             Stmt`"
+        ),
+        "{out}"
+    );
 }

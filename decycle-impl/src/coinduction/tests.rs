@@ -236,3 +236,19 @@ fn rules_read_their_metavariables() {
     assert_eq!(rules[1].preds.len(), 0);
     assert_eq!(rules[1].sides.len(), 1);
 }
+
+/// A dependency that an impl without bounds proves is left out (`u8: Tr`), but not one whose impl
+/// left a bound to rustc (`T::E: Tr` with `T = A`, which cannot be written).
+#[test]
+fn a_dependency_with_a_bound_left_to_rustc_stays() {
+    let traits = [working("Tr", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for A where B: Tr, L<A>: Tr, u8: Tr { }),
+        parse_quote!(impl Tr for B where A: Tr { }),
+        parse_quote!(impl<T> Tr for L<T> where T::E: Tr { }),
+        parse_quote!(impl Tr for u8 { }),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(where_of(&out, "impl Tr for A"), "whereL<A>:Tr,u8:Tr");
+    assert_eq!(where_of(&out, "impl Tr for B"), "whereL<A>:Tr");
+}

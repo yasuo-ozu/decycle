@@ -243,6 +243,15 @@ struct Candidate {
     by_module: bool,
 }
 
+/// What proves an obligation: the obligations it needs, and the lifetime bounds beside them.
+struct Proof {
+    children: Vec<Obligation>,
+    sides: Vec<WherePredicate>,
+    /// No predicate was left out: a bound on an associated type that cannot be written, which rustc
+    /// checks where the impl is used.
+    complete: bool,
+}
+
 /// The traits, impls and announced types of a module, to solve its impls with.
 pub(crate) struct Solver<'a> {
     traits: &'a [WorkingTrait],
@@ -282,7 +291,7 @@ struct Node {
     ob: Obligation,
     /// The lifetime bounds of what proved it, which a rewritten impl keeps.
     sides: Vec<WherePredicate>,
-    /// An impl or a rule matched it.
+    /// An impl or a rule matched it, and none of their predicates was left out.
     matched: bool,
 }
 
@@ -434,11 +443,7 @@ impl<'a> Solver<'a> {
     /// The obligations that prove `ob`, and the lifetime bounds beside them: the predicates of the
     /// first impl of the module, rule of the trait, or impl of the announced type, in this order,
     /// that matches it. `None` when nothing does.
-    fn expand(
-        &self,
-        ob: &Obligation,
-        receiver: &Params,
-    ) -> Option<(Vec<Obligation>, Vec<WherePredicate>)> {
+    fn expand(&self, ob: &Obligation, receiver: &Params) -> Option<Proof> {
         let ix = ob.working?;
         for c in self.module.iter().filter(|c| c.trait_ix == ix) {
             if let Some(found) = self.instantiate(c, &c.self_ty, ob, receiver) {
@@ -489,7 +494,7 @@ impl<'a> Solver<'a> {
         self_ty: &Type,
         ob: &Obligation,
         receiver: &Params,
-    ) -> Option<(Vec<Obligation>, Vec<WherePredicate>)> {
+    ) -> Option<Proof> {
         self.substitute(
             &c.params,
             self_ty,
@@ -516,7 +521,7 @@ impl<'a> Solver<'a> {
         by_module: bool,
         ob: &Obligation,
         receiver: &Params,
-    ) -> Option<(Vec<Obligation>, Vec<WherePredicate>)> {
+    ) -> Option<Proof> {
         let mut matcher = Matcher::new(params, receiver, Reading::Premises);
         if !(matcher.ty(self_ty, &ob.pred.ty)
             && matcher.args(trait_args, &last_args(&ob.pred.path)))
@@ -525,6 +530,7 @@ impl<'a> Solver<'a> {
         }
         let subst = matcher.subst;
         let mut children = Vec::new();
+        let mut complete = true;
         for original in preds {
             let mut pred = original.clone();
             let mut apply = Apply::new(&subst, params, receiver, Reading::Premises);
@@ -535,6 +541,7 @@ impl<'a> Solver<'a> {
                 // any bound on an associated type it is left to rustc, which checks it where the
                 // impl is used.
                 if is_projection(&original.ty, params) {
+                    complete = false;
                     continue;
                 }
                 return None;
@@ -550,7 +557,11 @@ impl<'a> Solver<'a> {
                 out_sides.push(side);
             }
         }
-        Some((children, out_sides))
+        Some(Proof {
+            children,
+            sides: out_sides,
+            complete,
+        })
     }
 
     /// Abort when `ob` (node `ix`) is a bound that comes back on a type that grows each time.
@@ -621,10 +632,10 @@ impl<'a> Solver<'a> {
                 continue;
             }
             self.check_growth(&graph, ix);
-            if let Some((children, sides)) = self.expand(&ob, &receiver) {
-                graph.nodes[ix].sides = sides;
-                graph.nodes[ix].matched = true;
-                for child in children {
+            if let Some(proof) = self.expand(&ob, &receiver) {
+                graph.nodes[ix].sides = proof.sides;
+                graph.nodes[ix].matched = proof.complete;
+                for child in proof.children {
                     let (cix, new) = graph.insert(child);
                     graph.edge(ix, cix);
                     if new {

@@ -400,3 +400,44 @@ fn announced_impls_name_a_renamed_trait_by_its_own_name() {
         "{squished}"
     );
 }
+
+/// `Self` in an announced impl is the type as the bound names it.
+#[test]
+fn self_in_an_announced_impl_is_the_type_of_the_bound() {
+    let traits = [working("Pd", "", parse_quote!())];
+    let announced = [AnnouncedType {
+        local: parse_quote!(Data),
+        impls: vec![parse_quote!(
+            impl<T> Pd for crate::types::Data<T>
+            where
+                Self: Clone,
+                T: Pd,
+            {
+            }
+        )],
+    }];
+    let impls: Vec<ItemImpl> = vec![parse_quote!(impl Pd for A where Data<A>: Pd {})];
+    let out = solve(&traits, &announced, &impls);
+    assert_eq!(where_of(&out, "impl Pd for A"), "whereData<A>:Clone");
+}
+
+/// The impls of an announced type are announced with `Self` as written.
+#[test]
+fn announced_impls_keep_self() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Pd { fn p(&self); }
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(T);
+            impl<T> Pd for Data<T> where Self: Clone, T: Pd { fn p(&self) {} }
+        }
+    });
+    let squished = squish(&out);
+    assert!(
+        squished.contains(&squish(
+            &quote!(meta = decycle::impls("1", impl<T> Pd for Data<T> where Self: Clone, T: Pd {}))
+                .to_string()
+        )),
+        "{squished}"
+    );
+}

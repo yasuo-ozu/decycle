@@ -184,7 +184,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     module, also in another crate, follows the bounds on it after `#[decycle] use path::Type;`.
     With `module = path`, the impls name the module's own types by `path::X`, so they can name
     other announced types of the module. A trait that the module renames in its `#[decycle] use`
-    is announced by its own name.
+    is announced by its own name. `Self` in their bounds is announced as it is, and the module
+    reading them puts in the type as its bound names it.
   - Impls under `#[cfg(..)]` are evaluated first: only the impls that exist take part and are
     announced.
   - Errors, each one alone: a type announced without its impls, a relative path in announced

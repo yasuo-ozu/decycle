@@ -357,7 +357,7 @@ impl VisitMut for StripSelf<'_> {
 }
 
 /// The type `Self` as `self.0`. `Self::Assoc` is left as written.
-struct ReplaceSelf<'a>(&'a Type);
+pub(crate) struct ReplaceSelf<'a>(pub(crate) &'a Type);
 
 impl VisitMut for ReplaceSelf<'_> {
     fn visit_type_mut(&mut self, ty: &mut Type) {
@@ -481,6 +481,21 @@ pub(crate) fn normalized(im: &ItemImpl) -> ItemImpl {
     im
 }
 
+/// `im` as it is announced for the modules reading it: `self::X` is `X`, as in [`normalized`],
+/// but `Self` is kept. The self type is named in another way where the impl is read, and the
+/// module reading it puts in the type as its bound names it.
+fn announced_form(im: &ItemImpl) -> ItemImpl {
+    let normalizer = Normalizer::of(im);
+    let mut im = im.clone();
+    *im.self_ty = normalizer.self_ty.clone();
+    StripSelf(&normalizer.params).visit_generics_mut(&mut im.generics);
+    if let Some((_, path, _)) = &mut im.trait_ {
+        StripSelf(&normalizer.params).visit_path_mut(path);
+        crate::names::strip_leading_self(path);
+    }
+    im
+}
+
 /// `im` for the fallback emitted with an error: without its bounds on the traits `working`, except
 /// those on a type parameter of the impl, which its body relies on. On a cycle, each of the bounds
 /// dropped would be an `E0275` of its own. Without them the impls hold, which is all the bodies
@@ -599,13 +614,12 @@ fn process(
         if !names.is_announced(attrs) {
             continue;
         }
-        // As the solver reads them: `Self` means another type, or none, in the modules reading
-        // them. A trait that a `#[decycle] use` renames is named by its own name, by which the
-        // modules reading the impls know it.
+        // A trait that a `#[decycle] use` renames is named by its own name, by which the modules
+        // reading the impls know it.
         let own: Vec<ItemImpl> = impls
             .iter()
             .map(|im| {
-                let mut im = normalized(&name_elided(im));
+                let mut im = announced_form(&name_elided(im));
                 Unalias(&aliases).visit_item_impl_mut(&mut im);
                 im
             })

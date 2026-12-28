@@ -696,7 +696,8 @@ parameters taken from the bound. This works across crates.
   that reads them, so it is an error there. Write such names by their absolute paths
   (`::core::fmt::Debug`), or give the announcing module `module = path`: it then writes its own
   types and traits as `path::X`. Parameters, primitive types, and the types and traits of the
-  prelude (`Box`, `Vec`, `Clone`, ..) are fine.
+  prelude (`Box`, `Vec`, `Clone`, ..) are fine. So is `Self`: the module reading the impls puts in
+  the type as its bound names it.
 - Bring in every announced type that the cycle goes through. A bound on an announced type that the
   module does not `#[decycle] use` is left as written.
 - The impls name each trait by the name its `#[decycle] use` path ends in, before any `as`
@@ -724,7 +725,8 @@ Limits:
   pick another impl, as with `impl<T: Marker> Tr for T` before `impl Tr for Wrap`.
 - A bound on `T::E` in an impl that a cycle goes through cannot be written once `T` is a concrete
   type (`Leaf::E` is ambiguous). It is not carried to the other impls of the cycle, so one that
-  needs it fails with `E0277`. Write it as `<T as Trait>::E`.
+  needs it fails with `E0277`. Write it as `<T as Trait>::E`. A bound on `Self::E` is not carried
+  either.
 - Traits are compared by their names. A trait of another crate with the name of a trait of the
   module is taken for it, in the rules and in the impls of announced types. And a trait that the
   announcing module brings in by a name that is neither its definition's name nor the reading

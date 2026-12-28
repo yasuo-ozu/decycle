@@ -682,9 +682,13 @@ impl<'a> Solver<'a> {
         ob: &Obligation,
         receiver: &Params,
     ) -> Option<Proof> {
+        // `Self` is the type of the head, as the bound names it. Only an announced impl has it.
+        let mut replace_self = super::ReplaceSelf(self_ty);
+        let mut trait_args = trait_args.clone();
+        replace_self.visit_path_arguments_mut(&mut trait_args);
         let mut matcher = Matcher::new(params, receiver, Reading::Premises);
         if !(matcher.ty(self_ty, &ob.pred.ty)
-            && matcher.args(trait_args, &last_args(&ob.pred.path)))
+            && matcher.args(&trait_args, &last_args(&ob.pred.path)))
         {
             return None;
         }
@@ -693,6 +697,15 @@ impl<'a> Solver<'a> {
         let mut complete = true;
         for original in preds {
             let mut pred = original.clone();
+            replace_self.visit_type_mut(&mut pred.ty);
+            replace_self.visit_path_mut(&mut pred.path);
+            if mentions_self(&pred.ty) || mentions_self(&pred.path) {
+                // `Self::E` is the impl's own: in another impl `Self` is another type, and
+                // which trait `E` comes from is not known. Like a bound on `T::E` it is left to
+                // rustc, which checks it where the impl is used.
+                complete = false;
+                continue;
+            }
             let mut apply = Apply::new(&subst, params, receiver, Reading::Premises);
             apply.visit_type_mut(&mut pred.ty);
             apply.visit_path_mut(&mut pred.path);
@@ -711,9 +724,10 @@ impl<'a> Solver<'a> {
         let mut out_sides = Vec::new();
         for side in sides {
             let mut side = side.clone();
+            replace_self.visit_where_predicate_mut(&mut side);
             let mut apply = Apply::new(&subst, params, receiver, Reading::Premises);
             apply.visit_where_predicate_mut(&mut side);
-            if !apply.failed {
+            if !apply.failed && !mentions_self(&side) {
                 out_sides.push(side);
             }
         }
@@ -929,6 +943,18 @@ fn respell(self_ty: &Type, path: &Path) -> Option<Type> {
     let mut path = path.clone();
     path.segments.last_mut()?.arguments = own.segments.last()?.arguments.clone();
     Some(Type::Path(TypePath { qself: None, path }))
+}
+
+/// Whether `tokens` name `Self` (as in `Self::E`, which is left once `Self` the type is replaced).
+fn mentions_self(tokens: &impl ToTokens) -> bool {
+    fn walk(tokens: TokenStream) -> bool {
+        tokens.into_iter().any(|tt| match tt {
+            TokenTree::Ident(ident) => ident == "Self",
+            TokenTree::Group(group) => walk(group.stream()),
+            _ => false,
+        })
+    }
+    walk(tokens.to_token_stream())
 }
 
 /// Whether the trait of `path` has an associated-item constraint (`Tr<Out = X>`).

@@ -1156,6 +1156,59 @@ fn announcer_renames_the_trait() {
     assert_eq!(node.count(), 4);
 }
 
+// ----- `Self` in the bounds of an announced impl ---------------------------------------------------
+
+#[decycle::decycle(full_resolve)]
+pub mod self_announcer {
+    #[decycle]
+    use super::Size;
+
+    #[derive(Clone)]
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Data<T>(pub ::std::vec::Vec<T>);
+
+    // `Self` is announced as it is: the module reading the impl puts in the type as its bound
+    // names it.
+    impl<T> Size for Data<T>
+    where
+        Self: Clone,
+        Vec<T>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[decycle::decycle(full_resolve)]
+mod self_announcer_user {
+    #[decycle]
+    use super::self_announcer::Data;
+    #[decycle]
+    use super::Size;
+
+    #[derive(Clone)]
+    pub struct Node(pub Data<Node>);
+
+    impl Size for Node
+    where
+        Data<Node>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[test]
+fn self_in_announced_impl() {
+    use self_announcer::Data;
+    use self_announcer_user::Node;
+    let node = Node(Data(vec![Node(Data(vec![]))]));
+    // Node(1) + Data(1) + Node(1) + Data(1)
+    assert_eq!(node.size(), 4);
+}
+
 // ----- a self type with an elided lifetime ---------------------------------------------------------
 
 #[decycle::decycle(full_resolve)]

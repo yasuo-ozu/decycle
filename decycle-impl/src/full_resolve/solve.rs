@@ -4,8 +4,10 @@
 //! the impl's own head (`Expr: Eval`). Its edges go to the bounds of the impl. A bound on a trait
 //! of the module is followed through what implements it: an impl of the module, an impl that an
 //! announced type carries, or a rule of the trait. The predicates of that impl or rule, with its
-//! parameters replaced as the match gives them, are the bound's own edges. A bound that nothing
-//! matches is a leaf. So is a bound on another trait, on an associated type, or under `for<..>`.
+//! parameters replaced as the match gives them, are the bound's own edges. A type parameter of an
+//! impl that is not `?Sized`, and a type metavariable of a rule without `$t: ?Sized`, has the
+//! implicit premise `T: Sized`, which is one of these edges too. A bound that nothing matches is a
+//! leaf. So is a bound on another trait, on an associated type, or under `for<..>`.
 //!
 //! The bounds on a cycle of this graph are what rustc cannot prove (`E0275`). Each of them, where
 //! the impl writes it, is replaced by the bounds that the cycle depends on outside itself: the
@@ -169,6 +171,138 @@ fn ident_type(ident: &Ident) -> Type {
     })
 }
 
+/// Whether `bound` is `?Sized`.
+fn is_maybe_sized(bound: &TypeParamBound) -> bool {
+    matches!(bound, TypeParamBound::Trait(TraitBound { modifier: TraitBoundModifier::Maybe(_), path, .. })
+        if path.segments.last().is_some_and(|seg| seg.ident == "Sized"))
+}
+
+/// The names of the type parameters of `generics` that are bounded `?Sized`, inline or in the
+/// `where` clause.
+pub(crate) fn maybe_sized_params(generics: &Generics) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for param in &generics.params {
+        if let GenericParam::Type(tp) = param {
+            if tp.bounds.iter().any(is_maybe_sized) {
+                out.insert(tp.ident.to_string());
+            }
+        }
+    }
+    out.extend(maybe_sized_types(crate::names::where_predicates(generics)));
+    out
+}
+
+/// The names of the bare types that `preds` bound `?Sized` (`T: ?Sized`).
+pub(crate) fn maybe_sized_types<'a>(
+    preds: impl IntoIterator<Item = &'a WherePredicate>,
+) -> HashSet<String> {
+    preds
+        .into_iter()
+        .filter_map(|pred| match pred {
+            WherePredicate::Type(pt)
+                if pt.lifetimes.is_none() && pt.bounds.iter().any(is_maybe_sized) =>
+            {
+                match strip_parens(&pt.bounded_ty) {
+                    Type::Path(TypePath { qself: None, path }) => {
+                        path.get_ident().map(|i| i.unraw().to_string())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `ty: ::core::marker::Sized`: the premise that a type parameter has unless it is `?Sized`.
+pub(crate) fn sized_pred(ty: Type) -> TraitPred {
+    TraitPred {
+        binder: None,
+        bound_binder: None,
+        ty,
+        path: syn::parse_quote!(::core::marker::Sized),
+    }
+}
+
+/// The implicit `T: Sized` of each type parameter of `generics` that is not `?Sized`.
+fn implicit_sized(generics: &Generics) -> Vec<TraitPred> {
+    let maybe = maybe_sized_params(generics);
+    generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(tp) if !maybe.contains(&tp.ident.to_string()) => {
+                Some(sized_pred(ident_type(&tp.ident)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `pred` is `X: Sized`, by the name of the trait.
+fn is_sized_pred(pred: &TraitPred) -> bool {
+    pred.binder.is_none()
+        && pred.bound_binder.is_none()
+        && pred
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "Sized" && seg.arguments.is_none())
+}
+
+/// Whether `ty` is sized whatever its parameters are: a reference, a pointer, a fn pointer, an
+/// array, `!`, a tuple whose last element is (the others must be), a primitive type other than
+/// `str`, a pointer or container of the standard library (`Box`, `Vec`, `Option`, `Result`,
+/// `String`, `PhantomData`, `Rc`, `Arc`, by the name of the last segment), one of
+/// `sized_params` (the type parameters of the impl that are not `?Sized`), or a type of the module
+/// named in `sized_types` (with any arguments).
+pub(crate) fn known_sized(
+    ty: &Type,
+    sized_params: &HashSet<String>,
+    sized_types: &HashSet<String>,
+) -> bool {
+    const PRIMITIVES: &[&str] = &[
+        "bool", "char", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+        "i128", "isize", "f32", "f64",
+    ];
+    const STD: &[&str] = &[
+        "Box",
+        "Vec",
+        "Option",
+        "Result",
+        "String",
+        "PhantomData",
+        "Rc",
+        "Arc",
+    ];
+    match strip_parens(ty) {
+        Type::Reference(_) | Type::Ptr(_) | Type::BareFn(_) | Type::Array(_) | Type::Never(_) => {
+            true
+        }
+        Type::Tuple(tuple) => tuple
+            .elems
+            .last()
+            .map_or(true, |last| known_sized(last, sized_params, sized_types)),
+        Type::Path(TypePath { qself: None, path }) => {
+            if let Some(ident) = path.get_ident() {
+                let name = ident.unraw().to_string();
+                if sized_params.contains(&name) || PRIMITIVES.contains(&name.as_str()) {
+                    return true;
+                }
+            }
+            if let Some(ident) = crate::names::bare_ident(path) {
+                if sized_types.contains(&ident.unraw().to_string()) {
+                    return true;
+                }
+            }
+            path.segments
+                .last()
+                .is_some_and(|seg| STD.iter().any(|n| seg.ident == n))
+        }
+        _ => false,
+    }
+}
+
 // ----- keys --------------------------------------------------------------------------------------
 
 /// The text of `tokens`, to compare by: the spacing, the spans and the invisible groups that macro
@@ -255,6 +389,8 @@ struct Proof {
 /// The traits, impls and announced types of a module, to solve its impls with.
 pub(crate) struct Solver<'a> {
     traits: &'a [WorkingTrait],
+    /// The types of the module that are sized whatever their arguments are.
+    sized_types: &'a HashSet<String>,
     module: Vec<Candidate>,
     announced: Vec<Announced<'a>>,
 }
@@ -326,9 +462,11 @@ impl<'a> Solver<'a> {
         traits: &'a [WorkingTrait],
         impls: &[ItemImpl],
         announced: &'a [AnnouncedType],
+        sized_types: &'a HashSet<String>,
     ) -> Self {
         let mut solver = Solver {
             traits,
+            sized_types,
             module: Vec::new(),
             announced: Vec::new(),
         };
@@ -367,7 +505,8 @@ impl<'a> Solver<'a> {
             return None;
         }
         let trait_ix = self.trait_of(path, by_module)?;
-        let (preds, sides) = split_predicates(&generics_predicates(&im.generics));
+        let (mut preds, sides) = split_predicates(&generics_predicates(&im.generics));
+        preds.extend(implicit_sized(&im.generics));
         Some(Candidate {
             trait_ix,
             self_ty: (*im.self_ty).clone(),
@@ -667,15 +806,44 @@ impl<'a> Solver<'a> {
             }
         }
 
-        // The cycles, and what each one depends on outside itself. An obligation that an impl or
-        // a rule without bounds proves holds anyway, and is left out.
+        // The cycles, and what each one depends on outside itself. An obligation that holds anyway
+        // is left out: `X: Sized` for a type that is sized whatever the parameters are, and one
+        // that an impl or a rule proves with only such obligations.
         let n = graph.nodes.len();
-        let mut has_edges = vec![false; n];
-        for &(a, _) in &graph.edges {
-            has_edges[a] = true;
+        let maybe_sized = maybe_sized_params(&normalized.generics);
+        let sized_params: HashSet<String> = receiver
+            .names
+            .iter()
+            .filter(|name| !receiver.consts.contains(*name) && !maybe_sized.contains(*name))
+            .cloned()
+            .collect();
+        let mut children = vec![Vec::new(); n];
+        for &(a, b) in &graph.edges {
+            children[a].push(b);
         }
-        let unconditional =
-            |m: usize| graph.nodes[m].matched && !has_edges[m] && graph.nodes[m].sides.is_empty();
+        let mut holds = vec![false; n];
+        loop {
+            let mut changed = false;
+            for m in 0..n {
+                let node = &graph.nodes[m];
+                let now = !holds[m]
+                    && if node.ob.working.is_none() && is_sized_pred(&node.ob.pred) {
+                        known_sized(&node.ob.pred.ty, &sized_params, self.sized_types)
+                    } else {
+                        node.matched
+                            && node.sides.is_empty()
+                            && children[m].iter().all(|&c| holds[c])
+                    };
+                if now {
+                    holds[m] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let unconditional = |m: usize| holds[m];
         let mut composed = VecGraph::default();
         composed.scope_mut(|mut ctx| {
             let index: Vec<_> = (0..n)
@@ -970,18 +1138,70 @@ fn dedup(generics: &mut Generics) {
     }
 }
 
+/// The structs, enums and unions of `items` that are sized whatever their arguments are: an enum or
+/// a union; a struct whose last field has a type that is sized, with the parameters of the struct
+/// that are `?Sized` taken as unsized. A bound `X: Sized` on such a type holds, and is left out.
+pub(crate) fn module_sized_types(items: &[syn::Item]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut structs = Vec::new();
+    for item in items {
+        match item {
+            syn::Item::Enum(e) => {
+                out.insert(e.ident.unraw().to_string());
+            }
+            syn::Item::Union(u) => {
+                out.insert(u.ident.unraw().to_string());
+            }
+            syn::Item::Struct(st) => structs.push(st),
+            _ => {}
+        }
+    }
+    // A struct may end in another struct of the module: repeat until nothing changes.
+    loop {
+        let mut changed = false;
+        for st in &structs {
+            let name = st.ident.unraw().to_string();
+            if out.contains(&name) {
+                continue;
+            }
+            let maybe = maybe_sized_params(&st.generics);
+            let params: HashSet<String> = crate::names::type_param_idents(&st.generics)
+                .iter()
+                .map(|i| i.unraw().to_string())
+                .filter(|name| !maybe.contains(name))
+                .collect();
+            let sized = st
+                .fields
+                .iter()
+                .next_back()
+                .map_or(true, |field| known_sized(&field.ty, &params, &out));
+            if sized {
+                out.insert(name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
 /// The impls `impls` of a module, rewritten: the bounds on the cycles that they form, with the
 /// traits `traits` and the types `announced`, are replaced by what the cycles depend on.
+/// `sized_types` names the types of the module that are sized whatever their arguments are
+/// ([`module_sized_types`]).
 pub(crate) fn solve(
     traits: &[WorkingTrait],
     announced: &[AnnouncedType],
     impls: &[ItemImpl],
+    sized_types: &HashSet<String>,
 ) -> TokenStream {
     let normalized: Vec<ItemImpl> = impls
         .iter()
         .map(|im| super::normalized(&super::name_elided(im)))
         .collect();
-    let solver = Solver::new(traits, &normalized, announced);
+    let solver = Solver::new(traits, &normalized, announced, sized_types);
     let rewritten = impls
         .iter()
         .zip(&normalized)

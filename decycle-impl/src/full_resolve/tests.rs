@@ -34,8 +34,14 @@ fn working(local: &str, rules: &str, generics: syn::Generics) -> WorkingTrait {
     }
 }
 
+/// The types the tests name, as a module declares them: plain structs, so always sized.
+const SIZED: &[&str] = &[
+    "A", "B", "C", "X", "Y", "W", "L", "Expr", "Stmt", "Foo", "Bar", "Wrap",
+];
+
 fn solve(traits: &[WorkingTrait], announced: &[AnnouncedType], impls: &[ItemImpl]) -> String {
-    solve::solve(traits, announced, impls).to_string()
+    let sized = SIZED.iter().map(|s| s.to_string()).collect();
+    solve::solve(traits, announced, impls, &sized).to_string()
 }
 
 #[test]
@@ -231,9 +237,11 @@ fn rules_read_their_metavariables() {
     assert!(rules[0].params.consts.contains("__decycle_rule_n"));
     assert!(rules[0].params.consts.contains("K"));
     assert!(rules[0].params.lifetimes.contains("'x"));
-    assert_eq!(rules[0].preds.len(), 1);
+    // `$t: Tr<'x, K>`, and the implicit `$t: Sized`.
+    assert_eq!(rules[0].preds.len(), 2);
     assert!(rules[1].params.lifetimes.contains("'__decycle_rule_l"));
-    assert_eq!(rules[1].preds.len(), 0);
+    // Only the implicit `$u: Sized`.
+    assert_eq!(rules[1].preds.len(), 1);
     assert_eq!(rules[1].sides.len(), 1);
 }
 
@@ -322,5 +330,52 @@ fn a_bound_that_needs_an_elided_lifetime_names_it() {
             "#[allow(clippy::needless_lifetimes)] impl<'__decycle_elided_0> Look for &'__decycle_elided_0 Foo"
         ),
         "whereSelf:Copy,&'__decycle_elided_0Foo:Copy"
+    );
+}
+
+/// The implicit `T: Sized` of an impl on a cycle is carried to the other impls of the cycle, in
+/// their terms: `A<T>: Marker` needs `B<T>: Marker`, whose impl needs `T: Sized`. It is left out
+/// where it holds anyway: `B`'s own `T` is sized.
+#[test]
+fn an_implicit_sized_is_carried() {
+    let traits = [working("Marker", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(
+            impl<T: ?Sized> Marker for A<T> where B<T>: Marker {}
+        ),
+        parse_quote!(
+            impl<T> Marker for B<T> where A<T>: Marker {}
+        ),
+    ];
+    let out = solve(&traits, &[], &impls);
+    assert_eq!(
+        where_of(&out, "impl<T: ?Sized> Marker for A<T>"),
+        "whereT:::core::marker::Sized"
+    );
+    assert_eq!(where_of(&out, "impl<T> Marker for B<T>"), "");
+}
+
+/// A rule's type metavariable is `Sized` unless the rule says `$t: ?Sized`.
+#[test]
+fn a_rule_metavariable_is_sized_unless_it_says_otherwise() {
+    let traits = [working(
+        "Tr",
+        "((W, $t:ty)) => { $t: Tr }, (($t:ty,)) => { $t: ?Sized + Tr }",
+        parse_quote!(),
+    )];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(
+            impl<T: ?Sized> Tr for A<T> where (W, B<T>): Tr {}
+        ),
+        parse_quote!(
+            impl<T: ?Sized> Tr for B<T> where (A<T>,): Tr {}
+        ),
+    ];
+    // `B<T>` is not known to be sized with `T: ?Sized`.
+    let sized = ["W"].iter().map(|s| s.to_string()).collect();
+    let out = solve::solve(&traits, &[], &impls, &sized).to_string();
+    assert_eq!(
+        where_of(&out, "impl<T: ?Sized> Tr for A<T>"),
+        "whereB<T>:::core::marker::Sized"
     );
 }

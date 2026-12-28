@@ -29,7 +29,7 @@ use syn::{
     PathArguments, Token, Type, WherePredicate,
 };
 
-use super::solve::{split_predicates, TraitPred};
+use super::solve::{maybe_sized_types, sized_pred, split_predicates, TraitPred};
 use crate::unify::Params;
 
 /// Whether a `META` element of an announced trait holds its rules: `decycle::rules(..)`. The path
@@ -164,7 +164,15 @@ fn rule(pattern: TokenStream, preds: TokenStream, generics: &Generics) -> Rule {
             gt_token: Default::default(),
         })
     };
-    let (preds, sides) = split_predicates(preds.iter());
+    let maybe_sized = maybe_sized_types(preds.iter());
+    let (mut preds, sides) = split_predicates(preds.iter());
+    // As in an impl, a type is `Sized` unless the rule says `$t: ?Sized`.
+    for (name, kind) in &vars {
+        let name = placeholder(name);
+        if *kind == Kind::Type && !maybe_sized.contains(&name.to_string()) {
+            preds.push(sized_pred(ident_type(&name)));
+        }
+    }
     Rule {
         params,
         pattern: pattern_ty,

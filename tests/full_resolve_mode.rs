@@ -967,6 +967,48 @@ fn maybe_sized() {
     assert_eq!(b.unsized_count(), 1 + 100 + 2 + 1000);
 }
 
+// ----- the implicit `T: Sized` of an impl on a cycle ----------------------------------------------
+
+#[decycle::decycle(full_resolve)]
+pub mod implicit_sized {
+    #[decycle]
+    pub trait Marker {
+        fn mark() -> &'static str;
+    }
+
+    pub struct A<T: ?Sized>(pub Box<T>);
+    pub struct B<T: ?Sized>(pub Box<T>);
+
+    // `A<T>: Marker` needs `B<T>: Marker`, whose impl needs `T: Sized` (implicitly) and
+    // `Vec<T>: Clone`. Both are carried here, where `T` is `?Sized`: `Vec<T>` alone would not be
+    // well-formed.
+    impl<T: ?Sized> Marker for A<T>
+    where
+        B<T>: Marker,
+    {
+        fn mark() -> &'static str {
+            "A"
+        }
+    }
+
+    impl<T> Marker for B<T>
+    where
+        A<T>: Marker,
+        Vec<T>: Clone,
+    {
+        fn mark() -> &'static str {
+            "B"
+        }
+    }
+}
+
+#[test]
+fn implicit_sized_is_carried() {
+    use implicit_sized::{Marker, A, B};
+    assert_eq!(<B<u8> as Marker>::mark(), "B");
+    assert_eq!(<A<u8> as Marker>::mark(), "A");
+}
+
 // ----- many bounds through the rules ---------------------------------------------------------------
 
 #[decycle::announce::announce(

@@ -169,6 +169,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     trait, or an impl of an announced type, and through nothing else. A bound that none of them
     matches is left as written, and rustc proves it. If it closes a cycle, rustc reports `E0275`.
     (coinduction reports an error for such a bound instead.)
+  - The implicit `T: Sized` of the impls and rules on a cycle is carried like any other bound the
+    cycle needs, so an impl with `T: ?Sized` on such a cycle gets `T: Sized`. A rule drops it for
+    a metavariable with `$t: ?Sized`.
   - **Rules** are a `META` element of an announced trait:
     `#[announce(meta = decycle::rules((Vec<$t:ty>) => { $t: Size }, ...))]`. The pattern is a type
     with metavariables (`$t:ty` or `$t`, `$l:lifetime`, `$n:expr`), compared with the type as the

@@ -4319,6 +4319,51 @@ mod full_resolve {
         }
     }
 
+    // `A<str>: Marker` needs `B<str>: Marker`, whose impl needs `str: Sized`, as without decycle.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "the size for values of type `str` cannot be known at compilation time"
+    )]
+    mod implicit_sized_on_a_cycle {
+        #[decycle::decycle(full_resolve)]
+        pub mod m {
+            #[decycle]
+            pub trait Marker {
+                fn mark() -> &'static str;
+            }
+
+            pub struct A<T: ?Sized>(pub Box<T>);
+            pub struct B<T: ?Sized>(pub Box<T>);
+
+            impl<T: ?Sized> Marker for A<T>
+            where
+                B<T>: Marker,
+            {
+                fn mark() -> &'static str {
+                    "A"
+                }
+            }
+
+            impl<T> Marker for B<T>
+            where
+                A<T>: Marker,
+            {
+                fn mark() -> &'static str {
+                    "B"
+                }
+            }
+        }
+
+        fn mark<X: m::Marker + ?Sized>() -> &'static str {
+            X::mark()
+        }
+
+        fn main() {
+            let _ = mark::<m::A<str>>();
+        }
+    }
+
     #[subcrate(
         ::decycle,
         error_count = 1,

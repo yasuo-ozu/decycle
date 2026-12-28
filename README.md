@@ -642,6 +642,14 @@ Without a rule for `Vec`, `Vec<Box<Stmt>>: Size` stays in the `where` clause as 
 proves it with the impl for `Vec<T>`, which leads back to `Block`, and reports `E0275`, as it would
 without decycle.
 
+What a cycle needs includes the implicit `T: Sized` of each type parameter of its impls that is
+not `?Sized`, and of each type metavariable of its rules. So when an impl with `T: ?Sized` is on a
+cycle with an impl that needs `T: Sized`, the first impl gets `T: Sized` too, as rustc would
+require. Such a bound is left out where it holds anyway: on a parameter of the impl that is not
+`?Sized`, a reference, a primitive type, `Box`, `Vec` and the like, or a struct, enum or union of
+the module that is always sized. On a type of another module it is stated (`Pair<Node>: Sized`).
+It holds for every sized type.
+
 The module marks its traits as the other engines do: `#[decycle] trait ..` in the module, or
 `#[decycle] use path::Trait;`. A trait used with `#[decycle] use` must be announced (`#[decycle]` on
 a trait outside a module announces it). For its rules, write announce's attribute yourself, as
@@ -660,6 +668,8 @@ module can have rules too: announce it with them.
   bound, so `(($a:ty, $b:ty)) => { $a: Tr<S>, $b: Tr<S> }` works for any `S`.
 - The pattern is compared with the type as the bound writes it: `Vec<$t:ty>` matches `Vec<A>`,
   but not `::std::vec::Vec<A>`.
+- A type metavariable is `Sized`, as a type parameter of an impl is. For a type that may be
+  unsized, write `$t: ?Sized`, as the impl writes `T: ?Sized`.
 - A predicate names a trait of the module by its name (`Size`, `crate::Size`). A lifetime bound
   (`$t: 'static`) is kept on the impls whose cycle needs it.
 - The predicates may reach the `where` clauses of the module that uses the trait, so write every

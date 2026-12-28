@@ -72,10 +72,12 @@ impl LocalTrait {
 }
 
 /// What the module passes to `__full_resolve` (the REST of the announce chain): its `#[decycle]`
-/// traits and the impls that take part.
+/// traits, the impls that take part, and its types that are always sized
+/// ([`solve::module_sized_types`]).
 struct State {
     traits: Vec<LocalTrait>,
     impls: Vec<ItemImpl>,
+    sized: Vec<Ident>,
 }
 
 impl ToTokens for State {
@@ -89,6 +91,7 @@ impl ToTokens for State {
                 }
             }
             { #(for im in &self.impls) { #im } }
+            [ #(for s in &self.sized) { #s } ]
         });
     }
 }
@@ -134,7 +137,17 @@ impl Parse for State {
         while !content.is_empty() {
             impls.push(content.parse()?);
         }
-        Ok(State { traits, impls })
+        let content;
+        bracketed!(content in input);
+        let mut sized = Vec::new();
+        while !content.is_empty() {
+            sized.push(content.parse()?);
+        }
+        Ok(State {
+            traits,
+            impls,
+            sized,
+        })
     }
 }
 
@@ -555,6 +568,8 @@ fn process(
             .collect();
         names.add_meta(attrs, &announced::impls_meta(&own));
     }
+    // Read before the module's own names become `path::X`.
+    let sized = solve::module_sized_types(&others);
     let others: Vec<Item> = others
         .iter()
         .map(|item| match &scope {
@@ -588,11 +603,17 @@ fn process(
     // Read the rules here, so that an error in them is reported once, by this expansion.
     let working_traits: Vec<WorkingTrait> = local_traits.iter().map(LocalTrait::working).collect();
     let solved = if uses.is_empty() {
-        solve::solve(&working_traits, &[], &impls)
+        solve::solve(&working_traits, &[], &impls, &sized)
     } else {
+        let mut sized: Vec<&String> = sized.iter().collect();
+        sized.sort();
         let state = State {
             traits: local_traits,
             impls,
+            sized: sized
+                .into_iter()
+                .map(|name| Ident::new(name, Span::call_site()))
+                .collect(),
         };
         let list: announce::format::ContList = uses
             .iter()
@@ -681,7 +702,8 @@ pub fn callback(input: TokenStream) -> TokenStream {
         }
     }
     let types: Vec<AnnouncedType> = {
-        let solver = solve::Solver::new(&traits, &[], &[]);
+        let no_types = HashSet::new();
+        let solver = solve::Solver::new(&traits, &[], &[], &no_types);
         for &(at, ix) in &fetched {
             announced::check_relative_rules(
                 &traits[ix].local,
@@ -703,5 +725,6 @@ pub fn callback(input: TokenStream) -> TokenStream {
             })
             .collect()
     };
-    solve::solve(&traits, &types, &state.impls)
+    let sized = state.sized.iter().map(|i| i.to_string()).collect();
+    solve::solve(&traits, &types, &state.impls, &sized)
 }

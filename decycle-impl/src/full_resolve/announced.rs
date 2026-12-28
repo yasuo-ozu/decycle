@@ -333,10 +333,11 @@ fn bare(path: &Path) -> String {
 /// Check the impls of the announced type `name`, as another module wrote them, before the module
 /// reads them. Their bounds may reach the `where` clauses of this module, so a relative name in
 /// them resolves only in the module that announced them, and this module cannot follow it: an
-/// error at `at`. That is a type in the arguments of the self type or in a bound, or a trait
-/// (other than one this module works on, `is_working`, which it names its own way). Fine are a
-/// parameter of the impl, `Self`, a primitive type, a type or trait of the prelude, and `crate::`,
-/// `$crate::` and `::` paths.
+/// error at `at`. That is a type in the arguments of the self type or of the trait, or in a bound,
+/// or a trait (other than one this module works on, `is_working`, which it names its own way). The
+/// arguments are compared with those of the bounds by their names, so a relative name there could
+/// match another type of the same name. Fine are a parameter of the impl, `Self`, a primitive
+/// type, a type or trait of the prelude, and `crate::`, `$crate::` and `::` paths.
 pub(crate) fn check_relative(
     name: &Ident,
     impls: &[ItemImpl],
@@ -362,6 +363,10 @@ pub(crate) fn check_relative(
             for segment in &path.segments {
                 paths.visit_path_arguments(&segment.arguments);
             }
+        }
+        // The arguments of the trait are compared with those of the bound, by their names.
+        for segment in &trait_path.segments {
+            paths.visit_path_arguments(&segment.arguments);
         }
         for pred in generics_predicates(&im.generics) {
             paths.visit_where_predicate(&pred);

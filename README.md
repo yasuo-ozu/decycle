@@ -692,9 +692,9 @@ announcement (`decycle::impls(..)`). Another `#[decycle(full_resolve)]` module b
 `#[decycle] use path::Type;`, and follows each bound on the type through them, with the type's
 parameters taken from the bound. This works across crates.
 
-- The impls are read as their module writes them. A relative name in their bounds (a type or
-  trait of that module, `Helper<T>`, or a name it imports, `Debug`) does not resolve in the module
-  that reads them, so it is an error there. Write such names by their absolute paths
+- The impls are read as their module writes them. A relative name in their bounds or in the
+  arguments of their types and traits (a type or trait of that module, `Helper<T>`, or a name it
+  imports, `Debug`) does not resolve in the module that reads them, so it is an error there. Write such names by their absolute paths
   (`::core::fmt::Debug`), or give the announcing module `module = path`: it then writes its own
   types and traits as `path::X`. Parameters, primitive types, and the types and traits of the
   prelude (`Box`, `Vec`, `Clone`, ..) are fine. So is `Self`: the module reading the impls puts in

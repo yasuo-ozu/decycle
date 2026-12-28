@@ -4674,6 +4674,64 @@ mod full_resolve {
         fn main() {}
     }
 
+    // The arguments of the trait of an announced impl are compared with the bound's by their
+    // names: `Helper` there is `data::Helper`, and `user` has another one.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+        should_spanned = "Data"
+    )]
+    mod relative_announced_trait_argument {
+        #[decycle::decycle]
+        pub trait Tagged<X> {
+            fn tagged(&self) -> usize;
+        }
+
+        #[decycle::decycle(full_resolve)]
+        pub mod data {
+            #[decycle]
+            use super::Tagged;
+
+            pub struct Helper;
+
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+            impl<T> Tagged<Helper> for Data<T>
+            where
+                T: Tagged<u8>,
+            {
+                fn tagged(&self) -> usize {
+                    1
+                }
+            }
+        }
+
+        #[decycle::decycle(full_resolve)]
+        mod user {
+            #[decycle]
+            use super::data::Data;
+            #[decycle]
+            use super::Tagged;
+
+            pub struct Helper;
+
+            pub struct Node(pub Data<Node>);
+
+            impl Tagged<u8> for Node
+            where
+                Data<Node>: Tagged<Helper>,
+            {
+                fn tagged(&self) -> usize {
+                    2
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // A trait that the announcing module imports is relative too: a bound on it may reach the
     // `where` clauses of the module reading the impls, where `Debug` names nothing.
     #[subcrate(

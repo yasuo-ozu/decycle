@@ -741,6 +741,56 @@ fn cfg_attr_impls() {
     assert_eq!(node.count(), 4);
 }
 
+// A conditional impl keeps its place: a bound is followed through the first impl that matches it in
+// the order of the source.
+#[decycle::decycle(full_resolve)]
+mod cfg_order {
+    #[decycle]
+    pub trait Tr {
+        fn f(&self) -> usize;
+    }
+
+    pub trait Marker {}
+
+    pub struct Wrap(pub Option<Box<Node>>);
+    pub struct Node(pub Wrap);
+
+    // First in the source, so `Wrap: Tr` is followed through it.
+    #[cfg(not(any()))]
+    impl Tr for Wrap
+    where
+        Node: Tr,
+    {
+        fn f(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |n| n.f())
+        }
+    }
+
+    // `Wrap` is not `Marker`, but the head matches `Wrap: Tr` as written.
+    impl<T: Marker> Tr for T {
+        fn f(&self) -> usize {
+            100
+        }
+    }
+
+    impl Tr for Node
+    where
+        Wrap: Tr,
+    {
+        fn f(&self) -> usize {
+            1 + self.0.f()
+        }
+    }
+}
+
+#[test]
+fn cfg_impl_keeps_its_place() {
+    use cfg_order::{Node, Tr, Wrap};
+    let node = Node(Wrap(Some(Box::new(Node(Wrap(None))))));
+    // Node(1) + Wrap(1) + Node(1) + Wrap(1)
+    assert_eq!(node.f(), 4);
+}
+
 // ----- const arguments, and a bound on an associated type -----------------------------------------
 
 pub trait Elem {

@@ -223,9 +223,11 @@ fn cfg_condition(meta: &Meta) -> Option<(TokenStream, Option<Meta>)> {
 /// and in the impls announced for the types. Other items keep their `cfg`s, for rustc.
 ///
 /// The `cfg`s are evaluated by a chain of `macro_rules!`, one for each conditional impl: the one
-/// defined under `#[cfg(P)]` adds the impl to the list it passes on, and the one under
-/// `#[cfg(not(P))]` drops it. The last one emits the module. The items are passed as input, so
-/// that a `$` in them is not read by the chain.
+/// defined under `#[cfg(P)]` adds the impl to the items it passes on, and the one under
+/// `#[cfg(not(P))]` drops it. Each one then adds the items up to the next conditional impl, so
+/// that the items keep their order, which decides the impl that a bound is followed through. The
+/// last one emits the module. The items are passed as input, so that a `$` in them is not read by
+/// the chain.
 fn eval_cfg_impls(
     module: &ItemMod,
     module_path: Option<&Path>,
@@ -240,63 +242,62 @@ fn eval_cfg_impls(
         .attrs
         .iter()
         .partition(|attr| matches!(attr.style, AttrStyle::Inner(_)));
-    let (conditional, items): (Vec<&Item>, Vec<&Item>) = module
-        .content
-        .iter()
-        .flat_map(|(_, items)| items)
-        .partition(|item| is_conditional(item, working));
-    let conditional: Vec<(TokenStream, ItemImpl)> = conditional
-        .into_iter()
-        .filter_map(|item| match item {
-            Item::Impl(im) => Some(im.clone()),
-            _ => None,
-        })
-        .map(|mut im| {
-            let mut cfgs = Vec::new();
-            for mut attr in std::mem::take(&mut im.attrs) {
-                match cfg_condition(&attr.meta) {
-                    Some((condition, rest)) => {
-                        cfgs.push(condition);
-                        if let Some(rest) = rest {
-                            attr.meta = rest;
-                            im.attrs.push(attr);
+    // The conditional impls, each with its condition, and the items before, between and after
+    // them.
+    let mut conditional: Vec<(TokenStream, ItemImpl)> = Vec::new();
+    let mut chunks: Vec<Vec<&Item>> = vec![Vec::new()];
+    for item in module.content.iter().flat_map(|(_, items)| items) {
+        match item {
+            Item::Impl(im) if is_conditional(item, working) => {
+                let mut im = im.clone();
+                let mut cfgs = Vec::new();
+                for mut attr in std::mem::take(&mut im.attrs) {
+                    match cfg_condition(&attr.meta) {
+                        Some((condition, rest)) => {
+                            cfgs.push(condition);
+                            if let Some(rest) = rest {
+                                attr.meta = rest;
+                                im.attrs.push(attr);
+                            }
                         }
+                        None => im.attrs.push(attr),
                     }
-                    None => im.attrs.push(attr),
                 }
+                conditional.push((quote!(all(#(#cfgs),*)), im));
+                chunks.push(Vec::new());
             }
-            (quote!(all(#(#cfgs),*)), im)
-        })
-        .collect();
+            _ => chunks.last_mut().expect("one chunk at least").push(item),
+        }
+    }
     let last = name(conditional.len());
     quote! {
         #(for (ix, (cfg, _)) in conditional.iter().enumerate()) {
             #[cfg(#cfg)]
             macro_rules! #{name(ix)} {
                 (
-                    [$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}
-                    {$($__decycle_impl:tt)*} $($__decycle_rest:tt)*
+                    [$($__decycle_items:tt)*] {$($__decycle_impl:tt)*}
+                    {$($__decycle_next:tt)*} $($__decycle_rest:tt)*
                 ) => {
                     #{name(ix + 1)}! {
-                        [$($__decycle_impls)* $($__decycle_impl)*]
-                        {$($__decycle_items)*} $($__decycle_rest)*
+                        [$($__decycle_items)* $($__decycle_impl)* $($__decycle_next)*]
+                        $($__decycle_rest)*
                     }
                 };
             }
             #[cfg(not(#cfg))]
             macro_rules! #{name(ix)} {
                 (
-                    [$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}
-                    {$($__decycle_impl:tt)*} $($__decycle_rest:tt)*
+                    [$($__decycle_items:tt)*] {$($__decycle_impl:tt)*}
+                    {$($__decycle_next:tt)*} $($__decycle_rest:tt)*
                 ) => {
                     #{name(ix + 1)}! {
-                        [$($__decycle_impls)*] {$($__decycle_items)*} $($__decycle_rest)*
+                        [$($__decycle_items)* $($__decycle_next)*] $($__decycle_rest)*
                     }
                 };
             }
         }
         macro_rules! #last {
-            ([$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}) => {
+            ([$($__decycle_items:tt)*]) => {
                 #[#decycle::decycle(
                     full_resolve, decycle = #decycle
                     #(if let Some(module_path) = module_path) { , module = #module_path }
@@ -304,13 +305,14 @@ fn eval_cfg_impls(
                 #(#outer_attrs)*
                 #{&module.vis} #{&module.unsafety} #{&module.mod_token} #{&module.ident} {
                     $($__decycle_items)*
-                    $($__decycle_impls)*
                 }
             };
         }
         #{name(0)}! {
-            [] { #(#inner_attrs)* #(#items)* }
-            #(for (_, im) in &conditional) { {#im} }
+            [ #(#inner_attrs)* #(for item in &chunks[0]) { #item } ]
+            #(for (im, chunk) in conditional.iter().map(|(_, im)| im).zip(&chunks[1..])) {
+                {#im} { #(for item in chunk) { #item } }
+            }
         }
     }
 }

@@ -145,7 +145,7 @@ jobs:
       # The steps above build only the FACADE, which contains no expansions — so on their own they
       # say nothing about the code the macro emits. This fixture actually runs `#[decycle]` with
       # default features off, covering the combinations documented as supported without `std`
-      # (structural, ranked with `support_infinite_cycle = false`, and coinduction), and announces traits
+      # (structural, ranked with `support_infinite_cycle = false`, and full_resolve), and announces traits
       # (`#[announce]` with `decycle::check`) that its modules `#[decycle] use`, through the `announce`
       # feature. It is outside the workspace on purpose; see the root manifest.
       - name: build a real no_std consumer (expands the macro)

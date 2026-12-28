@@ -1,7 +1,7 @@
-//! `#[decycle(coinduction)]`: the module's impls are solved by following each bound through the
+//! `#[decycle(full_resolve)]`: the module's impls are solved by following each bound through the
 //! impls of the module, the rules of the traits and the impls of announced types.
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod calculator {
     #[decycle]
     pub trait Evaluate {
@@ -95,7 +95,7 @@ impl<T: Size> Size for Option<T> {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod wrappers {
     #[decycle]
     use super::Size;
@@ -168,7 +168,7 @@ impl ProcessData for String {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 pub mod data_types {
     #[decycle]
     use super::ProcessData;
@@ -190,7 +190,7 @@ pub mod data_types {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 pub mod circular_impls {
     use std::marker::PhantomData;
 
@@ -261,7 +261,7 @@ fn announced_generic_type() {
 
 // ----- cross-trait cycles ------------------------------------------------------------------------
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod cross {
     #[decycle]
     pub trait Even {
@@ -315,7 +315,7 @@ impl Describe for String {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod leaf {
     #[decycle]
     use super::Describe;
@@ -360,7 +360,7 @@ fn unmatched_bound_is_left_to_rustc() {
 
 // ----- `module = path`: announced impls that name other types of their module ---------------------
 
-#[decycle::decycle(coinduction, module = crate::shapes)]
+#[decycle::decycle(full_resolve, module = crate::shapes)]
 pub mod shapes {
     #[decycle]
     use super::Size;
@@ -394,7 +394,7 @@ pub mod shapes {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod uses_shapes {
     #[decycle]
     use super::shapes::{Holder, Pair};
@@ -479,7 +479,7 @@ where
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod trait_generics {
     #[decycle]
     use super::{TraitA, TraitB};
@@ -562,7 +562,7 @@ impl Count for u8 {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod lifetimes {
     #[decycle]
     use super::Count;
@@ -594,7 +594,7 @@ fn rule_lifetime_bounds() {
 
 // ----- a self-loop, and a blanket impl of the module ---------------------------------------------
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod self_loop {
     #[decycle]
     pub trait Depth {
@@ -634,7 +634,7 @@ fn self_loop_and_blanket_impl() {
 
 pub trait Never {}
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 pub mod cfg_wrappers {
     #[decycle]
     use super::Count;
@@ -665,7 +665,7 @@ pub mod cfg_wrappers {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod cfg_user {
     #[decycle]
     use super::cfg_wrappers::Boxed;
@@ -699,7 +699,7 @@ pub trait Elem {
     type E;
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 pub mod arrays {
     #[decycle]
     use super::Count;
@@ -717,7 +717,7 @@ pub mod arrays {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod tree {
     #[decycle]
     use super::arrays::Arr;
@@ -788,10 +788,10 @@ fn const_arguments_and_projections() {
 
 // ----- a trait with rules and an announced type of another crate ---------------------------------
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod across_crates {
     #[decycle]
-    use traitdef::coinduction::{boxes::Labeled, Weight};
+    use traitdef::full_resolve::{boxes::Labeled, Weight};
 
     pub struct Node(pub Labeled<Node>);
 
@@ -811,7 +811,7 @@ mod across_crates {
 #[test]
 fn across_crates() {
     use across_crates::Node;
-    use traitdef::coinduction::{boxes::Labeled, Weight};
+    use traitdef::full_resolve::{boxes::Labeled, Weight};
     let leaf = Node(Labeled((2, Vec::new())));
     let node = Node(Labeled((3, vec![leaf, Node(Labeled((4, Vec::new())))])));
     // Node(1) + 3 + [Node(1) + 2] + [Node(1) + 4]
@@ -822,7 +822,7 @@ fn across_crates() {
 
 // `async fn` and return-position `impl Trait`, which the other engines reject, are fine: only the
 // `where` clauses change.
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod items_as_written {
     #[decycle]
     pub trait Walk {
@@ -898,7 +898,7 @@ impl Unsized for str {
     }
 }
 
-#[decycle::decycle(coinduction, module = crate::sized_wrappers)]
+#[decycle::decycle(full_resolve, module = crate::sized_wrappers)]
 pub mod sized_wrappers {
     #[decycle]
     use super::Unsized;
@@ -927,7 +927,7 @@ pub mod sized_wrappers {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod sized_user {
     #[decycle]
     use super::sized_wrappers::{Pair, Wrap};
@@ -989,7 +989,7 @@ impl<T: Deep, U: Deep> Deep for (T, U) {
     }
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod chain {
     #[decycle]
     use super::Deep;
@@ -1038,7 +1038,7 @@ fn chain_depth() {
 
 // ----- a trait renamed by its `use` ---------------------------------------------------------------
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod renamed {
     // The rules of `Size` name it `Size`; this module names it `Measure`.
     #[decycle]
@@ -1066,7 +1066,7 @@ fn renamed_trait() {
 
 // ----- a self type with an elided lifetime ---------------------------------------------------------
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod elided {
     #[decycle]
     pub trait Look {
@@ -1104,7 +1104,7 @@ fn elided_self_type() {
     assert_eq!((&foo).look(), 3);
 }
 
-#[decycle::decycle(coinduction)]
+#[decycle::decycle(full_resolve)]
 mod elided_named {
     #[decycle]
     pub trait Look {

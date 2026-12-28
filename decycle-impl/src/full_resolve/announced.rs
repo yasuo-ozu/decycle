@@ -1,4 +1,4 @@
-//! The announcements of a `#[decycle(coinduction)]` module: how it finds announce's attribute on
+//! The announcements of a `#[decycle(full_resolve)]` module: how it finds announce's attribute on
 //! its items, the rules it reads from it, and the impls it adds to the announcement of a type
 //! (`decycle::impls(..)`), which other modules read.
 
@@ -353,7 +353,7 @@ pub(crate) fn check_relative(
                 "decycle: `{}`, in the impls announced with `{}`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
                 super::solve::display(&bare),
                 name;
-                help = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(coinduction)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths"
+                help = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(full_resolve)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths"
             );
         }
     }

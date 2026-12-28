@@ -7,7 +7,7 @@
 pub use decycle_macro::__finalize;
 
 #[doc(hidden)]
-pub use decycle_macro::__coinduction;
+pub use decycle_macro::__full_resolve;
 
 /// Re-export of the [`announce`](https://docs.rs/announce) crate, which `#[decycle]` on a trait
 /// outside a module uses.
@@ -37,14 +37,14 @@ pub use decycle_impl::structural;
 ///   thread-local re-entry registry at run time;
 /// - the **structural** engine (`#[decycle(structural)]`): a `#[repr(transparent)]` twin per type
 ///   and layout casts, with nothing at run time;
-/// - the **coinduction** engine (`#[decycle(coinduction)]`), after the `coinduction` crate: it
+/// - the **full-resolve** engine (`#[decycle(full_resolve)]`), after the `coinduction` crate: it
 ///   follows each bound through the impls of the module, the rules of its trait and the impls of
 ///   announced types, and replaces each bound on a cycle by the bounds that the cycle needs. It
 ///   peels nothing, and emits only your impls with new `where` clauses.
 ///
 /// The crate documentation compares the first two under *Two algorithms*, and describes the third
-/// under *The coinduction engine*. The ranked and structural engines need the whole cycle in one
-/// inline `#[decycle]` module; the coinduction engine can also follow it through the announced
+/// under *The full-resolve engine*. The ranked and structural engines need the whole cycle in one
+/// inline `#[decycle]` module; the full-resolve engine can also follow it through the announced
 /// types of other modules. Mark each trait of the cycle, either with `#[decycle]` on its
 /// definition or with a `#[decycle] use` of a trait defined elsewhere.
 ///
@@ -95,10 +95,10 @@ pub use decycle_impl::structural;
 /// ## Attribute Arguments
 ///
 /// - **Module**:
-///   - `#[decycle::decycle(structural | coinduction, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+///   - `#[decycle::decycle(structural | full_resolve, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
 ///   - `structural`: use the structural engine. It cannot be combined with `recurse_level` or
 ///     `support_infinite_cycle`.
-///   - `coinduction`: use the coinduction engine. It cannot be combined with `structural`,
+///   - `full_resolve`: use the full-resolve engine. It cannot be combined with `structural`,
 ///     `recurse_level` or `support_infinite_cycle`.
 ///   - `module`: the absolute path of the annotated module (`crate::path::to::m`). See below.
 ///   - `recurse_level`: expansion depth (default 10, at least 1). Ranked engine only.
@@ -111,11 +111,11 @@ pub use decycle_impl::structural;
 ///     module from any crate. Paths in the trait must be absolute, except std prelude names. See
 ///     also [`check`].
 ///   - `meta = decycle::rules((<pattern>) => { <predicates> }, ...)`, an option of
-///     [`#[announce]`](https://docs.rs/announce): the rules of the trait, which the coinduction
+///     [`#[announce]`](https://docs.rs/announce): the rules of the trait, which the full-resolve
 ///     engine follows a bound through, as in `(Vec<$t:ty>) => { $t: Size }`.
-/// - **Type** (in a `#[decycle(coinduction)]` module):
+/// - **Type** (in a `#[decycle(full_resolve)]` module):
 ///   - [`#[announce]`](https://docs.rs/announce) on a struct, enum or union: its announcement
-///     carries its impls of the module's traits, and another `#[decycle(coinduction)]` module
+///     carries its impls of the module's traits, and another `#[decycle(full_resolve)]` module
 ///     follows the bounds on it after `#[decycle] use path::Type;`.
 ///
 /// The crate documentation describes each argument in detail.
@@ -224,7 +224,7 @@ pub use decycle_impl::structural;
 ///
 /// ## Unsupported shapes
 ///
-/// The ranked and structural engines reject these with an error on the item. The coinduction
+/// The ranked and structural engines reject these with an error on the item. The full-resolve
 /// engine leaves the items of an impl as written, so it accepts `async fn` and return-position
 /// `impl Trait`. It follows a wrapped bound only through a rule of the trait, and it does not
 /// break a cycle between the types of two modules.

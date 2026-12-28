@@ -187,8 +187,8 @@ mod cycle {
 ## Two algorithms
 
 `#[decycle]` on a module uses one of two engines: the default **ranked** engine, or the
-**structural** engine with `#[decycle(structural)]`. A third engine, `#[decycle(coinduction)]`, works
-in another way: see [The coinduction engine](#the-coinduction-engine).
+**structural** engine with `#[decycle(structural)]`. A third engine, `#[decycle(full_resolve)]`, works
+in another way: see [The full-resolve engine](#the-full-resolve-engine).
 
 | | `#[decycle]` (ranked) | `#[decycle(structural)]` |
 | --- | --- | --- |
@@ -522,11 +522,11 @@ instantiations** of a generic method. Use the ranked engine for that. See
 The [coinduction](https://crates.io/crates/coinduction) crate
 ([docs.rs](https://docs.rs/coinduction)) solves the same problem in another way. It expands all
 related bounds into one flat set, which removes the loop at the type level.
-`#[decycle(coinduction)]` does the same: see [The coinduction engine](#the-coinduction-engine).
+`#[decycle(full_resolve)]` does the same: see [The full-resolve engine](#the-full-resolve-engine).
 
-## The coinduction engine
+## The full-resolve engine
 
-`#[decycle(coinduction)]` solves a module the way the
+`#[decycle(full_resolve)]` solves a module the way the
 [coinduction](https://crates.io/crates/coinduction) crate does. It does not peel bounds. It builds
 the graph of what each impl needs, from what the module and the definitions it uses say, and finds
 the cycles in it. Each bound on a cycle is replaced by the bounds that the cycle needs outside
@@ -538,7 +538,7 @@ A bound on a trait of the module is followed only through:
 
 - an impl of the module;
 - a **rule** of the trait, written where the trait is defined;
-- an impl of an **announced type**, which another `#[decycle(coinduction)]` module exports.
+- an impl of an **announced type**, which another `#[decycle(full_resolve)]` module exports.
 
 A bound that none of them matches is left as written, and rustc proves it. So
 `Vec<Box<Stmt>>: Size` closes a cycle only if `Size` has rules for `Vec` and `Box`:
@@ -572,7 +572,7 @@ impl<T: Size> Size for Box<T> {
 }
 
 // `Tree` is announced: its announcement carries its impl, `Vec<T>: Size`.
-#[decycle(coinduction)]
+#[decycle(full_resolve)]
 pub mod trees {
     #[decycle]
     use super::Size;
@@ -590,7 +590,7 @@ pub mod trees {
     }
 }
 
-#[decycle(coinduction)]
+#[decycle(full_resolve)]
 pub mod ast {
     #[decycle]
     use super::Size;
@@ -667,9 +667,9 @@ module can have rules too: announce it with them.
 
 ### Announced types
 
-In a `#[decycle(coinduction)]` module, each struct, enum or union with
+In a `#[decycle(full_resolve)]` module, each struct, enum or union with
 [`#[announce]`](https://docs.rs/announce) carries its impls of the module's traits in its
-announcement (`decycle::impls(..)`). Another `#[decycle(coinduction)]` module brings them in with
+announcement (`decycle::impls(..)`). Another `#[decycle(full_resolve)]` module brings them in with
 `#[decycle] use path::Type;`, and follows each bound on the type through them, with the type's
 parameters taken from the bound. This works across crates.
 
@@ -681,7 +681,7 @@ parameters taken from the bound. This works across crates.
   prelude (`Box`, `Vec`, `Clone`, ..) are fine.
 - Bring in every announced type that the cycle goes through. A bound on an announced type that the
   module does not `#[decycle] use` is left as written.
-- A type announced outside a `#[decycle(coinduction)]` module carries no impls, and its
+- A type announced outside a `#[decycle(full_resolve)]` module carries no impls, and its
   `#[decycle] use` is an error.
 
 ### What is left to rustc
@@ -711,12 +711,12 @@ Limits:
 ## Attribute Arguments
 
 - **Module**:
-  - `#[decycle::decycle(structural | coinduction, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+  - `#[decycle::decycle(structural | full_resolve, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
   - `structural`: use the structural engine instead of the ranked one (see
     [Two algorithms](#two-algorithms)). It cannot be combined with `recurse_level` or
     `support_infinite_cycle`.
-  - `coinduction`: use the coinduction engine (see
-    [The coinduction engine](#the-coinduction-engine)). It cannot be combined with `structural`,
+  - `full_resolve`: use the full-resolve engine (see
+    [The full-resolve engine](#the-full-resolve-engine)). It cannot be combined with `structural`,
     `recurse_level` or `support_infinite_cycle`.
   - `recurse_level`: the expansion depth (default 10, at least 1). Ranked engine only.
   - `support_infinite_cycle`: let recursion go past the floor (default `true`). Ranked engine
@@ -765,11 +765,11 @@ Limits:
     module cannot accept: `async fn`, return-position `impl Trait`, and defaulted generics.
     `decycle::check(structural)` allows defaulted generics.
   - `meta = decycle::rules((<pattern>) => { <predicates> }, ...)` (an option of `#[announce]`):
-    the rules of the trait, which the coinduction engine follows a bound through (see
+    the rules of the trait, which the full-resolve engine follows a bound through (see
     [Rules](#rules)). The other engines ignore them.
-- **Announced types** (in a `#[decycle(coinduction)]` module):
+- **Announced types** (in a `#[decycle(full_resolve)]` module):
   - A struct, enum or union with `#[announce]` carries its impls of the module's traits. Another
-    `#[decycle(coinduction)]` module brings them in with `#[decycle] use path::Type;` (see
+    `#[decycle(full_resolve)]` module brings them in with `#[decycle] use path::Type;` (see
     [Announced types](#announced-types)).
 
 ## Contributing

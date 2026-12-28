@@ -1,4 +1,4 @@
-//! The coinduction engine (`#[decycle(coinduction)]`), after the `coinduction` crate.
+//! The full-resolve engine (`#[decycle(full_resolve)]`), after the `coinduction` crate.
 //!
 //! It reads the whole obligation graph of each impl from what the module and the definitions it
 //! uses say, and peels nothing:
@@ -6,14 +6,14 @@
 //! - the impls of the module;
 //! - the rules of a trait, `#[announce(meta = decycle::rules((<pattern>) => { <predicates> }))]`
 //!   on its definition ([`rules`]);
-//! - the impls of an announced type, which a `#[decycle(coinduction)]` module adds to the
+//! - the impls of an announced type, which a `#[decycle(full_resolve)]` module adds to the
 //!   announcement of each of its announced structs, enums and unions (`decycle::impls(..)`,
 //!   [`announced`]).
 //!
 //! The module marks the traits it works on as the other engines do (`#[decycle] trait`,
 //! `#[decycle] use`). A `#[decycle] use` may also bring in an announced type, whose impls the
 //! module then follows. The definitions of what the `#[decycle] use` items name are fetched with
-//! one announce chain, which ends in `decycle::__coinduction` ([`callback`]). It solves the impls
+//! one announce chain, which ends in `decycle::__full_resolve` ([`callback`]). It solves the impls
 //! ([`solve`]): each bound on a cycle is replaced by the bounds that the cycle depends on outside
 //! itself. The output is the impls with these `where` clauses, and nothing else: no helper trait,
 //! nothing at run time.
@@ -34,22 +34,22 @@ use template_quote::{quote, ToTokens};
 
 use solve::{AnnouncedType, WorkingTrait};
 
-/// The first token of the state that the module passes to `__coinduction`.
-const STATE_TAG: &str = "decycle-coinduction";
+/// The first token of the state that the module passes to `__full_resolve`.
+const STATE_TAG: &str = "decycle-full-resolve";
 
-/// Apply `#[decycle(coinduction)]` to `module`. `decycle` is the path to the decycle crate.
+/// Apply `#[decycle(full_resolve)]` to `module`. `decycle` is the path to the decycle crate.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
     process(module, None, decycle, true)
 }
 
-/// `process_module` for `#[decycle(coinduction, module = path)]`. The items emitted as written,
+/// `process_module` for `#[decycle(full_resolve, module = path)]`. The items emitted as written,
 /// and the impls added to the announcements of the module's types, name the module's own types
 /// and traits by `<module_path>::X`.
 pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) -> TokenStream {
     process(module, Some(module_path), decycle, true)
 }
 
-/// A `#[decycle]` trait of the module, as the state carries it to `__coinduction`.
+/// A `#[decycle]` trait of the module, as the state carries it to `__full_resolve`.
 struct LocalTrait {
     ident: Ident,
     generics: Generics,
@@ -71,7 +71,7 @@ impl LocalTrait {
     }
 }
 
-/// What the module passes to `__coinduction` (the REST of the announce chain): its `#[decycle]`
+/// What the module passes to `__full_resolve` (the REST of the announce chain): its `#[decycle]`
 /// traits and the impls that take part.
 struct State {
     traits: Vec<LocalTrait>,
@@ -256,7 +256,7 @@ fn eval_cfg_impls(
         macro_rules! #last {
             ([$($__decycle_impls:tt)*] {$($__decycle_items:tt)*}) => {
                 #[#decycle::decycle(
-                    coinduction, decycle = #decycle
+                    full_resolve, decycle = #decycle
                     #(if let Some(module_path) = module_path) { , module = #module_path }
                 )]
                 #(#outer_attrs)*
@@ -598,7 +598,7 @@ fn process(
             .iter()
             .map(|name| announce::format::Cont::bang(crate::ident_to_path(name)))
             .chain(std::iter::once(announce::format::Cont::bang(
-                parse_quote!(#decycle::__coinduction),
+                parse_quote!(#decycle::__full_resolve),
             )))
             .collect();
         list.invoke(quote!(#state))
@@ -606,7 +606,7 @@ fn process(
     emit(solved)
 }
 
-/// `decycle::__coinduction`: the end of the announce chain that a `#[decycle(coinduction)]` module
+/// `decycle::__full_resolve`: the end of the announce chain that a `#[decycle(full_resolve)]` module
 /// with `#[decycle] use` items starts. It receives the definitions of what they name, and the
 /// module's state as REST, and emits the module's rewritten impls.
 pub fn callback(input: TokenStream) -> TokenStream {
@@ -662,7 +662,7 @@ pub fn callback(input: TokenStream) -> TokenStream {
                     abort!(
                         at,
                         "decycle: `{}` is announced without its impls", local;
-                        help = "announce the type in a `#[decycle(coinduction)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`"
+                        help = "announce the type in a `#[decycle(full_resolve)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`"
                     )
                 };
                 let impls =
@@ -671,7 +671,7 @@ pub fn callback(input: TokenStream) -> TokenStream {
             }
             _ => abort!(
                 at,
-                "decycle: `#[decycle] use` in a `#[decycle(coinduction)]` module brings in a trait, or a struct, enum or union announced by such a module, and `{}` is neither",
+                "decycle: `#[decycle] use` in a `#[decycle(full_resolve)]` module brings in a trait, or a struct, enum or union announced by such a module, and `{}` is neither",
                 local
             ),
         }

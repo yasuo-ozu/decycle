@@ -160,7 +160,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   taken, so code that uses the module's items gets no follow-on `E0432`. The nodes' impls keep only
   their premises there, so the cycle does not overflow (`E0275`) on top. There is no
   `module = path` form.
-- **New engine: `#[decycle(coinduction)]`, after the [coinduction](https://crates.io/crates/coinduction)
+- **New engine: `#[decycle(full_resolve)]`, after the [coinduction](https://crates.io/crates/coinduction)
   crate.** It peels no bound. It builds the graph of what each impl of the module needs, and
   replaces each bound on a cycle by the bounds that the cycle needs outside itself. It emits only
   your impls with new `where` clauses: no helper trait, no cast, nothing at run time. So it builds
@@ -174,7 +174,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     with metavariables (`$t:ty` or `$t`, `$l:lifetime`, `$n:expr`), compared with the type as the
     bound writes it. The predicates may also name the generic parameters of the trait, which take
     the arguments of the bound. Repetitions (`$(..)*`) are not supported.
-  - **Announced types**: in a `#[decycle(coinduction)]` module, a struct, enum or union with
+  - **Announced types**: in a `#[decycle(full_resolve)]` module, a struct, enum or union with
     `#[announce]` carries its impls of the module's traits (`decycle::impls(..)`). Another such
     module, also in another crate, follows the bounds on it after `#[decycle] use path::Type;`.
     With `module = path`, the impls name the module's own types by `path::X`, so they can name
@@ -182,12 +182,12 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - Impls under `#[cfg(..)]` are evaluated first: only the impls that exist take part and are
     announced.
   - Errors, each one alone: a type announced without its impls, a relative path in announced
-    impls, a rule that cannot be read, and a bound that grows without end. `coinduction` cannot be
+    impls, a rule that cannot be read, and a bound that grows without end. `full_resolve` cannot be
     combined with `structural`, `recurse_level` or `support_infinite_cycle`, nor written on a
     trait.
-  - New hidden macro `decycle::__coinduction`: the end of the announce chain that fetches what the
+  - New hidden macro `decycle::__full_resolve`: the end of the announce chain that fetches what the
     `#[decycle] use` items of such a module name.
-- The error for an argument on an inner `#[decycle]` lists `coinduction` among the engine options.
+- The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.
 
 ### Fixed
 

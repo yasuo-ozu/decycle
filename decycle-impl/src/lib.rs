@@ -24,13 +24,13 @@ pub use structural::{
     process_module as process_module_structural, process_module_at as process_module_structural_at,
 };
 
-// ===== Coinduction engine (`#[decycle(coinduction)]`) =====
-mod coinduction;
+// ===== Full-resolve engine (`#[decycle(full_resolve)]`) =====
+mod full_resolve;
 // Root re-exports for `decycle-macro`.
 #[doc(hidden)]
-pub use coinduction::{
-    callback as coinduction_callback, process_module as process_module_coinduction,
-    process_module_at as process_module_coinduction_at,
+pub use full_resolve::{
+    callback as full_resolve_callback, process_module as process_module_full_resolve,
+    process_module_at as process_module_full_resolve_at,
 };
 
 // Shared by the engines from here on.
@@ -185,7 +185,7 @@ fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     proc_macro_error::abort!(
         args,
         "#[decycle] takes no arguments on an item inside a #[decycle] module";
-        hint = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        hint = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )
 }
 

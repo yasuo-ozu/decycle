@@ -1,4 +1,4 @@
-//! Unit tests of the coinduction engine's own passes.
+//! Unit tests of the full-resolve engine's own passes.
 
 use syn::{parse_quote, ItemImpl};
 use template_quote::quote;

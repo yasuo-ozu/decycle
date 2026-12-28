@@ -251,7 +251,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`"
     )]
@@ -295,7 +295,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_error = "overflow evaluating the requirement `B: Ev`"
     )]
@@ -343,7 +343,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args {
         use decycle::decycle;
@@ -372,7 +372,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `coinduction`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args_structural {
         use decycle::decycle;
@@ -4206,17 +4206,17 @@ mod growth {
     }
 }
 
-/// The coinduction engine, `#[decycle(coinduction)]`: its arguments, rules and announced types.
-mod coinduction {
+/// The full-resolve engine, `#[decycle(full_resolve)]`: its arguments, rules and announced types.
+mod full_resolve {
     use subcrate::subcrate;
 
     #[subcrate(
         ::decycle,
-        should_error = "`coinduction` and `structural` are two engines: pick one",
+        should_error = "`full_resolve` and `structural` are two engines: pick one",
         error_count = 1
     )]
     mod with_structural {
-        #[decycle::decycle(coinduction, structural)]
+        #[decycle::decycle(full_resolve, structural)]
         mod m {
             #[decycle]
             pub trait Tr {
@@ -4229,11 +4229,11 @@ mod coinduction {
 
     #[subcrate(
         ::decycle,
-        should_error = "recurse_level / support_infinite_cycle are not supported with `coinduction`",
+        should_error = "recurse_level / support_infinite_cycle are not supported with `full_resolve`",
         error_count = 1
     )]
     mod with_recurse_level {
-        #[decycle::decycle(coinduction, recurse_level = 3)]
+        #[decycle::decycle(full_resolve, recurse_level = 3)]
         mod m {
             #[decycle]
             pub trait Tr {
@@ -4247,12 +4247,12 @@ mod coinduction {
     #[subcrate(
         ::decycle,
         error_count = 1,
-        should_error = "`coinduction` applies to a `#[decycle]` module, not a trait",
+        should_error = "`full_resolve` applies to a `#[decycle]` module, not a trait",
         should_error = "write it on the enclosing `#[decycle] mod`",
-        should_spanned = "#[decycle::decycle(coinduction)]"
+        should_spanned = "#[decycle::decycle(full_resolve)]"
     )]
     mod on_a_trait {
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         pub trait T {
             fn f(&self) -> usize;
         }
@@ -4264,10 +4264,10 @@ mod coinduction {
         ::decycle,
         error_count = 1,
         should_error = "cannot detect traits nor `use` statement annotated with #[decycle]",
-        should_spanned = "#[decycle::decycle(coinduction)]"
+        should_spanned = "#[decycle::decycle(full_resolve)]"
     )]
     mod no_decycle_trait {
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             pub trait Ev {
                 fn ev(&self) -> i64;
@@ -4297,7 +4297,7 @@ mod coinduction {
             }
         }
 
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             use super::Count;
@@ -4326,7 +4326,7 @@ mod coinduction {
         should_error = "a bound that comes back on a bigger type each time never closes a cycle; bound the type itself"
     )]
     mod growing_type {
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             pub trait Count {
@@ -4357,7 +4357,7 @@ mod coinduction {
         should_error = "write one rule for each shape, as `($a:ty, $b:ty)` and `($a:ty, $b:ty, $c:ty)`"
     )]
     mod rule_repetition {
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             #[decycle::announce::announce(
@@ -4380,7 +4380,7 @@ mod coinduction {
         should_spanned = "ident"
     )]
     mod rule_fragment {
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             #[decycle::announce::announce(
@@ -4402,7 +4402,7 @@ mod coinduction {
         should_spanned = "u"
     )]
     mod rule_unbound_metavariable {
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             #[decycle::announce::announce(
@@ -4417,12 +4417,12 @@ mod coinduction {
         fn main() {}
     }
 
-    // A type announced outside a `#[decycle(coinduction)]` module carries no impls.
+    // A type announced outside a `#[decycle(full_resolve)]` module carries no impls.
     #[subcrate(
         ::decycle,
         error_count = 1,
         should_error = "decycle: `Plain` is announced without its impls",
-        should_error = "announce the type in a `#[decycle(coinduction)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`",
+        should_error = "announce the type in a `#[decycle(full_resolve)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`",
         should_spanned = "Plain"
     )]
     mod type_without_impls {
@@ -4434,7 +4434,7 @@ mod coinduction {
         #[decycle::announce::announce(announce = ::decycle::announce)]
         pub struct Plain<T>(pub T);
 
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             use super::{Count, Plain};
@@ -4457,14 +4457,14 @@ mod coinduction {
     #[subcrate(
         ::decycle,
         error_count = 1,
-        should_error = "decycle: `#[decycle] use` in a `#[decycle(coinduction)]` module brings in a trait, or a struct, enum or union announced by such a module, and `Alias` is neither",
+        should_error = "decycle: `#[decycle] use` in a `#[decycle(full_resolve)]` module brings in a trait, or a struct, enum or union announced by such a module, and `Alias` is neither",
         should_spanned = "Alias"
     )]
     mod use_not_a_trait_or_type {
         #[decycle::announce::announce(announce = ::decycle::announce)]
         pub type Alias = u8;
 
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod m {
             #[decycle]
             use super::Alias;
@@ -4484,7 +4484,7 @@ mod coinduction {
         ::decycle,
         error_count = 1,
         should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
-        should_error = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(coinduction)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths",
+        should_error = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(full_resolve)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths",
         should_spanned = "Data"
     )]
     mod relative_announced_path {
@@ -4493,7 +4493,7 @@ mod coinduction {
             fn count(&self) -> usize;
         }
 
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         pub mod data {
             #[decycle]
             use super::Count;
@@ -4520,7 +4520,7 @@ mod coinduction {
             }
         }
 
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod user {
             #[decycle]
             use super::data::Data;
@@ -4556,7 +4556,7 @@ mod coinduction {
             fn size(&self) -> usize;
         }
 
-        #[decycle::decycle(coinduction, module = crate::trees)]
+        #[decycle::decycle(full_resolve, module = crate::trees)]
         pub mod trees {
             #[decycle]
             use super::Size;
@@ -4572,7 +4572,7 @@ mod coinduction {
             }
         }
 
-        #[decycle::decycle(coinduction)]
+        #[decycle::decycle(full_resolve)]
         mod user {
             #[decycle]
             use super::trees::Tree;

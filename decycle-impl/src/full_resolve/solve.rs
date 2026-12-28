@@ -306,9 +306,10 @@ pub(crate) fn known_sized(
 // ----- keys --------------------------------------------------------------------------------------
 
 /// The text of `tokens`, to compare by: the spacing, the spans and the invisible groups that macro
-/// expansion adds are not compared, and `r#Name` is `Name`. With `lenient`, `$crate` is `crate`.
-pub(crate) fn key(tokens: &impl ToTokens, lenient: bool) -> String {
-    fn walk(tokens: TokenStream, out: &mut String, lenient: bool) {
+/// expansion adds are not compared, and `r#Name` is `Name`. `$crate` is not `crate`: read from
+/// another crate, `$crate::X` and `crate::X` are two items.
+pub(crate) fn key(tokens: &impl ToTokens) -> String {
+    fn walk(tokens: TokenStream, out: &mut String) {
         for token in tokens {
             match token {
                 TokenTree::Group(group) => {
@@ -317,22 +318,15 @@ pub(crate) fn key(tokens: &impl ToTokens, lenient: bool) -> String {
                         Delimiter::Brace => ("{", "}"),
                         Delimiter::Bracket => ("[", "]"),
                         Delimiter::None => {
-                            walk(group.stream(), out, lenient);
+                            walk(group.stream(), out);
                             continue;
                         }
                     };
                     out.push_str(open);
-                    walk(group.stream(), out, lenient);
+                    walk(group.stream(), out);
                     out.push_str(close);
                 }
-                TokenTree::Ident(ident) => {
-                    let ident = ident.unraw().to_string();
-                    out.push_str(if lenient && ident == "$crate" {
-                        "crate"
-                    } else {
-                        &ident
-                    });
-                }
+                TokenTree::Ident(ident) => out.push_str(&ident.unraw().to_string()),
                 TokenTree::Punct(punct) => out.push(punct.as_char()),
                 TokenTree::Literal(literal) => out.push_str(&literal.to_string()),
             }
@@ -340,7 +334,7 @@ pub(crate) fn key(tokens: &impl ToTokens, lenient: bool) -> String {
         }
     }
     let mut out = String::new();
-    walk(tokens.to_token_stream(), &mut out, lenient);
+    walk(tokens.to_token_stream(), &mut out);
     out
 }
 
@@ -411,7 +405,7 @@ fn path_key(path: &Path) -> String {
     if let Some(last) = path.segments.last_mut() {
         last.arguments = PathArguments::None;
     }
-    key(&path, false)
+    key(&path)
 }
 
 /// The graph of one impl, as it is built.
@@ -567,19 +561,15 @@ impl<'a> Solver<'a> {
             pred.path = path;
         }
         let trait_key = match working {
-            Some(ix) => format!("#{} {}", ix, key(&last_args(&pred.path), false)),
-            None => key(&pred.path, true),
+            Some(ix) => format!("#{} {}", ix, key(&last_args(&pred.path))),
+            None => key(&pred.path),
         };
         let binders = format!(
             "{}{}",
-            pred.binder
-                .as_ref()
-                .map_or(String::new(), |b| key(b, false)),
-            pred.bound_binder
-                .as_ref()
-                .map_or(String::new(), |b| key(b, false))
+            pred.binder.as_ref().map_or(String::new(), key),
+            pred.bound_binder.as_ref().map_or(String::new(), key)
         );
-        let key = format!("{}|{}|{}", binders, key(&pred.ty, false), trait_key);
+        let key = format!("{}|{}|{}", binders, key(&pred.ty), trait_key);
         Obligation {
             pred,
             working,
@@ -922,7 +912,7 @@ impl<'a> Solver<'a> {
         dedup(&mut out.generics);
         // A bound that names an elided lifetime of the header needs it named. The impl is the same
         // (`impl<'a> Tr for &'a Foo` is `impl Tr for &Foo`), which clippy points out.
-        if key(&out.generics.where_clause, false).contains(super::ELIDED) {
+        if key(&out.generics.where_clause).contains(super::ELIDED) {
             out = super::name_elided(&out);
             out.attrs
                 .push(syn::parse_quote!(#[allow(clippy::needless_lifetimes)]));
@@ -1003,7 +993,7 @@ fn split_type(ty: &Type) -> (String, Vec<Type>) {
         | Type::Ptr(syn::TypePtr { elem, .. }) => take(elem),
         _ => (),
     }
-    (key(&ty, false), args)
+    (key(&ty), args)
 }
 
 /// Whether `big` is the type `small` grown: the same constructor, with each type argument of
@@ -1101,9 +1091,7 @@ fn map_bounds(
                     None => kept.push(TypeParamBound::Trait(tb)),
                     Some(replacing) => {
                         for r in replacing {
-                            if r.binder.is_none()
-                                && binder.is_none()
-                                && key(&r.ty, false) == key(bounded, false)
+                            if r.binder.is_none() && binder.is_none() && key(&r.ty) == key(bounded)
                             {
                                 kept.push(r.bound());
                             } else {
@@ -1126,7 +1114,7 @@ fn dedup(generics: &mut Generics) {
     for param in generics.params.iter() {
         if let GenericParam::Type(tp) = param {
             for bound in &tp.bounds {
-                seen.insert(format!("|{}|{}", key(&tp.ident, false), key(bound, false)));
+                seen.insert(format!("|{}|{}", key(&tp.ident), key(bound)));
             }
         }
     }
@@ -1137,21 +1125,19 @@ fn dedup(generics: &mut Generics) {
                 WherePredicate::Type(mut pt) => {
                     let prefix = format!(
                         "{}|{}",
-                        pt.lifetimes
-                            .as_ref()
-                            .map_or(String::new(), |b| key(b, false)),
-                        key(&pt.bounded_ty, false)
+                        pt.lifetimes.as_ref().map_or(String::new(), key),
+                        key(&pt.bounded_ty)
                     );
                     pt.bounds = std::mem::take(&mut pt.bounds)
                         .into_iter()
-                        .filter(|bound| seen.insert(format!("{}|{}", prefix, key(bound, false))))
+                        .filter(|bound| seen.insert(format!("{}|{}", prefix, key(bound))))
                         .collect();
                     if !pt.bounds.is_empty() {
                         preds.push(WherePredicate::Type(pt));
                     }
                 }
                 other => {
-                    if seen.insert(key(&other, false)) {
+                    if seen.insert(key(&other)) {
                         preds.push(other);
                     }
                 }

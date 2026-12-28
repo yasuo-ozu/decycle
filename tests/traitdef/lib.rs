@@ -254,6 +254,32 @@ pub mod full_resolve {
         }
     }
 
+    /// A trait of this crate that the rule of `Walk` needs. Another crate may have its own trait
+    /// with this name.
+    pub trait Tag {
+        fn tag(&self) -> usize;
+    }
+
+    /// The wrapper that the rule of `Walk` is for.
+    pub struct Wrap<T>(pub T);
+
+    // The rule needs `crate::full_resolve::Tag`, which other crates read as `$crate::..`.
+    #[decycle::announce::announce(
+        announce = ::decycle::announce,
+        meta = decycle::rules(
+            (Wrap<$t:ty>) => { $t: crate::full_resolve::Walk + crate::full_resolve::Tag }
+        )
+    )]
+    pub trait Walk {
+        fn walk(&self) -> usize;
+    }
+
+    impl<T: Walk + Tag> Walk for Wrap<T> {
+        fn walk(&self) -> usize {
+            self.0.walk() + self.0.tag()
+        }
+    }
+
     // Announces `Labeled` with its impl, which names only its parameter and prelude types: the
     // modules using it follow `(u8, Vec<T>): Weight` through the rules of `Weight`.
     #[decycle::decycle(full_resolve, module = crate::full_resolve::boxes)]

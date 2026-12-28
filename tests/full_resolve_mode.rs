@@ -818,6 +818,77 @@ fn across_crates() {
     assert_eq!(node.weight(), 12);
 }
 
+// ----- a trait of another crate, and one of this crate, with one name ---------------------------
+
+/// A trait of this crate with the path of the one that the rule of `Walk` needs, but for its crate:
+/// `crate::full_resolve::Tag`, where the rule says `$crate::full_resolve::Tag`.
+pub mod full_resolve {
+    pub trait Tag {
+        fn tag(&self) -> usize;
+    }
+}
+
+#[decycle::decycle(full_resolve)]
+mod two_tags {
+    #[decycle]
+    use traitdef::full_resolve::Walk;
+    use traitdef::full_resolve::Wrap;
+
+    pub struct A<T>(pub T, pub Option<Box<Wrap<B<T>>>>);
+    pub struct B<T>(pub T, pub Option<Box<Wrap<A<T>>>>);
+
+    impl<T: Copy + Into<usize>> traitdef::full_resolve::Tag for A<T> {
+        fn tag(&self) -> usize {
+            self.0.into() * 10
+        }
+    }
+
+    impl<T: Copy + Into<usize>> traitdef::full_resolve::Tag for B<T> {
+        fn tag(&self) -> usize {
+            self.0.into() * 100
+        }
+    }
+
+    impl<T> crate::full_resolve::Tag for A<T> {
+        fn tag(&self) -> usize {
+            1000
+        }
+    }
+
+    impl<T> Walk for A<T>
+    where
+        Wrap<B<T>>: Walk,
+    {
+        fn walk(&self) -> usize {
+            1 + self.1.as_ref().map_or(0, |w| w.walk())
+        }
+    }
+
+    // The cycle needs `A<T>: $crate::full_resolve::Tag` (the rule of `Wrap`, read from
+    // `traitdef`) and `A<T>: crate::full_resolve::Tag` (this impl): two bounds, both kept.
+    impl<T> Walk for B<T>
+    where
+        Wrap<A<T>>: Walk,
+        A<T>: crate::full_resolve::Tag,
+    {
+        fn walk(&self) -> usize {
+            1 + self
+                .1
+                .as_ref()
+                .map_or(0, |w| w.walk() + crate::full_resolve::Tag::tag(&w.0))
+        }
+    }
+}
+
+#[test]
+fn a_foreign_and_a_local_trait_with_one_name() {
+    use traitdef::full_resolve::{Walk, Wrap};
+    use two_tags::{A, B};
+    let b = B(2u8, Some(Box::new(Wrap(A(3u8, None)))));
+    // B(1) + [A(1) + A's traitdef tag (30)] + A's crate tag (1000)
+    assert_eq!(b.walk(), 1032);
+}
+
 // ----- the items of the impls are left as written ------------------------------------------------
 
 // `async fn` and return-position `impl Trait`, which the other engines reject, are fine: only the

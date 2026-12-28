@@ -631,6 +631,9 @@ pub fn callback(input: TokenStream) -> TokenStream {
     let quieted = state.impls.iter().map(|im| quiet(im, &names));
     proc_macro_error::set_dummy(quote!(#(#quieted)*));
     let mut traits: Vec<WorkingTrait> = state.traits.iter().map(LocalTrait::working).collect();
+    // The traits that a `#[decycle] use` brought in, by their index in `traits`: their rules are
+    // written where the trait is defined.
+    let mut fetched = Vec::new();
     let mut types = Vec::new();
     for entry in input.entries_in_order() {
         let at = syn::spanned::Spanned::span(&entry.key);
@@ -647,6 +650,7 @@ pub fn callback(input: TokenStream) -> TokenStream {
                         rules::parse_rules(meta.args.clone().unwrap_or_default(), &item_trait.generics)
                     })
                     .collect();
+                fetched.push((at, traits.len()));
                 traits.push(WorkingTrait {
                     local,
                     original: item_trait.ident,
@@ -678,6 +682,14 @@ pub fn callback(input: TokenStream) -> TokenStream {
     }
     let types: Vec<AnnouncedType> = {
         let solver = solve::Solver::new(&traits, &[], &[]);
+        for &(at, ix) in &fetched {
+            announced::check_relative_rules(
+                &traits[ix].local,
+                &traits[ix].rules,
+                |path| solver.trait_of(path, false).is_some(),
+                at,
+            );
+        }
         types
             .into_iter()
             .map(|(at, ty)| {

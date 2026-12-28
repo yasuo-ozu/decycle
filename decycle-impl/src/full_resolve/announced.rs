@@ -13,6 +13,7 @@ use syn::{
 };
 use template_quote::quote;
 
+use super::rules::Rule;
 use super::solve::generics_predicates;
 
 /// The version of the `decycle::impls(..)` format. A module reads only the impls written in the
@@ -288,6 +289,47 @@ impl<'ast> Visit<'ast> for Paths {
     fn visit_expr(&mut self, _: &'ast syn::Expr) {}
 }
 
+/// Whether `path` is absolute: `::x`, `crate::x` or `$crate::x`.
+fn is_absolute(path: &Path) -> bool {
+    let first = &path.segments[0].ident;
+    path.leading_colon.is_some() || first == "$crate" || first == "crate"
+}
+
+/// The first path of `paths` that resolves only where it is written: a type other than a
+/// parameter (`is_param`), `Self` or a primitive or prelude type, or a trait other than one this
+/// module works on (`is_working`, which it names its own way) or a trait of the prelude. Absolute
+/// paths are fine.
+fn first_relative<'p>(
+    paths: &'p Paths,
+    is_param: &dyn Fn(&Ident) -> bool,
+    is_working: &dyn Fn(&Path) -> bool,
+) -> Option<&'p Path> {
+    let relative_type = paths.types.iter().find(|path| {
+        let first = &path.segments[0].ident;
+        !(is_absolute(path)
+            || first == "Self"
+            || is_param(first)
+            || (path.segments.len() == 1 && PRELUDE_TYPES.iter().any(|n| first == n)))
+    });
+    relative_type.or_else(|| {
+        paths.traits.iter().find(|path| {
+            let first = &path.segments[0].ident;
+            !(is_absolute(path)
+                || is_working(path)
+                || (path.segments.len() == 1 && PRELUDE_TRAITS.iter().any(|n| first == n)))
+        })
+    })
+}
+
+/// `path` without arguments, for a message.
+fn bare(path: &Path) -> String {
+    let mut bare = path.clone();
+    for segment in bare.segments.iter_mut() {
+        segment.arguments = PathArguments::None;
+    }
+    super::solve::display(&bare)
+}
+
 /// Check the impls of the announced type `name`, as another module wrote them, before the module
 /// reads them. Their bounds may reach the `where` clauses of this module, so a relative name in
 /// them resolves only in the module that announced them, and this module cannot follow it: an
@@ -324,36 +366,46 @@ pub(crate) fn check_relative(
         for pred in generics_predicates(&im.generics) {
             paths.visit_where_predicate(&pred);
         }
-        let absolute = |path: &Path| {
-            let first = &path.segments[0].ident;
-            path.leading_colon.is_some() || first == "$crate" || first == "crate"
-        };
-        let relative_type = paths.types.iter().find(|path| {
-            let first = &path.segments[0].ident;
-            !(absolute(path)
-                || first == "Self"
-                || is_param(first)
-                || (path.segments.len() == 1 && PRELUDE_TYPES.iter().any(|n| first == n)))
-        });
-        let relative_trait = || {
-            paths.traits.iter().find(|path| {
-                let first = &path.segments[0].ident;
-                !(absolute(path)
-                    || is_working(path)
-                    || (path.segments.len() == 1 && PRELUDE_TRAITS.iter().any(|n| first == n)))
-            })
-        };
-        if let Some(path) = relative_type.or_else(relative_trait) {
-            let mut bare = path.clone();
-            for segment in bare.segments.iter_mut() {
-                segment.arguments = PathArguments::None;
-            }
+        if let Some(path) = first_relative(&paths, &is_param, &is_working) {
             abort!(
                 at,
                 "decycle: `{}`, in the impls announced with `{}`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
-                super::solve::display(&bare),
+                bare(path),
                 name;
                 help = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(full_resolve)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths"
+            );
+        }
+    }
+}
+
+/// Check the rules of the trait `name`, which a `#[decycle] use` at `at` brought in, as
+/// [`check_relative`] checks announced impls. Their predicates may reach the `where` clauses of
+/// this module, so a relative name in them resolves only where the trait is defined. Fine are the
+/// metavariables and the parameters of the trait, primitive types, the types and traits of the
+/// prelude, the traits this module works on, and `crate::`, `$crate::` and `::` paths. The pattern
+/// is not checked: it is only compared with the bounds.
+pub(crate) fn check_relative_rules(
+    name: &Ident,
+    rules: &[Rule],
+    is_working: impl Fn(&Path) -> bool,
+    at: Span,
+) {
+    for rule in rules {
+        let mut paths = Paths::default();
+        for pred in &rule.preds {
+            paths.visit_where_predicate(&pred.to_predicate());
+        }
+        for side in &rule.sides {
+            paths.visit_where_predicate(side);
+        }
+        let is_param = |ident: &Ident| rule.params.names.contains(&ident.to_string());
+        if let Some(path) = first_relative(&paths, &is_param, &is_working) {
+            abort!(
+                at,
+                "decycle: `{}`, in the rules of `{}`, is a relative path, which resolves only where the trait is defined: this module cannot follow it",
+                bare(path),
+                name;
+                help = "write it by its absolute path in the rule (`crate::defs::Helper`, `::core::fmt::Debug`)"
             );
         }
     }

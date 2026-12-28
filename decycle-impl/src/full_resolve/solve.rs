@@ -82,7 +82,7 @@ impl TraitPred {
         })
     }
 
-    fn to_predicate(&self) -> WherePredicate {
+    pub(crate) fn to_predicate(&self) -> WherePredicate {
         WherePredicate::Type(PredicateType {
             lifetimes: self.binder.clone(),
             bounded_ty: self.ty.clone(),

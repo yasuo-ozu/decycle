@@ -4417,6 +4417,93 @@ mod full_resolve {
         fn main() {}
     }
 
+    // A rule is read in the impls of other types, where `Self` is that impl's own type.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: a rule cannot name `Self`",
+        should_error = "name the type by the pattern and its metavariables, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`",
+        should_spanned = "Self"
+    )]
+    mod rule_names_self {
+        pub trait Marker {}
+
+        pub struct Wrapper<T>(pub Option<Box<T>>);
+
+        #[decycle::announce::announce(
+            announce = ::decycle::announce,
+            meta = decycle::rules((Wrapper<$t:ty>) => { $t: crate::Size, Self: crate::Marker })
+        )]
+        pub trait Size {
+            fn size(&self) -> usize;
+        }
+
+        #[decycle::decycle(full_resolve)]
+        mod m {
+            #[decycle]
+            use super::Size;
+
+            pub struct Tree(pub super::Wrapper<Tree>);
+
+            impl Size for Tree
+            where
+                Wrapper<Tree>: Size,
+            {
+                fn size(&self) -> usize {
+                    0
+                }
+            }
+            use super::Wrapper;
+        }
+
+        fn main() {}
+    }
+
+    // `Helper` in the rule means `defs::Helper`. In `m` it would mean `m::Helper`.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Helper`, in the rules of `Size`, is a relative path, which resolves only where the trait is defined: this module cannot follow it",
+        should_error = "write it by its absolute path in the rule (`crate::defs::Helper`, `::core::fmt::Debug`)",
+        should_spanned = "Size"
+    )]
+    mod rule_relative_name {
+        pub mod defs {
+            pub trait Helper {}
+
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                allow_std_prelude = true,
+                meta = decycle::rules((Vec<$t:ty>) => { $t: Size + Helper })
+            )]
+            pub trait Size {
+                fn size(&self) -> usize;
+            }
+        }
+
+        #[decycle::decycle(full_resolve)]
+        mod m {
+            #[decycle]
+            use super::defs::Size;
+
+            pub trait Helper {}
+
+            pub struct Tree(pub Vec<Tree>);
+            impl Helper for Tree {}
+
+            impl Size for Tree
+            where
+                Vec<Tree>: Size,
+            {
+                fn size(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // A type announced outside a `#[decycle(full_resolve)]` module carries no impls.
     #[subcrate(
         ::decycle,

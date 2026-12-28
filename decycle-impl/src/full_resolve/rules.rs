@@ -12,6 +12,10 @@
 //! may name `S`. The pattern is compared with the type as the bound writes it, so `Vec<$t:ty>`
 //! matches `Vec<A>`, not `::std::vec::Vec<A>`. coinduction reads the pattern as a `macro_rules!`
 //! matcher. Its repetitions (`$(..)*`) are not supported here.
+//!
+//! A rule cannot name `Self`: it is read in the impls of other types. The predicates of a rule
+//! that a module brings in with `#[decycle] use` are checked for relative names there
+//! ([`check_relative_rules`](super::announced::check_relative_rules)).
 
 use std::collections::HashSet;
 
@@ -101,6 +105,8 @@ fn rule(pattern: TokenStream, preds: TokenStream, generics: &Generics) -> Rule {
     let mut vars = Vec::new();
     let pattern_tokens = replace_metavariables(pattern.clone(), &mut vars, true);
     let preds_tokens = replace_metavariables(preds, &mut vars, false);
+    reject_self(&pattern_tokens);
+    reject_self(&preds_tokens);
     let pattern_ty: Type = syn::parse2(pattern_tokens).unwrap_or_else(|e| {
         abort!(
             pattern,
@@ -165,6 +171,22 @@ fn rule(pattern: TokenStream, preds: TokenStream, generics: &Generics) -> Rule {
         trait_args,
         preds,
         sides,
+    }
+}
+
+/// Abort at a `Self` in `tokens`. A rule is read in the impls of other types, where `Self` is
+/// that impl's own type, not the type of the pattern.
+fn reject_self(tokens: &TokenStream) {
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(ident) if ident == "Self" => abort!(
+                ident,
+                "decycle: a rule cannot name `Self`";
+                help = "name the type by the pattern and its metavariables, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`"
+            ),
+            TokenTree::Group(group) => reject_self(&group.stream()),
+            _ => {}
+        }
     }
 }
 

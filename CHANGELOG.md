@@ -173,7 +173,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `#[announce(meta = decycle::rules((Vec<$t:ty>) => { $t: Size }, ...))]`. The pattern is a type
     with metavariables (`$t:ty` or `$t`, `$l:lifetime`, `$n:expr`), compared with the type as the
     bound writes it. The predicates may also name the generic parameters of the trait, which take
-    the arguments of the bound. Repetitions (`$(..)*`) are not supported.
+    the arguments of the bound. Other names in the predicates of a trait brought in by
+    `#[decycle] use` must be absolute, and a rule cannot name `Self`. Repetitions (`$(..)*`) are not
+    supported.
   - **Announced types**: in a `#[decycle(full_resolve)]` module, a struct, enum or union with
     `#[announce]` carries its impls of the module's traits (`decycle::impls(..)`). Another such
     module, also in another crate, follows the bounds on it after `#[decycle] use path::Type;`.
@@ -182,7 +184,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - Impls under `#[cfg(..)]` are evaluated first: only the impls that exist take part and are
     announced.
   - Errors, each one alone: a type announced without its impls, a relative path in announced
-    impls, a rule that cannot be read, and a bound that grows without end. `full_resolve` cannot be
+    impls or in the rules of a trait brought in by `#[decycle] use`, `Self` in a rule, a rule that
+    cannot be read, and a bound that grows without end. `full_resolve` cannot be
     combined with `structural`, `recurse_level` or `support_infinite_cycle`, nor written on a
     trait.
   - New hidden macro `decycle::__full_resolve`: the end of the announce chain that fetches what the

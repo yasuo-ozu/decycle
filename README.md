@@ -662,6 +662,14 @@ module can have rules too: announce it with them.
   but not `::std::vec::Vec<A>`.
 - A predicate names a trait of the module by its name (`Size`, `crate::Size`). A lifetime bound
   (`$t: 'static`) is kept on the impls whose cycle needs it.
+- The predicates may reach the `where` clauses of the module that uses the trait, so write every
+  other name by its absolute path (`crate::defs::Helper`, `::core::fmt::Debug`). A relative name
+  such as `Helper` would mean another item there, so it is an error at the `#[decycle] use` that
+  brings in the trait. The metavariables, the parameters of the trait, primitive types, and the
+  types and traits of the prelude (`Box`, `Vec`, `Clone`, ..) are fine. A rule of a trait of the
+  module itself is read only there, so it may use the module's names.
+- A rule cannot name `Self`: it is read in the impls of other types, where `Self` is another type.
+  Name the type by the pattern, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`.
 - coinduction reads the pattern as a `macro_rules!` matcher. Repetitions (`$(..)*`) are not
   supported here: write one rule for each shape.
 

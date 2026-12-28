@@ -699,6 +699,10 @@ parameters taken from the bound. This works across crates.
   prelude (`Box`, `Vec`, `Clone`, ..) are fine.
 - Bring in every announced type that the cycle goes through. A bound on an announced type that the
   module does not `#[decycle] use` is left as written.
+- The impls name each trait by the name its `#[decycle] use` path ends in, before any `as`
+  (`use super::Count as Cnt;` announces `Count`). The module that reads them matches that name
+  with its own traits, by their definitions' names or the names it gives them. An impl of a trait
+  it does not work on is ignored, as a bound on such a trait is not followed anyway.
 - A type announced outside a `#[decycle(full_resolve)]` module carries no impls, and its
   `#[decycle] use` is an error.
 
@@ -722,7 +726,10 @@ Limits:
   type (`Leaf::E` is ambiguous). It is not carried to the other impls of the cycle, so one that
   needs it fails with `E0277`. Write it as `<T as Trait>::E`.
 - Traits are compared by their names. A trait of another crate with the name of a trait of the
-  module is taken for it, in the rules and in the impls of announced types.
+  module is taken for it, in the rules and in the impls of announced types. And a trait that the
+  announcing module brings in by a name that is neither its definition's name nor the reading
+  module's name for it (a re-export, `pub use a::Count as Total;`) is not recognized: its impls are
+  ignored.
 - A cycle between the types of two modules, each bounded on the other, is not broken. Put such
   types in one module.
 

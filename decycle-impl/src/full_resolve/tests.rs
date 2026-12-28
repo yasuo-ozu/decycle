@@ -379,3 +379,24 @@ fn a_rule_metavariable_is_sized_unless_it_says_otherwise() {
         "whereB<T>:::core::marker::Sized"
     );
 }
+
+/// A trait that the module renames in its `#[decycle] use` is announced by its own name, which the
+/// modules reading the impls know.
+#[test]
+fn announced_impls_name_a_renamed_trait_by_its_own_name() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] use super::Count as Cnt;
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(T);
+            impl<T> Cnt for Data<T> where T: Cnt, <T as Cnt>::Out: Clone { fn count(&self) {} }
+        }
+    });
+    let squished = squish(&out);
+    assert!(
+        squished.contains(&squish(
+            &quote!(meta = decycle::impls("1", impl<T> Count for Data<T> where T: Count, <T as Count>::Out: Clone {})).to_string()
+        )),
+        "{squished}"
+    );
+}

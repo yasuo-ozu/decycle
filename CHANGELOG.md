@@ -183,7 +183,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `#[announce]` carries its impls of the module's traits (`decycle::impls(..)`). Another such
     module, also in another crate, follows the bounds on it after `#[decycle] use path::Type;`.
     With `module = path`, the impls name the module's own types by `path::X`, so they can name
-    other announced types of the module.
+    other announced types of the module. A trait that the module renames in its `#[decycle] use`
+    is announced by its own name.
   - Impls under `#[cfg(..)]` are evaluated first: only the impls that exist take part and are
     announced.
   - Errors, each one alone: a type announced without its impls, a relative path in announced

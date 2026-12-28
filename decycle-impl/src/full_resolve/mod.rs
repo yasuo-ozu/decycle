@@ -286,6 +286,46 @@ fn eval_cfg_impls(
     }
 }
 
+/// Each trait named by a name that a `#[decycle] use` gives with `as` (`Cnt` in
+/// `use super::Count as Cnt;`), named by the name it stands for (`Count`).
+struct Unalias<'a>(&'a [(Ident, Ident)]);
+
+impl Unalias<'_> {
+    fn unalias(&self, path: &mut Path) {
+        if path.leading_colon.is_some() || path.segments.len() != 1 {
+            return;
+        }
+        let segment = &mut path.segments[0];
+        if let Some((_, original)) = self.0.iter().find(|(local, _)| *local == segment.ident) {
+            segment.ident = original.clone();
+        }
+    }
+}
+
+impl VisitMut for Unalias<'_> {
+    fn visit_item_impl_mut(&mut self, im: &mut ItemImpl) {
+        if let Some((_, path, _)) = &mut im.trait_ {
+            self.unalias(path);
+        }
+        syn::visit_mut::visit_item_impl_mut(self, im);
+    }
+    fn visit_trait_bound_mut(&mut self, tb: &mut TraitBound) {
+        self.unalias(&mut tb.path);
+        syn::visit_mut::visit_trait_bound_mut(self, tb);
+    }
+    // `<T as Cnt>::X`.
+    fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+        if tp.qself.as_ref().is_some_and(|q| q.position == 1) && tp.path.leading_colon.is_none() {
+            let segment = &mut tp.path.segments[0];
+            if let Some((_, original)) = self.0.iter().find(|(local, _)| *local == segment.ident) {
+                segment.ident = original.clone();
+            }
+        }
+        syn::visit_mut::visit_type_path_mut(self, tp);
+    }
+    fn visit_expr_mut(&mut self, _: &mut Expr) {}
+}
+
 /// `self::X` as `X`, unless a parameter of the impl is named `X`.
 struct StripSelf<'a>(&'a HashSet<String>);
 
@@ -501,10 +541,17 @@ fn process(
     };
     let mut traits = Vec::new();
     let mut uses = Vec::new();
+    // The names that a `#[decycle] use` gives with `as`, and the names they stand for.
+    let mut aliases = Vec::new();
     for marked in crate::markers::take_marked(contents, &decycle_crate) {
         match marked {
             crate::markers::Marked::Trait(item_trait) => traits.push(item_trait.clone()),
             crate::markers::Marked::Use(item_use, names) => {
+                for leaf in crate::names::use_leaves(&item_use.tree) {
+                    if let crate::names::UseLeaf::Rename { original, local } = leaf {
+                        aliases.push((local.clone(), original.clone()));
+                    }
+                }
                 item_use.attrs.push(parse_quote!(#[allow(unused_imports)]));
                 uses.extend(names);
             }
@@ -553,10 +600,15 @@ fn process(
             continue;
         }
         // As the solver reads them: `Self` means another type, or none, in the modules reading
-        // them.
+        // them. A trait that a `#[decycle] use` renames is named by its own name, by which the
+        // modules reading the impls know it.
         let own: Vec<ItemImpl> = impls
             .iter()
-            .map(|im| normalized(&name_elided(im)))
+            .map(|im| {
+                let mut im = normalized(&name_elided(im));
+                Unalias(&aliases).visit_item_impl_mut(&mut im);
+                im
+            })
             .filter(|im| crate::names::local_type_head_ident(&im.self_ty).as_ref() == Some(&ident))
             .map(|im| match &scope {
                 Some(scope) => match scope.qualify_item(&Item::Impl(im)) {

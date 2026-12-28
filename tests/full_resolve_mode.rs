@@ -1106,6 +1106,56 @@ fn renamed_trait() {
     assert_eq!(tree.size(), 3);
 }
 
+// ----- a trait renamed by the module that announces a type -----------------------------------------
+
+#[decycle::decycle(full_resolve)]
+pub mod renamed_announcer {
+    // The impls of `Data` are announced with the trait's own name, `Count`, which the modules
+    // reading them know.
+    #[decycle]
+    use super::Count as Cnt;
+
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Data<T>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+    impl<T> Cnt for Data<T>
+    where
+        T: Cnt,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |t| t.count())
+        }
+    }
+}
+
+#[decycle::decycle(full_resolve)]
+mod renamed_announcer_user {
+    #[decycle]
+    use super::renamed_announcer::Data;
+    #[decycle]
+    use super::Count;
+
+    pub struct Node(pub Data<Node>);
+
+    impl Count for Node
+    where
+        Data<Node>: Count,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[test]
+fn announcer_renames_the_trait() {
+    use renamed_announcer::Data;
+    use renamed_announcer_user::Node;
+    let node = Node(Data(Some(Box::new(Node(Data(None))))));
+    // Node(1) + Data(1) + Node(1) + Data(1)
+    assert_eq!(node.count(), 4);
+}
+
 // ----- a self type with an elided lifetime ---------------------------------------------------------
 
 #[decycle::decycle(full_resolve)]

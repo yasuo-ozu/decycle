@@ -513,19 +513,13 @@ impl<'a> Solver<'a> {
     }
 
     /// The trait of the module that `path` names. The module names one by the name it writes, bare
-    /// or as `self::Name`. The impls of announced types and the rules name it as its definition
-    /// does: by a relative path (`Tr`, `crate::m::Tr`) ending in its own name.
+    /// or as `self::Name`. The impls of announced types and the rules name it by any path that
+    /// ends in the name of its definition (`Tr`, `crate::m::Tr`, `::krate::Tr`), or in the name
+    /// the module writes.
     pub(crate) fn trait_of(&self, path: &Path, by_module: bool) -> Option<usize> {
         if by_module {
             let ident = crate::names::bare_ident(path)?;
             return self.traits.iter().position(|t| t.local == *ident);
-        }
-        let first = path.segments.first()?.ident.to_string();
-        let relative = path.leading_colon.is_none()
-            && (path.segments.len() == 1
-                || ["crate", "$crate", "self", "super"].contains(&first.as_str()));
-        if !relative {
-            return None;
         }
         let last = &path.segments.last()?.ident;
         self.traits

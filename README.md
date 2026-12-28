@@ -670,8 +670,9 @@ module can have rules too: announce it with them.
   but not `::std::vec::Vec<A>`.
 - A type metavariable is `Sized`, as a type parameter of an impl is. For a type that may be
   unsized, write `$t: ?Sized`, as the impl writes `T: ?Sized`.
-- A predicate names a trait of the module by its name (`Size`, `crate::Size`). A lifetime bound
-  (`$t: 'static`) is kept on the impls whose cycle needs it.
+- A predicate names a trait of the module by any path that ends in its name (`Size`,
+  `crate::Size`, `::krate::Size`). A lifetime bound (`$t: 'static`) is kept on the impls whose
+  cycle needs it.
 - The predicates may reach the `where` clauses of the module that uses the trait, so write every
   other name by its absolute path (`crate::defs::Helper`, `::core::fmt::Debug`). A relative name
   such as `Helper` would mean another item there, so it is an error at the `#[decycle] use` that

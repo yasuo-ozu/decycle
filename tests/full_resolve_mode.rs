@@ -889,6 +889,55 @@ fn a_foreign_and_a_local_trait_with_one_name() {
     assert_eq!(b.walk(), 1032);
 }
 
+// ----- a rule that names a trait of the module by its absolute path ------------------------------
+
+// The rule of `Measure` names `Weight` of `traitdef` by its absolute path.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    meta = decycle::rules((Pair<$t:ty>) => { $t: ::traitdef::full_resolve::Weight })
+)]
+pub trait Measure {
+    fn measure(&self) -> usize;
+}
+
+pub struct Pair<T>(pub Option<Box<T>>);
+
+impl<T: traitdef::full_resolve::Weight> Measure for Pair<T> {
+    fn measure(&self) -> usize {
+        self.0.as_ref().map_or(0, |t| t.weight())
+    }
+}
+
+#[decycle::decycle(full_resolve)]
+mod absolute_rule_path {
+    #[decycle]
+    use super::Measure;
+    use super::Pair;
+    #[decycle]
+    use traitdef::full_resolve::Weight;
+
+    pub struct Node(pub Pair<Node>);
+
+    // `Pair<Node>: Measure` -> `Node: ::traitdef::full_resolve::Weight` (the rule), which is
+    // `Weight`: a cycle.
+    impl Weight for Node
+    where
+        Pair<Node>: Measure,
+    {
+        fn weight(&self) -> usize {
+            1 + self.0.measure()
+        }
+    }
+}
+
+#[test]
+fn rule_names_a_trait_by_its_absolute_path() {
+    use absolute_rule_path::Node;
+    use traitdef::full_resolve::Weight;
+    let node = Node(Pair(Some(Box::new(Node(Pair(None))))));
+    assert_eq!(node.weight(), 2);
+}
+
 // ----- the items of the impls are left as written ------------------------------------------------
 
 // `async fn` and return-position `impl Trait`, which the other engines reject, are fine: only the

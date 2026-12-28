@@ -351,8 +351,8 @@ fn structural_takes_a_cross_trait_cycle_from_the_graph() {
     check_cross!(cross_structural);
 }
 
-/// A premise with a qualified path through a `self::` trait: the trimmed `self::` must leave it a
-/// qualified path (`<Stmt as Other>::Out`, not `<Stmt as Other::Out>`).
+/// A premise with a qualified path through a `self::` trait is kept as written, and still compiles
+/// (`<Stmt as self::Other>::Out`, never `<Stmt as Other::Out>`).
 macro_rules! qualified_premise {
     ($m:ident, $bridge:ident) => {
         #[expand_bridge::$bridge(crate::$m::Tr)]

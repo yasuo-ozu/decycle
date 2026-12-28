@@ -1,6 +1,6 @@
 //! [`analyze_items`]: the obligation graph of impls a caller hands over, matched by full path.
 
-use crate::names::{strip_leading_self, strip_parens};
+use crate::names::strip_parens;
 use crate::unify::{Matcher, Params, Reading};
 use proc_macro2::{Ident, TokenStream};
 use safegraph::graph::Graph as _;
@@ -10,11 +10,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
-use syn::visit_mut::VisitMut;
 use syn::{
-    ExprPath, ExprStruct, GenericArgument, Generics, Item, ItemImpl, PatStruct, PatTupleStruct,
-    Path, PathArguments, PredicateType, QSelf, TraitBound, TraitBoundModifier, Type,
-    TypeParamBound, TypePath, WherePredicate,
+    GenericArgument, Generics, Item, ItemImpl, Path, PathArguments, PredicateType, TraitBound,
+    TraitBoundModifier, Type, TypeParamBound, TypePath, WherePredicate,
 };
 use template_quote::ToTokens;
 
@@ -23,8 +21,8 @@ use template_quote::ToTokens;
 /// Two keys are equal when both have a leading `::` or both have none, and their segments have
 /// the same idents. Generic arguments are kept, but not compared: `Parse<A>` equals `Parse<B>` and
 /// `Parse`. Every prefix counts: `crate::m::Tr`, `::m::Tr`, `self::Tr` and `Tr` are four different
-/// keys. [`analyze_items`] and `process_module_with_graph` trim a leading `self::` from the paths
-/// they read before they compare them.
+/// keys. [`analyze_items`] and `process_module_with_graph` compare paths as written: they trim
+/// nothing, so `self::Stmt` and `Stmt` are different types to them.
 ///
 /// A key is the path itself (`#[repr(transparent)]`): [`PathKey::from_ref`] and
 /// [`PathKey::from_mut`] view a `Path` as a key without copying it, and `as_ref` / `as_mut` view a
@@ -240,29 +238,20 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// Bounds in one predicate are taken one by one: in `B: Tr + Clone`, `B: Tr` may become a bound
 /// node and `B: Clone` a premise.
 ///
-/// `peel` gets each candidate's path as the bound spells it (`self::` trimmed, `Self` as written).
+/// `peel` gets each candidate's path as the bound spells it (`Self` included).
 /// Within one impl, it is called at most once per path (compared by tokens). Within one bound, each
 /// path is looked at once, so a `peel` that comes back to a path it gave before still ends. A path
 /// with no segments is left out. `peel` should return parts of its input: one that keeps returning
 /// new, larger paths makes `analyze_items` run forever.
 ///
-/// Before matching, a leading `self::` is trimmed from each listed trait, and from every path in
-/// an impl's header and generics, so the nodes hold the trimmed paths. In a qualified path it is
-/// trimmed from the trait: `<Stmt as self::Other>::Out` is `<Stmt as Other>::Out`.
+/// Paths are compared as written, and the nodes hold them as written: nothing is trimmed. So
+/// `self::Stmt` does not reach a node for `Stmt`, and listing `self::Tr` does not list `Tr`. Spell
+/// each type and trait one way in `items` and `traits`.
 pub fn analyze_items<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     traits: &HashSet<PathKey>,
     mut peel: impl FnMut(&Path) -> Vec<Path>,
 ) -> Graph {
-    let traits: HashSet<PathKey> = traits
-        .iter()
-        .map(|t| {
-            let mut path = t.0.clone();
-            strip_leading_self(&mut path);
-            PathKey(path)
-        })
-        .collect();
-    let traits = &traits;
     let impls: Vec<NodeImpl> = items
         .into_iter()
         .filter_map(|item| match item {
@@ -391,7 +380,7 @@ pub fn peel_generic_args(ty: &Path) -> Vec<Path> {
     found.0
 }
 
-/// The header of an impl of a listed trait, `self::` trimmed.
+/// The header of an impl of a listed trait.
 struct NodeImpl {
     ty: PathKey,
     trait_path: PathKey,
@@ -406,8 +395,7 @@ impl NodeImpl {
         if !traits.contains(&trait_path) {
             return None;
         }
-        let mut generics = im.generics.clone();
-        TrimSelf.visit_generics_mut(&mut generics);
+        let generics = im.generics.clone();
         if self_path
             .get_ident()
             .is_some_and(|i| crate::names::type_param_idents(&generics).contains(i))
@@ -422,7 +410,7 @@ impl NodeImpl {
     }
 }
 
-/// The trait path and self-type path of a positive trait impl for a path type, `self::` trimmed.
+/// The trait path and self-type path of a positive trait impl for a path type.
 pub(crate) fn node_header(im: &ItemImpl) -> Option<(Path, Path)> {
     let (None, trait_path, _) = im.trait_.as_ref()? else {
         return None;
@@ -430,102 +418,7 @@ pub(crate) fn node_header(im: &ItemImpl) -> Option<(Path, Path)> {
     let Type::Path(TypePath { qself: None, path }) = strip_parens(&im.self_ty) else {
         return None;
     };
-    let (mut trait_path, mut self_path) = (trait_path.clone(), path.clone());
-    TrimSelf.visit_path_mut(&mut trait_path);
-    TrimSelf.visit_path_mut(&mut self_path);
-    Some((trait_path, self_path))
-}
-
-/// Trims a leading `self::` from every path it visits. In a qualified path, only from the trait:
-/// `<Stmt as self::Other>::Out` becomes `<Stmt as Other>::Out`.
-pub(crate) struct TrimSelf;
-
-impl TrimSelf {
-    /// The path of `<qself as path..>::rest`. Its first `qself.position` segments are the trait;
-    /// trimming its `self` makes the trait one segment shorter. With no trait (`<T>::Out`), the path
-    /// is the projection alone, and is left as it is.
-    fn visit_qualified_mut(&mut self, qself: &mut QSelf, path: &mut Path) {
-        self.visit_qself_mut(qself);
-        if qself.position >= 2 {
-            let len = path.segments.len();
-            strip_leading_self(path);
-            qself.position -= len - path.segments.len();
-        }
-        for segment in &mut path.segments {
-            self.visit_path_segment_mut(segment);
-        }
-    }
-}
-
-impl VisitMut for TrimSelf {
-    fn visit_path_mut(&mut self, path: &mut Path) {
-        strip_leading_self(path);
-        syn::visit_mut::visit_path_mut(self, path);
-    }
-
-    // Each node with a `QSelf` (syn's `Pat::Path` is an `ExprPath`).
-
-    fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
-        match &mut tp.qself {
-            Some(qself) => self.visit_qualified_mut(qself, &mut tp.path),
-            None => syn::visit_mut::visit_type_path_mut(self, tp),
-        }
-    }
-
-    fn visit_expr_path_mut(&mut self, ep: &mut ExprPath) {
-        let Some(qself) = &mut ep.qself else {
-            return syn::visit_mut::visit_expr_path_mut(self, ep);
-        };
-        for attr in &mut ep.attrs {
-            self.visit_attribute_mut(attr);
-        }
-        self.visit_qualified_mut(qself, &mut ep.path);
-    }
-
-    fn visit_expr_struct_mut(&mut self, es: &mut ExprStruct) {
-        let Some(qself) = &mut es.qself else {
-            return syn::visit_mut::visit_expr_struct_mut(self, es);
-        };
-        for attr in &mut es.attrs {
-            self.visit_attribute_mut(attr);
-        }
-        self.visit_qualified_mut(qself, &mut es.path);
-        for field in &mut es.fields {
-            self.visit_field_value_mut(field);
-        }
-        if let Some(rest) = &mut es.rest {
-            self.visit_expr_mut(rest);
-        }
-    }
-
-    fn visit_pat_struct_mut(&mut self, ps: &mut PatStruct) {
-        let Some(qself) = &mut ps.qself else {
-            return syn::visit_mut::visit_pat_struct_mut(self, ps);
-        };
-        for attr in &mut ps.attrs {
-            self.visit_attribute_mut(attr);
-        }
-        self.visit_qualified_mut(qself, &mut ps.path);
-        for field in &mut ps.fields {
-            self.visit_field_pat_mut(field);
-        }
-        if let Some(rest) = &mut ps.rest {
-            self.visit_pat_rest_mut(rest);
-        }
-    }
-
-    fn visit_pat_tuple_struct_mut(&mut self, pt: &mut PatTupleStruct) {
-        let Some(qself) = &mut pt.qself else {
-            return syn::visit_mut::visit_pat_tuple_struct_mut(self, pt);
-        };
-        for attr in &mut pt.attrs {
-            self.visit_attribute_mut(attr);
-        }
-        self.visit_qualified_mut(qself, &mut pt.path);
-        for elem in &mut pt.elems {
-            self.visit_pat_mut(elem);
-        }
-    }
+    Some((trait_path.clone(), path.clone()))
 }
 
 /// The impl a bound is on, with the `peel` of [`analyze_items`] and what it returned in this impl.

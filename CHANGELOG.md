@@ -31,8 +31,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above. A `Self` inside a bound
     (`Box<Self>: Tr`) stands for the impl's own type.
 
-  Paths are compared as `PathKey`s: by segment names, without generic arguments. A leading
-  `self::` is trimmed from the items and the listed traits first. `PathKey` is
+  Paths are compared as `PathKey`s: by segment names, without generic arguments. Nothing is
+  trimmed, so `self::Stmt` and `Stmt` are two different types. `PathKey` is
   `#[repr(transparent)]` over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`.
   Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a type that implements
   two listed traits has two impl nodes: a cycle needs the same pairs to come back. Bounds on `Self`

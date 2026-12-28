@@ -126,8 +126,7 @@ fn path_key_compares_segment_names_only() {
         hash_of(&key(parse_quote!(m::Parse<A>))),
         hash_of(&key(parse_quote!(m::Parse)))
     );
-    // The leading `::` counts, and so does every prefix, `self::` too: `analyze_items` trims
-    // `self::` from what it reads, not the key.
+    // The leading `::` counts, and so does every prefix, `self::` too.
     assert!(key(parse_quote!(::m::Tr)) != key(parse_quote!(m::Tr)));
     assert!(key(parse_quote!(crate::m::Tr)) != key(parse_quote!(Tr)));
     assert!(key(parse_quote!(self::Tr)) != key(parse_quote!(Tr)));
@@ -200,21 +199,21 @@ fn peel_generic_args_gives_the_nearest_path_types() {
     assert!(peel(parse_quote!(crate::m::Stmt)).is_empty());
 }
 
-/// `analyze_items` trims `self::` from the listed traits too, so `self::Tr` lists `Tr`.
+/// Nothing is trimmed: listing `self::Tr` lists `self::Tr` only, and listing `Tr` lists `Tr` only.
 #[test]
-fn a_listed_trait_is_trimmed_of_self() {
+fn a_listed_trait_is_compared_as_written() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
-            impl Tr for A where B: self::Tr {}
+            impl Tr for A where B: self::Tr, B: Tr {}
             impl self::Tr for B {}
         }
     };
     let g = graph(&m, &[parse_quote!(self::Tr)]);
-    assert_eq!(
-        nodes(&g),
-        strings(&["impl A : Tr", "impl B : Tr", "bound B : Tr"])
-    );
-    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
+    assert_eq!(nodes(&g), strings(&["impl B : self :: Tr"]));
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(nodes(&g), strings(&["impl A : Tr"]));
+    assert!(edges(&g).is_empty());
+    assert_eq!(premises(&g, 0), strings(&["B : self :: Tr", "B : Tr"]));
 }
 
 #[test]
@@ -585,8 +584,7 @@ fn a_nested_self_is_the_impls_type() {
     assert_eq!(premises(&g, 0), strings(&["Self : Tr"]));
 }
 
-/// Types and traits are matched by full path; only a leading `self::` is ignored, and it is
-/// trimmed in what the graph holds.
+/// Types and traits are matched by full path, as written: `self::Stmt` is not `Stmt`.
 #[test]
 fn paths_are_matched_in_full() {
     let m: syn::ItemMod = parse_quote! {
@@ -595,6 +593,7 @@ fn paths_are_matched_in_full() {
             where
                 crate::other::Stmt: crate::m::Tr,
                 self::Stmt: crate::m::Tr,
+                Stmt: crate::m::Tr,
                 crate::m::Stmt: crate::m::Tr,
                 Leaf: Tr,
                 self::Leaf: self::Clone,
@@ -623,8 +622,9 @@ fn paths_are_matched_in_full() {
         premises(&g, 0),
         strings(&[
             "crate :: other :: Stmt : crate :: m :: Tr",
+            "self :: Stmt : crate :: m :: Tr",
             "Leaf : Tr",
-            "Leaf : Clone",
+            "self :: Leaf : self :: Clone",
         ])
     );
 }
@@ -683,7 +683,7 @@ fn an_impl_node_holds_its_impls_header() {
             impl<'a, S: Clone, const N: usize> self::Parse<&'a [S; N]> for crate::ast::Expr<'a, S> {}
         }
     };
-    let g = graph(&m, &[parse_quote!(Parse)]);
+    let g = graph(&m, &[parse_quote!(self::Parse)]);
     let node = &decompose(&g).0[0];
     assert_eq!(node.kind, NodeKind::Impl);
     assert_eq!(
@@ -692,7 +692,7 @@ fn an_impl_node_holds_its_impls_header() {
     );
     assert!(node.generics.where_clause.is_none());
     assert_eq!(tokens(&node.ty), "crate :: ast :: Expr < 'a , S >");
-    assert_eq!(tokens(&node.trait_path), "Parse < & 'a [S ; N] >");
+    assert_eq!(tokens(&node.trait_path), "self :: Parse < & 'a [S ; N] >");
 }
 
 /// A bound node holds the bound as written: lifetimes, consts and associated-type constraints in
@@ -763,10 +763,9 @@ fn a_blanket_impl_is_no_node() {
     );
 }
 
-/// Trimming `self::` from a qualified path trims it from the trait, and keeps the path's split
-/// between trait and projection: `<Stmt as self::Other>::Out` is `<Stmt as Other>::Out`.
+/// A qualified path is kept as written, `self::` and all.
 #[test]
-fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
+fn a_qualified_path_is_kept_as_written() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<T: Iterator<Item = <Stmt as self::Other>::Out>> Tr for Expr<T, { <Leaf as self::Other>::N }>
@@ -781,14 +780,17 @@ fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
     let node = &decompose(&g).0[0];
     assert_eq!(
         tokens(&node.generics.params),
-        "T : Iterator < Item = < Stmt as Other > :: Out >"
+        "T : Iterator < Item = < Stmt as self :: Other > :: Out >"
     );
-    assert_eq!(tokens(&node.ty), "Expr < T , { < Leaf as Other > :: N } >");
+    assert_eq!(
+        tokens(&node.ty),
+        "Expr < T , { < Leaf as self :: Other > :: N } >"
+    );
     assert_eq!(
         premises(&g, 0),
         strings(&[
-            "< Stmt as Other > :: Out : Clone",
-            "< Stmt as a :: Other > :: Out : Clone",
+            "< Stmt as self :: Other > :: Out : Clone",
+            "< self :: Stmt as self :: a :: Other > :: Out : Clone",
             "< Stmt > :: Out : Clone",
         ])
     );

@@ -13,8 +13,8 @@
 //! path of a type, it returns the paths of the types inside it to look at next.
 //! [`peel_generic_args`] gives the path types in the generic arguments.
 //!
-//! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. A leading
-//! `self::` is trimmed from the items and the listed traits first. How a path is spelled decides
+//! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. Nothing
+//! is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled decides
 //! nothing else.
 //!
 //! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a

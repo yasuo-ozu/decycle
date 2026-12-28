@@ -6,7 +6,7 @@
 //! graph alone. It reads the impl headers, to find each node's impl, but never an impl's own where
 //! clause.
 
-use super::items::{node_header, Graph, NodeKind, ObligationNode, PathKey, TrimSelf};
+use super::items::{node_header, Graph, NodeKind, ObligationNode, PathKey};
 use proc_macro2::{Ident, Span};
 use std::collections::{HashMap, HashSet};
 use syn::punctuated::Punctuated;
@@ -28,8 +28,8 @@ use template_quote::ToTokens;
 ///   (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not changed in any
 ///   other way: no argument is put in or taken out.
 ///
-/// An impl is an impl node's impl when its whole header (generic parameters, self type and trait,
-/// `self::` trimmed) is the node's, token for token. Bound nodes are never matched to an impl.
+/// An impl is an impl node's impl when its whole header (generic parameters, self type and trait)
+/// is the node's, token for token. Bound nodes are never matched to an impl.
 /// Other items are left as written.
 ///
 /// An error if a node has an empty self type or trait, if an impl node has an edge to an impl
@@ -162,9 +162,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         let Item::Impl(im) = &mut items[k] else {
             unreachable!("matched only impls")
         };
-        TrimSelf.visit_generics_mut(&mut im.generics);
         let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
-        TrimSelf.visit_path_mut(trait_path);
         *trait_path = bare(trait_path, &bare_types);
         let (_, self_path) = node_header(im).expect("matched only node headers");
         *im.self_ty = Type::Path(TypePath {
@@ -193,12 +191,12 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     Ok(module)
 }
 
-/// The whole header of an impl node, `self::` trimmed, as [`header_key`] spells it.
+/// The whole header of an impl node, as [`header_key`] spells it.
 fn header_of(node: &ObligationNode) -> String {
     header_key(&node.generics.params, &node.ty, &node.trait_path)
 }
 
-/// A whole header, `self::` trimmed, as one string: `impl < S , A > Parse < A > for Expr < S >`.
+/// A whole header as one string: `impl < S , A > Parse < A > for Expr < S >`.
 /// Two impls have one header when they have one string.
 fn header_key(
     params: &Punctuated<GenericParam, Token![,]>,
@@ -207,15 +205,8 @@ fn header_key(
 ) -> String {
     let params: Vec<String> = params
         .iter()
-        .map(|param| {
-            let mut param = param.clone();
-            TrimSelf.visit_generic_param_mut(&mut param);
-            param.to_token_stream().to_string()
-        })
+        .map(|param| param.to_token_stream().to_string())
         .collect();
-    let (mut ty, mut trait_path) = (ty.clone(), trait_path.clone());
-    TrimSelf.visit_path_mut(&mut ty);
-    TrimSelf.visit_path_mut(&mut trait_path);
     let params = if params.is_empty() {
         String::new()
     } else {
@@ -228,17 +219,14 @@ fn header_key(
     )
 }
 
-/// The bound a bound node stands for: its `ty: trait_path` as written, `self::` trimmed, with the
-/// trait spelled bare and each type that names an impl node's type spelled bare.
+/// The bound a bound node stands for: its `ty: trait_path` as written, with the trait spelled bare and each type that names an impl node's type spelled bare.
 fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) -> WherePredicate {
     let mut bounded = Type::Path(TypePath {
         qself: None,
         path: node.ty.clone(),
     });
-    TrimSelf.visit_type_mut(&mut bounded);
     BareTypes(bare_types).visit_type_mut(&mut bounded);
-    let mut trait_path = node.trait_path.clone();
-    TrimSelf.visit_path_mut(&mut trait_path);
+    let trait_path = &node.trait_path;
     WherePredicate::Type(PredicateType {
         lifetimes: None,
         bounded_ty: bounded,
@@ -247,7 +235,7 @@ fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) 
             paren_token: None,
             modifier: TraitBoundModifier::None,
             lifetimes: None,
-            path: bare(&trait_path, bare_types),
+            path: bare(trait_path, bare_types),
         })]),
     })
 }

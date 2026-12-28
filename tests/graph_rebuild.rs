@@ -194,10 +194,10 @@ fn two_nodes_with_one_name_are_an_error() {
     );
 }
 
-/// The rewrite trims `self::` from the impl's inline bounds as `analyze_items` does from the
-/// premises: in a qualified path, from the trait only.
+/// The rewrite keeps the impl's inline bounds and premises as written, qualified paths through a
+/// `self::` trait included.
 #[test]
-fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
+fn a_qualified_path_is_kept_as_written() {
     let m: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr {}
@@ -210,9 +210,9 @@ fn self_is_trimmed_from_the_trait_of_a_qualified_path() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr {}
-            impl<T: Iterator<Item = <Stmt as Other>::Out>> Tr for Expr<T>
+            impl<T: Iterator<Item = <Stmt as self::Other>::Out>> Tr for Expr<T>
             where
-                <Stmt as Other>::Out: Clone
+                <Stmt as self::Other>::Out: Clone
             {}
         }
     };
@@ -491,10 +491,7 @@ fn a_malformed_graph_is_an_error() {
         ),
         (
             hand_built(
-                vec![
-                    impl_node(parse_quote!(Expr)),
-                    impl_node(parse_quote!(self::Expr)),
-                ],
+                vec![impl_node(parse_quote!(Expr)), impl_node(parse_quote!(Expr))],
                 &[],
             ),
             "decycle: the graph has two impl nodes with the header `impl Tr for Expr`",

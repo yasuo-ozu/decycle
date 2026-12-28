@@ -483,8 +483,7 @@ pub fn process_module_at(
 ///
 /// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. Each
 /// impl of an impl node is rewritten before the engine runs. An impl is found by its whole header:
-/// its generic parameters, self type and trait equal the node's, token for token (`self::`
-/// trimmed). Its trait and self type are spelled bare, and so is each node type in their
+/// its generic parameters, self type and trait equal the node's, token for token. Its trait and self type are spelled bare, and so is each node type in their
 /// arguments. Its where clause is replaced by the node's where clause (its premises) and one bound
 /// for each bound node the impl node has an edge to. Each such bound is copied as the graph holds
 /// it, with the trait and each node type spelled bare: no argument is put in or taken out. The

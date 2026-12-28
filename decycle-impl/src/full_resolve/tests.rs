@@ -441,3 +441,27 @@ fn announced_impls_keep_self() {
         "{squished}"
     );
 }
+
+/// `cfg` inside `cfg_attr`: the condition under which the impl stays, and what is left of the
+/// attribute.
+#[test]
+fn a_cfg_inside_cfg_attr_is_a_condition() {
+    let meta: syn::Meta = parse_quote!(cfg_attr(unix, cfg(feature = "a"), allow(dead_code)));
+    let (condition, rest) = super::cfg_condition(&meta).unwrap();
+    assert_eq!(
+        squish(&condition.to_string()),
+        squish(&quote!(any(not(unix), all(feature = "a"))).to_string())
+    );
+    assert_eq!(
+        squish(&quote!(#rest).to_string()),
+        squish(&quote!(cfg_attr(unix, allow(dead_code))).to_string())
+    );
+    let nested: syn::Meta = parse_quote!(cfg_attr(unix, cfg_attr(windows, cfg(test))));
+    let (condition, rest) = super::cfg_condition(&nested).unwrap();
+    assert_eq!(
+        squish(&condition.to_string()),
+        squish(&quote!(any(not(unix), all(any(not(windows), all(test))))).to_string())
+    );
+    assert!(rest.is_none());
+    assert!(super::cfg_condition(&parse_quote!(cfg_attr(unix, allow(dead_code)))).is_none());
+}

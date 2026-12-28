@@ -186,8 +186,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     other announced types of the module. A trait that the module renames in its `#[decycle] use`
     is announced by its own name. `Self` in their bounds is announced as it is, and the module
     reading them puts in the type as its bound names it.
-  - Impls under `#[cfg(..)]` are evaluated first: only the impls that exist take part and are
-    announced.
+  - Impls under `#[cfg(..)]`, also inside `#[cfg_attr(..)]`, are evaluated first: only the impls
+    that exist take part and are announced.
   - Errors, each one alone: a type announced without its impls, a relative path in announced
     impls or in the rules of a trait brought in by `#[decycle] use`, `Self` in a rule, a rule that
     cannot be read, and a bound that grows without end. `full_resolve` cannot be

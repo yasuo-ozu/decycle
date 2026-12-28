@@ -182,16 +182,45 @@ fn marked_names(items: &[Item], decycle_crate: &Ident) -> HashSet<Ident> {
     out
 }
 
-/// Whether `item` is an impl that takes part, under `#[cfg(..)]`.
+/// Whether `item` is an impl that takes part, under `#[cfg(..)]` (also inside `cfg_attr`).
 fn is_conditional(item: &Item, working: &HashSet<Ident>) -> bool {
     matches!(item, Item::Impl(im)
-        if takes_part(im, working) && im.attrs.iter().any(|a| a.path().is_ident("cfg")))
+        if takes_part(im, working) && im.attrs.iter().any(|a| cfg_condition(&a.meta).is_some()))
 }
 
-/// Evaluate the `#[cfg(..)]` of the impls that take part in `module`, and apply the attribute
-/// again to the module with the impls that exist. An attribute macro sees the impls that a `cfg`
-/// removes, and they would take part in the solving and in the impls announced for the types.
-/// Other items keep their `cfg`s, for rustc.
+/// The condition under which the attribute `meta` keeps its item, if it can remove it, and
+/// `meta` without what removes it (`None` when nothing is left): `P` for `cfg(P)`, and
+/// `any(not(Q), all(..))` for `cfg_attr(Q, ..)` that holds such attributes.
+fn cfg_condition(meta: &Meta) -> Option<(TokenStream, Option<Meta>)> {
+    if meta.path().is_ident("cfg") {
+        let list = meta
+            .require_list()
+            .unwrap_or_else(|e| abort!(e.span(), "{}", e));
+        return Some((list.tokens.clone(), None));
+    }
+    let (predicate, metas) = announced::cfg_attr_parts(meta)?;
+    let mut conditions = Vec::new();
+    let mut rest = syn::punctuated::Punctuated::<Meta, Token![,]>::new();
+    for meta in metas {
+        match cfg_condition(&meta) {
+            Some((condition, left)) => {
+                conditions.push(condition);
+                rest.extend(left);
+            }
+            None => rest.push(meta),
+        }
+    }
+    if conditions.is_empty() {
+        return None;
+    }
+    let rest = (!rest.is_empty()).then(|| parse_quote!(cfg_attr(#predicate, #rest)));
+    Some((quote!(any(not(#predicate), all(#(#conditions),*))), rest))
+}
+
+/// Evaluate the `#[cfg(..)]` of the impls that take part in `module`, also a `cfg` inside
+/// `#[cfg_attr(..)]`, and apply the attribute again to the module with the impls that exist. An
+/// attribute macro sees the impls that a `cfg` removes, and they would take part in the solving
+/// and in the impls announced for the types. Other items keep their `cfg`s, for rustc.
 ///
 /// The `cfg`s are evaluated by a chain of `macro_rules!`, one for each conditional impl: the one
 /// defined under `#[cfg(P)]` adds the impl to the list it passes on, and the one under
@@ -223,19 +252,19 @@ fn eval_cfg_impls(
             _ => None,
         })
         .map(|mut im| {
-            let (cfgs, attrs): (Vec<_>, Vec<_>) = std::mem::take(&mut im.attrs)
-                .into_iter()
-                .partition(|attr| attr.path().is_ident("cfg"));
-            im.attrs = attrs;
-            let cfgs = cfgs
-                .iter()
-                .map(|attr| {
-                    attr.meta
-                        .require_list()
-                        .map(|list| list.tokens.clone())
-                        .unwrap_or_else(|e| abort!(e.span(), "{}", e))
-                })
-                .collect::<Vec<_>>();
+            let mut cfgs = Vec::new();
+            for mut attr in std::mem::take(&mut im.attrs) {
+                match cfg_condition(&attr.meta) {
+                    Some((condition, rest)) => {
+                        cfgs.push(condition);
+                        if let Some(rest) = rest {
+                            attr.meta = rest;
+                            im.attrs.push(attr);
+                        }
+                    }
+                    None => im.attrs.push(attr),
+                }
+            }
             (quote!(all(#(#cfgs),*)), im)
         })
         .collect();

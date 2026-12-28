@@ -153,7 +153,7 @@ fn rules_options(options: TokenStream) -> Vec<TokenStream> {
 }
 
 /// The predicate and the attributes of `cfg_attr(<predicate>, <attributes>)`.
-fn cfg_attr_parts(meta: &Meta) -> Option<(Meta, Punctuated<Meta, Token![,]>)> {
+pub(crate) fn cfg_attr_parts(meta: &Meta) -> Option<(Meta, Punctuated<Meta, Token![,]>)> {
     if !meta.path().is_ident("cfg_attr") {
         return None;
     }

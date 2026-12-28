@@ -693,6 +693,54 @@ fn cfg_impls() {
     assert_eq!(node.count(), 4);
 }
 
+// `cfg` inside `cfg_attr` is evaluated too.
+#[decycle::decycle(full_resolve)]
+mod cfg_attr_impls {
+    #[decycle]
+    use super::Count;
+
+    pub struct Boxed<T>(pub Option<Box<T>>);
+    pub struct Node(pub Boxed<Node>);
+
+    // Removed: it neither proves a bound nor gives `Node` the bound `Never`.
+    #[cfg_attr(all(), cfg(any()))]
+    impl<T> Count for Boxed<T>
+    where
+        T: Count + super::Never,
+    {
+        fn count(&self) -> usize {
+            0
+        }
+    }
+
+    #[cfg_attr(all(), cfg(all()), allow(clippy::needless_lifetimes))]
+    impl<T> Count for Boxed<T>
+    where
+        T: Count,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |t| t.count())
+        }
+    }
+
+    impl Count for Node
+    where
+        Boxed<Node>: Count,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[test]
+fn cfg_attr_impls() {
+    use cfg_attr_impls::{Boxed, Node};
+    let node = Node(Boxed(Some(Box::new(Node(Boxed(None))))));
+    // Node(1) + Boxed(1) + Node(1) + Boxed(1)
+    assert_eq!(node.count(), 4);
+}
+
 // ----- const arguments, and a bound on an associated type -----------------------------------------
 
 pub trait Elem {

@@ -716,7 +716,7 @@ type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), a boun
 them. If one of them closes a cycle, rustc reports `E0275`.
 
 A trait or type spelled by a path (`crate::m::Size`) is the opt-out, as in the other engines. An
-impl under `#[cfg(..)]` takes part only where it exists. A bound that comes back on a bigger type
+impl under `#[cfg(..)]` (also inside `#[cfg_attr(..)]`) takes part only where it exists. A bound that comes back on a bigger type
 each time (`G<T>` needs `G<W<T>>`) is an error.
 
 Limits:

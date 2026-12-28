@@ -1185,7 +1185,7 @@ fn maybe_sized() {
     assert_eq!(b.unsized_count(), 1 + 100 + 2 + 1000);
 }
 
-// ----- the implicit `T: Sized` of an impl on a cycle ----------------------------------------------
+// ----- the implicit `T: Sized` of an impl on a cycle ---------------------------------------------
 
 #[decycle::decycle(full_resolve)]
 pub mod implicit_sized {
@@ -1324,7 +1324,7 @@ fn renamed_trait() {
     assert_eq!(tree.size(), 3);
 }
 
-// ----- a trait renamed by the module that announces a type -----------------------------------------
+// ----- a trait renamed by the module that announces a type ---------------------------------------
 
 #[decycle::decycle(full_resolve)]
 pub mod renamed_announcer {
@@ -1374,7 +1374,7 @@ fn announcer_renames_the_trait() {
     assert_eq!(node.count(), 4);
 }
 
-// ----- `Self` in the bounds of an announced impl ---------------------------------------------------
+// ----- `Self` in the bounds of an announced impl -------------------------------------------------
 
 #[decycle::decycle(full_resolve)]
 pub mod self_announcer {

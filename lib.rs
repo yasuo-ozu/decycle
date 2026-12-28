@@ -226,8 +226,9 @@ pub use decycle_impl::structural;
 ///
 /// The ranked and structural engines reject these with an error on the item. The full-resolve
 /// engine leaves the items of an impl as written, so it accepts `async fn` and return-position
-/// `impl Trait`. It follows a wrapped bound only through a rule of the trait, and it does not
-/// break a cycle between the types of two modules.
+/// `impl Trait`. It follows a wrapped bound through an impl of the module, a rule of the trait or
+/// an impl of an announced type, and through nothing else. It does not break a cycle between the
+/// types of two modules.
 ///
 /// - `async fn`: return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead;
 /// - return-position `impl Trait`: declare an associated type and return it

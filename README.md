@@ -694,11 +694,11 @@ parameters taken from the bound. This works across crates.
 
 - The impls are read as their module writes them. A relative name in their bounds or in the
   arguments of their types and traits (a type or trait of that module, `Helper<T>`, or a name it
-  imports, `Debug`) does not resolve in the module that reads them, so it is an error there. Write such names by their absolute paths
-  (`::core::fmt::Debug`), or give the announcing module `module = path`: it then writes its own
-  types and traits as `path::X`. Parameters, primitive types, and the types and traits of the
-  prelude (`Box`, `Vec`, `Clone`, ..) are fine. So is `Self`: the module reading the impls puts in
-  the type as its bound names it.
+  imports, `Debug`) does not resolve in the module that reads them, so it is an error there. Write
+  such names by their absolute paths (`::core::fmt::Debug`), or give the announcing module
+  `module = path`: it then writes its own types and traits as `path::X`. Parameters, primitive
+  types, and the types and traits of the prelude (`Box`, `Vec`, `Clone`, ..) are fine. So is
+  `Self`: the module reading the impls puts in the type as its bound names it.
 - Bring in every announced type that the cycle goes through. A bound on an announced type that the
   module does not `#[decycle] use` is left as written.
 - The impls name each trait by the name its `#[decycle] use` path ends in, before any `as`
@@ -716,8 +716,8 @@ type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), a boun
 them. If one of them closes a cycle, rustc reports `E0275`.
 
 A trait or type spelled by a path (`crate::m::Size`) is the opt-out, as in the other engines. An
-impl under `#[cfg(..)]` (also inside `#[cfg_attr(..)]`) takes part only where it exists. A bound that comes back on a bigger type
-each time (`G<T>` needs `G<W<T>>`) is an error.
+impl under `#[cfg(..)]` (also inside `#[cfg_attr(..)]`) takes part only where it exists. A bound
+that comes back on a bigger type each time (`G<T>` needs `G<W<T>>`) is an error.
 
 Limits:
 
@@ -736,6 +736,8 @@ Limits:
   ignored.
 - A cycle between the types of two modules, each bounded on the other, is not broken. Put such
   types in one module.
+- The graph of one impl may hold at most 1000 obligations. An impl whose bounds reach more is an
+  error at its self type.
 
 ## Attribute Arguments
 
@@ -760,15 +762,16 @@ Limits:
     still use bare names. Fn bodies, macro invocations, nested modules, imported names and names
     shadowed by a generic parameter are left as written. The rewrite reads syntax only: a type
     under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
-  - The module must be inline and must not be empty. The ranked engine also needs a `#[decycle]`
-    trait or `use` in it; the structural engine leaves a module without one unchanged.
-- **Naming cycle participants** (both engines):
+  - The module must be inline and must not be empty. The ranked and full-resolve engines also
+    need a `#[decycle]` trait or `use` in it (an error otherwise); the structural engine leaves a
+    module without one unchanged.
+- **Naming cycle participants** (all engines):
   - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait
     or type written as another path (`impl crate::m::Eval for X`, `impl super::Eval for X`,
     `where crate::m::Term: Eval`) is the **opt-out**. It is left as written, so a cycle through it
-    fails with `E0275`, which may name internal `…Ranked` traits. For bounds on wrapper types, see
-    *Bounds on wrapper types* above.
+    fails with `E0275`, which with the ranked engine may name internal `…Ranked` traits. For bounds
+    on wrapper types, see *Bounds on wrapper types* above.
   - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
     that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
     `C`'s impl leads back to the impl with the bound through impls without generics:

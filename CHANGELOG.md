@@ -190,9 +190,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     that exist take part and are announced.
   - Errors, each one alone: a type announced without its impls, a relative path in announced
     impls or in the rules of a trait brought in by `#[decycle] use`, `Self` in a rule, a rule that
-    cannot be read, and a bound that grows without end. `full_resolve` cannot be
-    combined with `structural`, `recurse_level` or `support_infinite_cycle`, nor written on a
-    trait.
+    cannot be read, a bound that grows without end, and an impl whose bounds reach more than 1000
+    obligations. `full_resolve` cannot be combined with `structural`, `recurse_level` or
+    `support_infinite_cycle`, nor written on a trait.
   - New hidden macro `decycle::__full_resolve`: the end of the announce chain that fetches what the
     `#[decycle] use` items of such a module name.
 - The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.

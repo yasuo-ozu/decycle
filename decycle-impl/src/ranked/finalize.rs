@@ -460,8 +460,148 @@ fn emit_impl_items_leaf(
     output
 }
 
+/// `impl_`'s method `sig` as `trait_` declares it, in the impl's terms, for the final delegating
+/// impl. The trait's parameters become the impl's trait arguments, and a parameter of the method
+/// that would clash with a name of the impl is renamed.
+///
+/// The delegating impl's associated types are its ranked twin's (`type Out = <Self as
+/// MkRanked<..>>::Out`), which it proves by a `where` clause. When that clause names a parameter,
+/// rustc reads `Self::Out` through it and cannot normalize it to what the impl wrote. So the impl's
+/// own signature (`-> Result<Self, i64>`) would not match the trait's (`-> Result<Self, Self::Out>`,
+/// E0053), while the trait's own does. `None` when the trait's signature cannot be said in the
+/// impl's terms (a `'_` trait argument, or a projection through a parameter the impl fixes); the
+/// impl's own signature is used then.
+fn trait_declared_signature(
+    trait_: &ItemTrait,
+    impl_: &ItemImpl,
+    sig: &Signature,
+) -> Option<Signature> {
+    use crate::unify::{Apply, Names, Params, Reading, Value};
+    use syn::visit::Visit;
+    use syn::visit_mut::VisitMut;
+    let mut decl = trait_fns(trait_)
+        .find(|tf| tf.sig.ident == sig.ident)?
+        .sig
+        .clone();
+    let args: Vec<GenericArgument> = match &impl_.trait_.as_ref()?.1.segments.last()?.arguments {
+        PathArguments::None => Vec::new(),
+        PathArguments::AngleBracketed(ab) => ab.args.iter().cloned().collect(),
+        PathArguments::Parenthesized(_) => return None,
+    };
+
+    // Rename the method's own parameters apart from every name the impl brings in.
+    let mut taken = Names::default();
+    for arg in &args {
+        taken.visit_generic_argument(arg);
+    }
+    let impl_params = Params::of(impl_);
+    let trait_params = Params::of_generics(&trait_.generics);
+    let in_use = |name: &str| {
+        taken.idents.contains(name)
+            || taken.lifetimes.contains(name)
+            || impl_params.names.contains(name)
+            || impl_params.lifetimes.contains(name)
+            || trait_params.names.contains(name)
+            || trait_params.lifetimes.contains(name)
+    };
+    // In the case each kind's lint asks for: `TDcl`, `N_DCL`, `'a_dcl`.
+    let mut fresh_names: HashSet<String> = HashSet::new();
+    let mut fresh = |name: &str, suffix: &str| {
+        let mut n = 0;
+        loop {
+            let candidate = format!(
+                "{name}{suffix}{}",
+                if n == 0 { String::new() } else { n.to_string() }
+            );
+            if !in_use(&candidate) && fresh_names.insert(candidate.clone()) {
+                return candidate;
+            }
+            n += 1;
+        }
+    };
+    let (mut method, mut renamed) = (Params::none(), Params::none());
+    let mut rename = crate::unify::Subst::new();
+    for p in decl.generics.params.iter_mut() {
+        match p {
+            GenericParam::Type(tp) if in_use(&tp.ident.to_string()) => {
+                let to = Ident::new(&fresh(&tp.ident.to_string(), "Dcl"), tp.ident.span());
+                method.names.insert(tp.ident.to_string());
+                renamed.names.insert(to.to_string());
+                rename.insert(tp.ident.to_string(), Value::Type(parse_quote!(#to)));
+                tp.ident = to;
+            }
+            GenericParam::Const(cp) if in_use(&cp.ident.to_string()) => {
+                let to = Ident::new(&fresh(&cp.ident.to_string(), "_DCL"), cp.ident.span());
+                method.names.insert(cp.ident.to_string());
+                method.consts.insert(cp.ident.to_string());
+                renamed.names.insert(to.to_string());
+                renamed.consts.insert(to.to_string());
+                rename.insert(cp.ident.to_string(), Value::Const(parse_quote!(#to)));
+                cp.ident = to;
+            }
+            GenericParam::Lifetime(lp) if in_use(&lp.lifetime.to_string()) => {
+                let name = fresh(&lp.lifetime.to_string(), "_dcl");
+                method.lifetimes.insert(lp.lifetime.to_string());
+                rename.insert(
+                    lp.lifetime.to_string(),
+                    Value::Lifetime(Lifetime::new(&name, lp.lifetime.span())),
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut apply = Apply::new(&rename, &method, &renamed, Reading::Premises);
+    apply.visit_signature_mut(&mut decl);
+    if apply.failed {
+        return None;
+    }
+
+    // The trait's parameters, as the impl's trait arguments.
+    let (mut lifetimes, mut rest) = (Vec::new(), Vec::new());
+    for arg in args {
+        match arg {
+            GenericArgument::Lifetime(l) if l.ident != "_" => lifetimes.push(l),
+            GenericArgument::Type(_) | GenericArgument::Const(_) => rest.push(arg),
+            _ => return None,
+        }
+    }
+    let (mut lifetimes, mut rest) = (lifetimes.into_iter(), rest.into_iter());
+    let mut subst = crate::unify::Subst::new();
+    for p in &trait_.generics.params {
+        let (name, value) = match p {
+            GenericParam::Lifetime(lp) => {
+                (lp.lifetime.to_string(), Value::Lifetime(lifetimes.next()?))
+            }
+            GenericParam::Type(tp) => match rest.next()? {
+                GenericArgument::Type(ty) => (tp.ident.to_string(), Value::Type(ty)),
+                _ => return None,
+            },
+            GenericParam::Const(cp) => match rest.next()? {
+                GenericArgument::Const(e) => (cp.ident.to_string(), Value::Const(e)),
+                GenericArgument::Type(Type::Path(tp)) if tp.qself.is_none() => (
+                    cp.ident.to_string(),
+                    Value::Const(Expr::Path(ExprPath {
+                        attrs: Vec::new(),
+                        qself: None,
+                        path: tp.path,
+                    })),
+                ),
+                _ => return None,
+            },
+        };
+        subst.insert(name, value);
+    }
+    if lifetimes.next().is_some() || rest.next().is_some() {
+        return None;
+    }
+    let mut apply = Apply::new(&subst, &trait_params, &impl_params, Reading::Premises);
+    apply.visit_signature_mut(&mut decl);
+    (!apply.failed).then_some(decl)
+}
+
 fn emit_impl_items_delegate(
     impl_: &ItemImpl,
+    trait_: &ItemTrait,
     path: TokenStream,
     // `Some` for a bare-param impl's final delegating impl: prepend its own `Self: T`
     // registrations to each method body.
@@ -481,7 +621,8 @@ fn emit_impl_items_delegate(
                 if !crate::extract_cfg_attrs(attrs).is_empty() {
                     continue;
                 }
-                let mut sig = sig.clone();
+                let mut sig =
+                    trait_declared_signature(trait_, impl_, sig).unwrap_or_else(|| sig.clone());
                 for (ix, input) in sig.inputs.iter_mut().enumerate() {
                     input.reduce_pat(ix);
                 }
@@ -3323,6 +3464,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                     {
                         #{emit_impl_items_delegate(
                             impl_,
+                            trait_,
                             quote!(
                                 <Self as #{name!("shadowing_module")}::#{name!("ranked_traits")}::#{name!("{}Ranked", &trait_.ident)}
                                 #{impl_.trait_.as_ref().unwrap().1.segments.last().unwrap().arguments.insert(*rank_loc, initial_rank.clone())} >

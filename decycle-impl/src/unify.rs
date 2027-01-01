@@ -60,6 +60,10 @@ impl Params {
         Self::of_params(&im.generics.params)
     }
 
+    pub(crate) fn of_generics(generics: &syn::Generics) -> Self {
+        Self::of_params(&generics.params)
+    }
+
     /// The parameters among `params`.
     pub(crate) fn of_params<'p>(params: impl IntoIterator<Item = &'p GenericParam>) -> Self {
         let mut p = Params::none();
@@ -80,7 +84,7 @@ impl Params {
         p
     }
 
-    fn none() -> Self {
+    pub(crate) fn none() -> Self {
         Params {
             names: HashSet::new(),
             consts: HashSet::new(),

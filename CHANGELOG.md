@@ -27,6 +27,17 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   ```
 
   Such a program used to compile, and panicked once a call went past the floor there.
+- **Ranked: a generic impl may spell out an associated type in a signature.** With
+  `trait Mk<P> { type Out; fn mk(p: &P) -> Result<Self, Self::Out>; }`, the impl
+  `impl<P> Mk<P> for A where B: Mk<P>`, with `type Out = i64` and
+  `fn mk(p: &P) -> Result<Self, i64>`, failed with `E0053` and `E0308` (expected
+  `<A as MkRanked…<…, P>>::Out`, found `i64`). The public impl forwards to the ranked twin and
+  takes its associated types from it, through a `where` clause that names `P`. There rustc does not
+  see that the twin's `Out` is `i64`, so the impl's own signature did not match the trait's. Now the
+  public impl uses the trait's signature. The same held for a generic self type
+  (`impl<S> Vis for A<S>`), and for an associated type that the trait bounds
+  (`type Error: Into<String>`) or a bound fixes (`B: Tr<A, Error = String>`). An impl without
+  generic parameters was not affected.
 
 ## [0.9.2] — 2027-01-02
 

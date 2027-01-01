@@ -50,8 +50,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     of a path (`Vec<Box<Stmt>>` gives `Box<Stmt>`), and in any other type itself
     (`[Box<Value<S>>; 2]` gives `Box<Value<S>>`, `(Stmt<S>, Leaf)` gives `Stmt<S>` and `Leaf`,
     `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`), so every path type inside a type is looked at. A
-    closure can peel less (only `Box`, say) or name other types. It should return parts of its
-    input: one that keeps returning new, larger types never ends.
+    closure can peel less (only `Box`, say) or name other types. A type it gives again within one
+    bound is the same candidate, peeled once, and an edge back to itself or to a candidate above it
+    on the way down is dropped, so a `peel` that gives its input back, or goes round in a circle,
+    ends and makes no loop of its own. It should return parts of its input: one that keeps
+    returning new, larger types never ends.
   - A part reaches an `in_module = true` node when it is a path type, its path equals the node's
     type, the traits are equal, and the two headers match: one side's generic parameters can be
     given arguments that make it the other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above.

@@ -1651,8 +1651,38 @@ fn the_peel_closure_decides() {
     assert!(premises(&g, 0).is_empty());
 }
 
+/// A `peel` that gives a type back, with its parts, gives the graph `peel_generic_args` gives: an
+/// edge from a part to itself, or to a part on its way down from the bounded type, would only close
+/// a loop, which says nothing about a proof, so it is dropped. Such a `peel` used to give each
+/// `in_module = false` node an edge to itself.
+#[test]
+fn a_peel_that_gives_its_input_back_makes_no_loops() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Vec<Box<Stmt>>: Tr {}
+            impl Tr for Stmt where Expr: Tr, Wrap<Wrap<Expr>>: Tr {}
+        }
+    };
+    let again = |ty: &Type| -> Vec<Type> {
+        let mut out = vec![ty.clone()];
+        out.extend(peel_generic_args(ty));
+        // And back up, to the bounded type.
+        if tokens(ty) == "Expr" {
+            out.push(parse_quote!(Wrap<Wrap<Expr>>));
+        }
+        out
+    };
+    let looped = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), again);
+    let plain = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(nodes(&looped), nodes(&plain));
+    assert_eq!(edges(&looped), edges(&plain));
+    assert!(decompose(&looped).1.iter().all(|(a, b)| a != b || *a < 2));
+}
+
 /// Within one impl, `peel` is called once per path, and a path it returns again is not looked at
-/// again, so a `peel` that goes round in a circle still ends. A path with no segments is left out.
+/// again, so a `peel` that goes round in a circle still ends. An edge back to a part on the way down
+/// from the bounded type is dropped: `Ring<B>` gives `Ring<A>`, but below `Ring<A>: Tr` that is no
+/// edge (it used to be `5 -> 4`). A path with no segments is left out.
 #[test]
 fn peel_is_called_once_per_path_within_an_impl() {
     let m: syn::ItemMod = parse_quote! {
@@ -1714,8 +1744,8 @@ fn peel_is_called_once_per_path_within_an_impl() {
     assert_eq!(
         edges(&g),
         strings(&[
-            "0 -> 4", "0 -> 5", "0 -> 6", "1 -> 8", "4 -> 5", "5 -> 2", "5 -> 4", "6 -> 7",
-            "7 -> 3", "7 -> 6", "8 -> 9", "9 -> 2", "9 -> 8",
+            "0 -> 4", "0 -> 5", "0 -> 6", "1 -> 8", "4 -> 5", "5 -> 2", "6 -> 7", "7 -> 3",
+            "8 -> 9", "9 -> 2",
         ])
     );
 }

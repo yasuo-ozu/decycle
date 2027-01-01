@@ -268,8 +268,8 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 ///
 /// A bound that reaches has a node with `in_module = false`, and so does each candidate on the way
 /// down to one that reaches. The edges go from the impl's node to the bound's node, from each
-/// `in_module = false` node to its parts on that way, and from each candidate that reaches to every
-/// `in_module = true` node it reaches:
+/// `in_module = false` node to its parts on that way (never back up it: see `peel` below), and from
+/// each candidate that reaches to every `in_module = true` node it reaches:
 ///
 /// ```text
 /// impl<S, A> Parse<A> for Expr<S> where Vec<Box<Stmt<S>>>: Parse<A>
@@ -322,8 +322,12 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// the path types in the type itself: `[Box<Value<S>>; 2]` gives `Box<Value<S>>`, and
 /// `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`. A closure can give other types: one that knows
 /// that `<Wrap<Stmt> as Proj>::Y` is `Stmt` can give `Stmt`. A path type with no segments is
-/// skipped, and so is a type `peel` gives again within one bound, so a `peel` that goes round in a
-/// circle still ends. One that keeps giving larger types never ends.
+/// skipped. A type `peel` gives again within one bound is the candidate it already is: it is not
+/// peeled again, and it gets an edge from each candidate that gives it, except from itself and from
+/// a candidate below it on the way down from the bounded type. Such an edge would only close a loop
+/// among the bound's parts, which says nothing about a proof, so it is dropped: a `peel` that gives
+/// its input back, or goes round in a circle, ends, and makes no loop of its own. One that keeps
+/// giving larger types never ends.
 ///
 /// Paths are compared as written: no prefix is trimmed. So `self::Stmt` does not reach a node for
 /// `Stmt`, and listing `self::Tr` does not list `Tr`.
@@ -667,38 +671,56 @@ impl<'a> Source<'a> {
         self_is.visit_path_mut(&mut trait_path);
         let trait_path = &trait_path;
 
-        // Each candidate once, depth first from the bounded type, with the keys of those `peel`
-        // returned for it.
+        // Each candidate once, depth first from the bounded type, with the positions of those
+        // `peel` returned for it. An edge back to the candidate itself, or to one on its way down
+        // from the bounded type, would only close a loop among the parts, which says nothing about
+        // a proof: it is dropped.
         let mut ids: HashMap<String, usize> = HashMap::new();
-        let mut found: Vec<(Type, Vec<String>)> = Vec::new();
-        let mut stack = vec![root];
-        while let Some(ty) = stack.pop() {
+        let mut found: Vec<Type> = Vec::new();
+        let mut inside: Vec<Vec<usize>> = Vec::new();
+        let mut on_the_way: Vec<bool> = Vec::new();
+        ids.insert(root.to_token_stream().to_string(), 0);
+        let below = self.peeled(&root);
+        found.push(root);
+        inside.push(Vec::new());
+        on_the_way.push(true);
+        // The candidates on the way down, each with what `peel` returned for it and how many of
+        // those are looked at.
+        let mut way: Vec<(usize, Vec<Type>, usize)> = vec![(0, below, 0)];
+        while let Some((at, below, looked)) = way.last_mut() {
+            let (at, ty) = match below.get(*looked) {
+                Some(ty) => {
+                    *looked += 1;
+                    (*at, ty.clone())
+                }
+                None => {
+                    on_the_way[*at] = false;
+                    way.pop();
+                    continue;
+                }
+            };
             let key = ty.to_token_stream().to_string();
-            if ids.contains_key(&key) {
-                continue;
+            let part = match ids.get(&key) {
+                Some(&part) if on_the_way[part] => continue,
+                Some(&part) => part,
+                None => {
+                    let part = found.len();
+                    ids.insert(key, part);
+                    let below = self.peeled(&ty);
+                    found.push(ty);
+                    inside.push(Vec::new());
+                    on_the_way.push(true);
+                    way.push((part, below, 0));
+                    part
+                }
+            };
+            if !inside[at].contains(&part) {
+                inside[at].push(part);
             }
-            ids.insert(key.clone(), found.len());
-            let peel = &mut *self.peel;
-            let inside = self.peeled.entry(key).or_insert_with(|| {
-                let mut inside = peel(&ty);
-                inside.retain(|t| !is_empty_path(t));
-                inside
-            });
-            let keys = inside
-                .iter()
-                .map(|t| t.to_token_stream().to_string())
-                .collect();
-            stack.extend(inside.iter().rev().cloned());
-            found.push((ty, keys));
         }
-        // Every key returned was put on the stack, so it has an id.
-        let inside: Vec<Vec<usize>> = found
-            .iter()
-            .map(|(_, keys)| keys.iter().map(|k| ids[k]).collect())
-            .collect();
         let reaches: Vec<Vec<N>> = found
             .iter()
-            .map(|(ty, _)| self.reached(ty, trait_path, index))
+            .map(|ty| self.reached(ty, trait_path, index))
             .collect();
 
         // Keep the candidates that reach, and those on the way down to them.
@@ -732,13 +754,27 @@ impl<'a> Source<'a> {
             .zip(reaches)
             .enumerate()
             .filter(|(i, _)| kept[*i])
-            .map(|(_, (((ty, _), inside), reaches))| Part {
+            .map(|(_, ((ty, inside), reaches))| Part {
                 ty,
                 inside: inside.iter().filter_map(|&j| position[j]).collect(),
                 reaches,
             })
             .collect();
         Some((binder, trait_path.clone(), parts))
+    }
+
+    /// What `peel` returns for `ty`, path types with no segments left out. `peel` is called once
+    /// per type.
+    fn peeled(&mut self, ty: &Type) -> Vec<Type> {
+        let peel = &mut *self.peel;
+        self.peeled
+            .entry(ty.to_token_stream().to_string())
+            .or_insert_with(|| {
+                let mut inside = peel(ty);
+                inside.retain(|t| !is_empty_path(t));
+                inside
+            })
+            .clone()
     }
 
     /// The `in_module = true` nodes the candidate `ty` of a bound with trait `trait_path` reaches.

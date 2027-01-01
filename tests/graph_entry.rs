@@ -1472,6 +1472,74 @@ fn structural_takes_a_cycle_through_a_bound_on_a_qualified_path() {
     check_projection!(projection_structural);
 }
 
+/// One impl per `#[cfg]`: two impls with one header, of which one is compiled. Each is a node, and
+/// the rebuild matches them to the impls in order. It used to reject the graph.
+macro_rules! cfg_alternatives {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::boxed::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::boxed::Tr;
+
+            pub struct Expr(pub Option<Box<Stmt>>);
+            pub struct Stmt(pub Box<Expr>);
+
+            #[cfg(all())]
+            impl crate::boxed::Tr for Expr
+            where
+                Stmt: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |s| s.depth() + 1)
+                }
+            }
+
+            #[cfg(any())]
+            impl crate::boxed::Tr for Expr
+            where
+                Stmt: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    1000
+                }
+            }
+
+            impl crate::boxed::Tr for Stmt
+            where
+                Expr: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.depth()
+                }
+            }
+        }
+    };
+}
+
+cfg_alternatives!(cfg_alternatives_ranked, ranked_with_graph);
+cfg_alternatives!(cfg_alternatives_structural, structural_with_graph);
+
+macro_rules! check_cfg_alternatives {
+    ($m:ident) => {{
+        use $m::{Expr, Stmt};
+        let mut e = Expr(None);
+        for _ in 0..30 {
+            e = Expr(Some(Box::new(Stmt(Box::new(e)))));
+        }
+        assert_eq!(crate::boxed::Tr::depth(&e), 30, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_impls_with_one_header_under_cfg() {
+    check_cfg_alternatives!(cfg_alternatives_ranked);
+}
+
+#[test]
+fn structural_takes_impls_with_one_header_under_cfg() {
+    check_cfg_alternatives!(cfg_alternatives_structural);
+}
+
 /// `recurse_level = 0` is a compile error from both ranked entry points, as from the attribute.
 /// They used to take it: the module compiled, and a call that reached the floor panicked at run
 /// time. The module comes out as given, its markers taken, so code that uses its items gets no

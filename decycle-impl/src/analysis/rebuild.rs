@@ -66,13 +66,15 @@ use template_quote::{quote, ToTokens};
 ///
 /// An impl is the impl of an `in_module = true` node when its whole header (generic parameters,
 /// self type and trait) is the node's, token for token. Only nodes with `in_module = true` are
-/// matched: a node with `in_module = false` can have the same header. Other items are left as
-/// written.
+/// matched: a node with `in_module = false` can have the same header. Impls with one header (one
+/// per `#[cfg]`, say) take the nodes of that header in order, the order in which `analyze_items`
+/// makes them; when there is one node, each such impl takes it. Other items are left as written.
 ///
 /// An error if a node has an empty self type or trait, or if, among the nodes with
-/// `in_module = true`, one has a self type that is not a path, two have one whole header, two types
-/// spelled bare or two traits have the same last segment (they would be spelled alike), or a trait
-/// is not the trait its last segment names in the module.
+/// `in_module = true`, one has a self type that is not a path, two or more have one whole header
+/// but the module has another number of impls with it, two types spelled bare or two traits have
+/// the same last segment (they would be spelled alike), or a trait is not the trait its last
+/// segment names in the module.
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
@@ -115,23 +117,21 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     };
 
     let scope = Scope::of(&module, decycle);
-    let mut by_header: HashMap<String, usize> = HashMap::new();
+    // The `in_module = true` nodes of each whole header, in order, and the headers in the order of
+    // their first node.
+    let mut by_header: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut headers: Vec<String> = Vec::new();
     // The type of each `in_module = true` node that is spelled bare here: its last segment.
     let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     let mut by_name: HashMap<String, &PathKey> = HashMap::new();
     let mut traits_by_name: HashMap<String, &PathKey> = HashMap::new();
     for (i, node, self_path) in impls() {
         let header = header_key(&node.generics.params, self_path, &node.trait_path);
-        if by_header.insert(header.clone(), i).is_some() {
-            return Err(syn::Error::new(
-                node.ty.span(),
-                format!(
-                    "decycle: the graph has two nodes with `in_module = true` and the header \
-                     `{}`",
-                    header_written(&node.generics.params, self_path, &node.trait_path)
-                ),
-            ));
+        let nodes_of = by_header.entry(header.clone()).or_default();
+        if nodes_of.is_empty() {
+            headers.push(header);
         }
+        nodes_of.push(i);
         let (ty, trait_path) = (
             PathKey::from_ref(self_path),
             PathKey::from_ref(&node.trait_path),
@@ -173,18 +173,46 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         return Ok(module);
     };
 
-    // The impl of each `in_module = true` node, by its whole header.
-    let mut matched: Vec<(usize, usize)> = Vec::new();
+    // The impl of each `in_module = true` node, by its whole header. The impls of one header
+    // (`#[cfg]` alternatives) take its nodes in order, or all take its one node.
+    let mut impls_by_header: HashMap<String, Vec<usize>> = HashMap::new();
     for (k, item) in items.iter().enumerate() {
         let Item::Impl(im) = item else { continue };
         let Some((trait_path, self_path)) = node_header(im) else {
             continue;
         };
         let header = header_key(&im.generics.params, &self_path, &trait_path);
-        if let Some(&n) = by_header.get(&header) {
-            matched.push((k, n));
+        if by_header.contains_key(&header) {
+            impls_by_header.entry(header).or_default().push(k);
         }
     }
+    let mut matched: Vec<(usize, usize)> = Vec::new();
+    for header in &headers {
+        let nodes_of = &by_header[header];
+        let impls_of = impls_by_header.get(header).map_or(&[][..], Vec::as_slice);
+        match nodes_of[..] {
+            [n] => matched.extend(impls_of.iter().map(|&k| (k, n))),
+            _ if nodes_of.len() == impls_of.len() => {
+                matched.extend(impls_of.iter().copied().zip(nodes_of.iter().copied()))
+            }
+            _ => {
+                let node = &nodes[nodes_of[1]];
+                let self_path = path_of(&node.ty).expect("checked above");
+                return Err(syn::Error::new(
+                    node.ty.span(),
+                    format!(
+                        "decycle: the graph has {} nodes with `in_module = true` and the header \
+                         `{}`, but the module has {} impls with it; the nodes of one header are \
+                         matched to its impls in order, so there must be as many of each",
+                        nodes_of.len(),
+                        header_written(&node.generics.params, self_path, &node.trait_path),
+                        impls_of.len()
+                    ),
+                ));
+            }
+        }
+    }
+    matched.sort_unstable();
 
     for (k, n) in matched {
         let Item::Impl(im) = &mut items[k] else {

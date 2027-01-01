@@ -648,6 +648,41 @@ fn only_an_in_module_true_nodes_whole_header_is_matched() {
     );
 }
 
+/// Two impls with one header, each under its own `#[cfg]`, are two nodes with one header. The
+/// rebuild matches them in order, so each impl keeps its own bounds. It used to reject the graph
+/// ("two nodes with `in_module = true` and the header"), though `analyze_items` made it.
+#[test]
+fn impls_with_one_header_take_its_nodes_in_order() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            pub struct Expr;
+            #[cfg(all())]
+            impl crate::m::Tr for Expr where Stmt: crate::m::Tr {}
+            #[cfg(any())]
+            impl crate::m::Tr for Expr where Leaf: crate::m::Tr, u8: Copy {}
+            impl crate::m::Tr for Stmt {}
+            impl crate::m::Tr for Leaf {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr {}
+            pub struct Expr;
+            #[cfg(all())]
+            impl Tr for Expr where Stmt: Tr {}
+            #[cfg(any())]
+            impl Tr for Expr where u8: Copy, Leaf: Tr {}
+            impl Tr for Stmt {}
+            impl Tr for Leaf {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
 /// A hand-built graph that `analyze_items` would never give is a compile error that says what is
 /// wrong, not a panic or a silent drop.
 #[test]
@@ -684,8 +719,9 @@ fn a_malformed_graph_is_an_error() {
                 vec![node_true(parse_quote!(Expr)), node_true(parse_quote!(Expr))],
                 &[],
             ),
-            "decycle: the graph has two nodes with `in_module = true` and the header \
-             `impl Tr for Expr`",
+            "decycle: the graph has 2 nodes with `in_module = true` and the header \
+             `impl Tr for Expr`, but the module has 1 impls with it; the nodes of one header are \
+             matched to its impls in order, so there must be as many of each",
         ),
         (
             hand_built(vec![node_true(parse_quote!([Expr; 2]))], &[]),

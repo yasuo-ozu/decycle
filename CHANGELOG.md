@@ -114,9 +114,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the node
   types a bound names, so a bound on a projection that names none (`<Alias as Proj>::Y: Tr`, with
   `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph (`E0275`);
-  `<Wrap<Stmt> as Proj>::Y: Tr` works. A malformed hand-built graph (a node with an empty type or
-  trait, an `in_module = true` node whose type is not a path, two `in_module = true` nodes with one
-  header) is a compile error. Each such error comes with the module as given, its `#[decycle]`
+  `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header (one per `#[cfg]`, say) are one node
+  each, and take the nodes of that header in order; two or more such nodes and another number of
+  such impls are a compile error. A malformed hand-built graph (a node with an empty type or trait,
+  an `in_module = true` node whose type is not a path) is a compile error too. Each such error comes with the module as given, its `#[decycle]`
   markers taken, so code that uses the module's items gets no follow-on `E0432`. There is no
   `module = path` form.
 

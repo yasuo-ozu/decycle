@@ -535,10 +535,13 @@ pub fn process_module_at(
 ///   names none (`<Alias as Proj>::Y: Tr`, with `Y = Stmt`) is no cycle bound to it, even when a
 ///   custom `peel` gives `Stmt` for it, and the cycle fails with `E0275`. One whose own type names
 ///   a node type (`<Wrap<Stmt> as Proj>::Y: Tr`) works;
-/// - a hand-built graph with a node with an empty self type or trait, a node with
-///   `in_module = true` whose self type is not a path, or two nodes with `in_module = true` and one
-///   whole header, is a compile error. An edge to an `in_module = true` node writes that impl's
-///   self type and trait as they are, so add one by hand only for a bound spelled as them;
+/// - impls with one whole header (one per `#[cfg]`, say) take the `in_module = true` nodes of that
+///   header in order, as `analyze_items` makes them, or all take its one node. Two or more such
+///   nodes and another number of such impls are a compile error;
+/// - a hand-built graph with a node with an empty self type or trait, or a node with
+///   `in_module = true` whose self type is not a path, is a compile error. An edge to an
+///   `in_module = true` node writes that impl's self type and trait as they are, so add one by hand
+///   only for a bound spelled as them;
 /// - there is no `module = path` form.
 ///
 /// Each of these compile errors comes with the module as given, its `#[decycle]` markers taken, so

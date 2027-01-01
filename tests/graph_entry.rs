@@ -1472,6 +1472,57 @@ fn structural_takes_a_cycle_through_a_bound_on_a_qualified_path() {
     check_projection!(projection_structural);
 }
 
+pub mod defaulted {
+    #[decycle::decycle]
+    pub trait Tr<A = u8> {
+        fn n(&self) -> usize;
+    }
+}
+
+/// A default trait argument written on one side only: `Stmt: Tr` toward `impl Tr<u8> for Stmt`.
+/// The graph compares the arguments both sides have, so this is a cycle. It used to be missed
+/// (`E0275`). The ranked engine rejects a trait parameter with a default, so this runs on the
+/// structural engine only.
+#[expand_bridge::structural_with_graph(crate::defaulted::Tr)]
+pub mod default_argument {
+    #[decycle]
+    use crate::defaulted::Tr;
+
+    pub struct Expr(pub Option<Box<Stmt>>);
+    pub struct Stmt(pub Box<Expr>);
+
+    impl crate::defaulted::Tr for Expr
+    where
+        Stmt: crate::defaulted::Tr,
+    {
+        fn n(&self) -> usize {
+            1 + self
+                .0
+                .as_ref()
+                .map_or(0, |s| <Stmt as crate::defaulted::Tr>::n(s))
+        }
+    }
+
+    impl crate::defaulted::Tr<u8> for Stmt
+    where
+        Expr: crate::defaulted::Tr<u8>,
+    {
+        fn n(&self) -> usize {
+            <Expr as crate::defaulted::Tr>::n(&self.0)
+        }
+    }
+}
+
+#[test]
+fn structural_takes_a_cycle_with_a_default_argument_on_one_side() {
+    use default_argument::{Expr, Stmt};
+    let mut e = Expr(None);
+    for _ in 0..30 {
+        e = Expr(Some(Box::new(Stmt(Box::new(e)))));
+    }
+    assert_eq!(crate::defaulted::Tr::n(&e), 31);
+}
+
 /// One impl per `#[cfg]`: two impls with one header, of which one is compiled. Each is a node, and
 /// the rebuild matches them to the impls in order. It used to reject the graph.
 macro_rules! cfg_alternatives {

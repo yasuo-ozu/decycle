@@ -234,8 +234,12 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// it is a path type, its path and the bound's trait are the node's type and trait as
 /// [`PathKey`]s, and one header can be given arguments that make it the other. So
 /// `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both
-/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. A candidate that reaches is still
-/// peeled: `Wrap<Stmt>: Tr` can reach both `Wrap` and `Stmt`.
+/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. When the two traits have another
+/// number of type and const arguments, only the first ones, which both have, are compared: a trait
+/// can have defaults only for its last parameters, so `Stmt: Tr` reaches `impl Tr<u8> for Stmt`
+/// (`trait Tr<A = u8>`). The graph cannot see the default, so `Expr: Tr<u16>` reaches
+/// `impl Tr for Expr` too. A candidate that reaches is still peeled: `Wrap<Stmt>: Tr` can reach both
+/// `Wrap` and `Stmt`.
 ///
 /// `Self` in a bound is the impl's self type, wherever it is: in the bounded type, as a whole
 /// (`Self: TrB`) or inside it (`Box<Self>`, `Wrap<Self>`), and in the trait's arguments
@@ -784,13 +788,57 @@ impl<'a> Source<'a> {
 /// parameters `source`, match: the generic parameters of one side can be given arguments that make
 /// it the other. The paths are known to be equal as [`PathKey`]s, so only their arguments are
 /// matched, segment by segment. Associated-type constraints (`Out = u8`) select no impl, and are
-/// left out.
+/// left out. When the two traits have another number of type and const arguments, only the ones
+/// both have are matched (`Tr` and `Tr<u8>`, for `trait Tr<A = u8>`): a trait's defaults can only
+/// be its last parameters.
 fn header_matches(target: &NodeImpl, ty: &Path, trait_path: &Path, source: &Params) -> bool {
     let vars = Params::of_params(&target.generics.params);
-    let trait_path = without_constraints(trait_path);
-    let header = [target.ty.as_ref(), &target.matched_trait];
+    let mut trait_path = without_constraints(trait_path);
+    let mut header_trait = target.matched_trait.clone();
+    common_arguments(&mut header_trait, &mut trait_path);
+    let header = [target.ty.as_ref(), &header_trait];
     let bound = [ty, &trait_path];
     instance(&vars, source, header, bound) || instance(source, &vars, bound, header)
+}
+
+/// Cut the type and const arguments of the last segments of `a` and `b` to the ones both have, the
+/// first ones. Lifetimes are left as they are.
+fn common_arguments(a: &mut Path, b: &mut Path) {
+    fn count(path: &Path) -> usize {
+        match path.segments.last().map(|s| &s.arguments) {
+            Some(PathArguments::AngleBracketed(args)) => args
+                .args
+                .iter()
+                .filter(|a| matches!(a, GenericArgument::Type(_) | GenericArgument::Const(_)))
+                .count(),
+            _ => 0,
+        }
+    }
+    fn cut(path: &mut Path, keep: usize) {
+        let Some(segment) = path.segments.last_mut() else {
+            return;
+        };
+        let PathArguments::AngleBracketed(args) = &mut segment.arguments else {
+            return;
+        };
+        let mut kept = 0;
+        args.args = std::mem::take(&mut args.args)
+            .into_iter()
+            .filter(|a| match a {
+                GenericArgument::Type(_) | GenericArgument::Const(_) => {
+                    kept += 1;
+                    kept <= keep
+                }
+                _ => true,
+            })
+            .collect();
+        if args.args.is_empty() {
+            segment.arguments = PathArguments::None;
+        }
+    }
+    let keep = count(a).min(count(b));
+    cut(a, keep);
+    cut(b, keep);
 }
 
 /// Whether `pattern`, with the parameters `vars` as variables, can be made `target`, in the terms of

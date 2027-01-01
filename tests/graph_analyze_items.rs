@@ -437,6 +437,48 @@ fn a_bound_spelled_otherwise_than_the_header_is_kept() {
     );
 }
 
+/// A trait's default argument may be written on one side only (`trait Tr<A = u8>`): `Stmt: Tr`
+/// reaches `impl Tr<u8> for Stmt`, and `Expr: Tr<u8>` reaches `impl Tr for Expr`. When the two have
+/// another number of arguments, the ones both have are compared, since defaults can only be the
+/// last parameters. It used to be no match, and the cycle was missed (`E0275`). The bounds are kept
+/// as written, spelled otherwise than their headers.
+#[test]
+fn a_default_argument_on_one_side_still_reaches() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Stmt: Tr {}
+            impl Tr<u8> for Stmt where Expr: Tr<u8> {}
+            impl<A> Tr<A, u16> for Leaf where Expr: Tr<u16>, Stmt: Tr<u8, u32> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g)[3..],
+        strings(&[
+            "in_module = false Stmt : Tr",
+            "in_module = false Expr : Tr < u8 >",
+            "in_module = false Expr : Tr < u16 >",
+            "in_module = false Stmt : Tr < u8 , u32 >",
+        ])
+    );
+    // With no argument on one side, any argument on the other reaches (`Expr: Tr<u16>` toward
+    // `impl Tr for Expr`): the graph cannot see the default. The arguments both have must match:
+    // `Stmt: Tr<u8, u32>` reaches `impl Tr<u8> for Stmt`, but not `impl Tr<u16> for Stmt` (below).
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 3", "1 -> 4", "2 -> 5", "2 -> 6", "3 -> 1", "4 -> 0", "5 -> 0", "6 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 3, 4]]);
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<u16> for Stmt {}
+            impl Tr for Expr where Stmt: Tr<u8, u32> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(premises(&g, 1), strings(&["Stmt : Tr < u8 , u32 >"]));
+}
+
 /// A bound that reaches two `in_module = true` nodes keeps its `in_module = false` node, with an
 /// edge to each. It does even when it is spelled as one of the two headers (`A: Tr<V>` and
 /// `impl<V> Tr<V> for A`; the two impls of `C` overlap, but only the headers are read).

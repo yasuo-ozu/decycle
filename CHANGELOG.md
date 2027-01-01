@@ -55,6 +55,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - A part reaches an `in_module = true` node when it is a path type, its path equals the node's
     type, the traits are equal, and the two headers match: one side's generic parameters can be
     given arguments that make it the other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above.
+    When the two traits have another number of type and const arguments, only the first ones, which
+    both have, are compared, since defaults can only be a trait's last parameters: `Stmt: Tr`
+    reaches `impl Tr<u8> for Stmt` (`trait Tr<A = u8>`), and `Expr: Tr<u16>` reaches
+    `impl Tr for Expr`.
     `Self` in a bound is the impl's own type, wherever it is, and the bound's nodes hold that type
     in its place: in `impl Tr<Stmt> for Expr`, `Stmt: Tr<Self>` is `Stmt: Tr<Expr>`, `Wrap<Self>`
     is `Wrap<Expr>` (which reaches `impl Tr for Wrap<Expr>`), and a whole `Self: TrB` is

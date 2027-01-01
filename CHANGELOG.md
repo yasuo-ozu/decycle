@@ -22,6 +22,14 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   `#[decycle]` traits, as it already was for an opt-out bound that closes a cycle. So rustc does not
   overflow on the impls. An error found while the markers are read (a glob `#[decycle] use`,
   arguments on an inner `#[decycle]`) can still be followed by `E0275`.
+- **Structural: a `#[decycle]` supertrait off the cycle is reported by the engine.** With
+  `trait Eval: Base`, a type whose `Eval` impl is on a cycle but whose `Base` impl is not (for
+  example, when the cycle reaches `Base` only for another type, through a cross-trait bound) failed
+  with `E0277` on the engine's twin type (`__TermTerm_..: Base`). Now the engine reports it at the
+  `Eval` impl, says why, and suggests the ranked engine, which accepts such a module, or putting
+  that `Base` impl on the cycle. The module is then emitted without its markers and without the
+  global bounds on its `#[decycle]` traits, so no `E0275` follows. A supertrait implemented only
+  outside the module still gives `E0277`.
 
 ## [0.9.2] — 2027-01-02
 

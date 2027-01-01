@@ -4,7 +4,7 @@
 pub mod finalize;
 pub(crate) mod helper;
 mod nesting;
-mod opt_out;
+pub(crate) mod opt_out;
 pub(crate) mod peel;
 pub(crate) mod process_module;
 

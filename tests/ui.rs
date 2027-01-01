@@ -2639,6 +2639,121 @@ mod signatures {
 
         fn main() {}
     }
+
+    // The structural engine implements a cycle's traits for a stand-in type of each member, and
+    // only the traits on a cycle. Here `Term: Eval` is on the cycle, but its supertrait `Base` is
+    // reached only through another type's cross-trait bound, so `Term: Base` is not. This used to
+    // fail with an E0277 on the stand-in (`__TermTerm_..: Base`). The ranked engine accepts it
+    // (`ranked_cross` in `tests/decycle_supertraits.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "#[decycle(structural)]: `Term: Eval` is on a cycle, but `Term: Base` is not, and `Base` is a supertrait of `Eval`. This engine implements `Eval` for a stand-in type of `Term` that implements only the traits `Term` has on a cycle, so the stand-in lacks `Base` (rustc would report E0277 on it). Use the ranked engine (`#[decycle]` without `structural`), which accepts this, or put `Term: Base` on the cycle too.",
+        should_spanned = "Term",
+        error_count = 1
+    )]
+    mod structural_supertrait_off_cycle {
+        #[decycle::decycle(structural)]
+        pub mod s {
+            #[decycle]
+            pub trait Base {
+                fn base(&self) -> u32;
+            }
+            #[decycle]
+            pub trait Eval: Base {
+                fn eval(&self) -> u32;
+            }
+            pub struct Expr(pub Option<Box<Term>>);
+            pub struct Term(pub Option<Box<Expr>>);
+            impl Base for Expr
+            where
+                Term: Eval,
+            {
+                fn base(&self) -> u32 {
+                    self.0.as_ref().map_or(1, |t| t.eval() + 1)
+                }
+            }
+            impl Base for Term
+            where
+                Expr: Base,
+            {
+                fn base(&self) -> u32 {
+                    self.0.as_ref().map_or(1, |e| e.base() + 1)
+                }
+            }
+            impl Eval for Expr
+            where
+                Term: Eval,
+            {
+                fn eval(&self) -> u32 {
+                    self.0.as_ref().map_or(0, |t| t.eval() + 1)
+                }
+            }
+            impl Eval for Term
+            where
+                Expr: Base,
+            {
+                fn eval(&self) -> u32 {
+                    self.0.as_ref().map_or(0, |e| e.base() + 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same for an acyclic supertrait, written as `where Self: Base`: one error per member.
+    #[subcrate(
+        ::decycle,
+        should_error = "#[decycle(structural)]: `Expr: Eval` is on a cycle, but `Expr: Base` is not, and `Base` is a supertrait of `Eval`. This engine implements `Eval` for a stand-in type of `Expr` that implements only the traits `Expr` has on a cycle, so the stand-in lacks `Base` (rustc would report E0277 on it). Use the ranked engine (`#[decycle]` without `structural`), which accepts this, or put `Expr: Base` on the cycle too.",
+        should_error = "#[decycle(structural)]: `Term: Eval` is on a cycle, but `Term: Base` is not, and `Base` is a supertrait of `Eval`. This engine implements `Eval` for a stand-in type of `Term` that implements only the traits `Term` has on a cycle, so the stand-in lacks `Base` (rustc would report E0277 on it). Use the ranked engine (`#[decycle]` without `structural`), which accepts this, or put `Term: Base` on the cycle too.",
+        error_count = 2
+    )]
+    mod structural_supertrait_acyclic {
+        #[decycle::decycle(structural)]
+        pub mod s {
+            #[decycle]
+            pub trait Base {
+                fn base(&self) -> u32;
+            }
+            #[decycle]
+            pub trait Eval
+            where
+                Self: Base,
+            {
+                fn eval(&self) -> u32;
+            }
+            pub struct Expr(pub Option<Box<Term>>);
+            pub struct Term(pub Option<Box<Expr>>);
+            impl Base for Expr {
+                fn base(&self) -> u32 {
+                    2
+                }
+            }
+            impl Base for Term {
+                fn base(&self) -> u32 {
+                    3
+                }
+            }
+            impl Eval for Expr
+            where
+                Term: Eval,
+            {
+                fn eval(&self) -> u32 {
+                    self.base() + self.0.as_ref().map_or(0, |t| t.eval())
+                }
+            }
+            impl Eval for Term
+            where
+                Expr: Eval,
+            {
+                fn eval(&self) -> u32 {
+                    self.0.as_ref().map_or(0, |e| e.eval())
+                }
+            }
+        }
+
+        fn main() {}
+    }
 }
 
 /// Names spelled by a path opt out of the cycle; wrappers and peeled bounds.

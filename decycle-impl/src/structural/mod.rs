@@ -184,6 +184,20 @@ fn expand(
     if sccs.is_empty() {
         return Ok(as_written(module, scope));
     }
+    // On this error, emit the module with its markers taken and without the routed traits' global
+    // bounds, as the ranked engine does. Then rustc does not overflow on its impls.
+    if let Err(e) = check_supertraits_on_cycle(&model, &sccs, &decycle_traits) {
+        let routed: HashSet<Ident> = decycle_traits
+            .iter()
+            .filter_map(|t| syn::parse_str(t).ok())
+            .collect();
+        for item in brace_items.iter_mut() {
+            *item = crate::ranked::opt_out::quiet(item.clone(), &routed);
+        }
+        let err = e.to_compile_error();
+        let module = as_written(module, scope);
+        return Ok(quote! { #err #module });
+    }
 
     // The impls of one cycle share their non-cyclic premises. A terminator impl reaches the other
     // members through their natural impls, which need their own leaf premises. Plain Rust proves
@@ -276,6 +290,61 @@ fn expand(
             #out
         }
     })
+}
+
+/// Reject a cycle pair `(T, Sub)` whose trait `Sub`, declared in the module, has a `#[decycle]`
+/// supertrait `Sup` that the module implements for `T`, but not on a cycle. The terminator of `T`
+/// implements only the pairs on a cycle, so its impl of `Sub` would fail with `E0277`
+/// (`__TTerm: Sup`). A supertrait implemented only outside the module is left to rustc: a blanket
+/// impl there may cover the terminator.
+fn check_supertraits_on_cycle(
+    model: &Model,
+    sccs: &[Scc],
+    routed: &HashSet<String>,
+) -> syn::Result<()> {
+    let on_cycle = |ty: &str, tr: &str| sccs.iter().any(|scc| scc.contains(ty, tr));
+    let mut errors: Option<syn::Error> = None;
+    for im in &model.impls {
+        let (ty, sub) = (im.self_ident.to_string(), &im.trait_key);
+        let Some(decl) = model.traits.get(sub).filter(|_| on_cycle(&ty, sub)) else {
+            continue;
+        };
+        // `trait Sub: Sup` or `trait Sub where Self: Sup`.
+        let on_self = crate::names::type_predicates(&decl.generics)
+            .filter(|pt| matches!(&pt.bounded_ty, Type::Path(tp) if tp.path.is_ident("Self")))
+            .flat_map(|pt| &pt.bounds);
+        for bound in decl.supertraits.iter().chain(on_self) {
+            let syn::TypeParamBound::Trait(tb) = bound else {
+                continue;
+            };
+            let Some(sup) = trait_key(&tb.path).filter(|k| routed.contains(k)) else {
+                continue;
+            };
+            let implemented = model
+                .impls
+                .iter()
+                .any(|other| other.trait_key == sup && other.self_ident == im.self_ident);
+            if !implemented || on_cycle(&ty, &sup) {
+                continue;
+            }
+            let e = syn::Error::new_spanned(
+                &im.item.self_ty,
+                format!(
+                    "#[decycle(structural)]: `{ty}: {sub}` is on a cycle, but `{ty}: {sup}` is not, \
+                     and `{sup}` is a supertrait of `{sub}`. This engine implements `{sub}` for a \
+                     stand-in type of `{ty}` that implements only the traits `{ty}` has on a \
+                     cycle, so the stand-in lacks `{sup}` (rustc would report E0277 on it). Use \
+                     the ranked engine (`#[decycle]` without `structural`), which accepts this, or \
+                     put `{ty}: {sup}` on the cycle too."
+                ),
+            );
+            match &mut errors {
+                Some(all) => all.combine(e),
+                None => errors = Some(e),
+            }
+        }
+    }
+    errors.map_or(Ok(()), Err)
 }
 
 /// Give each cycle's impls the premises of the impls their cyclic bounds reach, in place.

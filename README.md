@@ -200,7 +200,7 @@ mod cycle {
 | Generic arg instantiated with an **anonymous type** (closure, `async` block, `-> impl Trait` value) | ✗ when `support_infinite_cycle = true` (see the note below) | **✓** |
 | Arg mentioning `Self`: **`fn(&Self)`** / **`&dyn Fn(&Self)`** | ✗ | **✓** |
 | Non-`#[decycle]` **supertrait** on the trait | **✓** | ✗ |
-| `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types |
+| `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types (see *Limitations* under the structural unroll) |
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
 | Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | only through the trait's path (`<Stmt as crate::m::Tr>::run(..)`); by the bare name it is an opaque projection | **✓** |
 
@@ -513,6 +513,14 @@ mod ast {
 **Limitations.** The cast works on one concrete type, so a cycle cannot recurse across **several
 instantiations** of a generic method. Use the ranked engine for that. See
 [Two algorithms](#two-algorithms) for the full comparison.
+
+A twin implements only the traits its type has on a cycle. So with a `#[decycle]` supertrait
+(`trait Eval: Base`), `Term: Base` must be on a cycle whenever `Term: Eval` is. If the module
+implements `Base` for `Term` but not on a cycle (for example, when the cycle reaches `Base` only
+for another type, through a cross-trait bound), the engine reports this with its own error. Use
+the ranked engine then, or put `Term: Base` on the cycle: a `Self: Base` bound on the `Eval` impl
+does it when `Base`'s impl leads back into the cycle. A supertrait implemented only outside the
+module fails with `E0277` on the twin.
 
 </details>
 

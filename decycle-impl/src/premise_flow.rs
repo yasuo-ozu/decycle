@@ -9,7 +9,9 @@
 //!   other's real predicates. A cycle's own edges are never shared: the engine ranks or strips
 //!   them. An impl only inherits from its `sources`. An impl that shares no obligation path (a
 //!   standalone impl, or a member of another cycle) gets nothing, so it gains no premise that
-//!   would reject valid code.
+//!   would reject valid code. Two impls may use one name for different things, so a premise is
+//!   copied only along bounds that map each parameter it names to itself (`SameNames`). This pass
+//!   keeps what the other cannot say, such as a projection for the ranked engine.
 //! - **Along the bounds** (`mapped_premises`): by name cannot reach an impl of another trait
 //!   (`Expr: Eval` needing `Term: Size`), nor map a parameter named differently on each side. An
 //!   impl `J` is reached by the bound `X: Tr<..>` of an impl `I` when `J`'s header matches the
@@ -48,7 +50,7 @@ use syn::{
 use template_quote::quote;
 
 use crate::names::{bare_ident, local_type_head_ident, strip_parens};
-use crate::unify::{parenthesize, spelling, Apply, Matcher, Names, Params, Reading, Subst};
+use crate::unify::{parenthesize, spelling, Apply, Matcher, Names, Params, Reading, Subst, Value};
 
 /// One cyclic bound of an impl: the bound `trait_path` on `target`, a cycle member's type. A
 /// wrapped bound (`Box<Term<S>>: Size<T>`) is followed to the member inside it (`Term<S>`).
@@ -141,9 +143,12 @@ pub(crate) fn share_premises(
     respell: Respell,
     by_name: &[(Vec<usize>, Vec<Vec<usize>>)],
 ) -> bool {
-    let along_bounds = {
+    let (along_bounds, same_names) = {
         let written: Vec<&ItemImpl> = impls.iter().map(|im| &**im).collect();
-        mapped_premises(&written, edges, is_edge, respell)
+        (
+            mapped_premises(&written, edges, is_edge, respell),
+            SameNames::new(&written, edges),
+        )
     };
     let mut changed = false;
     for (members, sources) in by_name {
@@ -153,7 +158,9 @@ pub(crate) fn share_premises(
             .filter(|(k, _)| members.contains(k))
             .map(|(_, im)| &mut **im)
             .collect();
-        changed |= share_side_predicates_scoped(&mut group, is_edge, sources);
+        let carries =
+            |i: usize, j: usize, p: &WherePredicate| same_names.carries(members[i], members[j], p);
+        changed |= share_side_predicates_scoped(&mut group, is_edge, sources, &carries);
     }
     for (im, add) in impls.iter_mut().zip(along_bounds) {
         changed |= add_premises(im, add);
@@ -363,11 +370,13 @@ fn key(p: &WherePredicate) -> String {
 /// `sources[i]` are the indices of the impls `impls[i]` may inherit from: those it can reach.
 /// `is_edge` marks the cycle's edges, which are never shared. A predicate is only added to an impl
 /// that declares every generic parameter it names, so members with different parameters stay
-/// well-formed.
+/// well-formed. `carries(i, j, p)` says whether predicate `p` of `impls[j]` means the same in
+/// `impls[i]` (`SameNames::carries`); one that does not is left to the pass along the bounds.
 fn share_side_predicates_scoped(
     impls: &mut [&mut ItemImpl],
     is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
     sources: &[Vec<usize>],
+    carries: &dyn Fn(usize, usize, &WherePredicate) -> bool,
 ) -> bool {
     debug_assert_eq!(impls.len(), sources.len());
     let mut changed = false;
@@ -392,7 +401,7 @@ fn share_side_predicates_scoped(
         let mut seen: HashSet<String> = HashSet::new();
         for j in sources[i].iter() {
             for p in &shareable[*j] {
-                if seen.insert(quote!(#p).to_string()) {
+                if carries(i, *j, p) && seen.insert(quote!(#p).to_string()) {
                     union.push(p.clone());
                 }
             }
@@ -455,6 +464,134 @@ fn share_side_predicates_scoped(
         changed = true;
     }
     changed
+}
+
+/// Which premises the by-name pass may copy as written.
+///
+/// Two impls may use one name for different things. In `impl<T> Tr for A<T> where B<u8>: Tr,
+/// T: Clone` and `impl<T> Tr for B<(T, u16)> where A<u16>: Tr`, the second reaches `A<u16>`, so it
+/// needs `u16: Clone` (which the pass along the bounds gives), not `T: Clone`. So a premise is
+/// copied by name only to an impl whose bounds lead to the premise's impl along a path where each
+/// bound maps every parameter the premise names to the parameter of the same name. There the
+/// premise means the same.
+struct SameNames {
+    params: Vec<Params>,
+    /// `hops[i]`: each impl a bound of `impls[i]` reaches, with the parameters of that impl the
+    /// bound maps to the parameter of the same name of `impls[i]`.
+    hops: Vec<Vec<(usize, HashSet<String>)>>,
+}
+
+impl SameNames {
+    fn new(impls: &[&ItemImpl], edges: &[Vec<CycleEdge>]) -> Self {
+        let params: Vec<Params> = impls.iter().map(|im| Params::of(im)).collect();
+        let mut hops: Vec<Vec<(usize, HashSet<String>)>> = vec![Vec::new(); impls.len()];
+        for (i, im_edges) in edges.iter().enumerate() {
+            for edge in im_edges {
+                for &j in &edge.candidates {
+                    let same = match match_header(impls[j], &params[j], edge, &params[i]) {
+                        Some(subst) => subst
+                            .iter()
+                            .filter(|(name, value)| maps_to_itself(name, value, &params[i]))
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                        // A header the matcher cannot take apart (`B<fn(T)>`), spelled as the
+                        // bound is: each parameter both impls declare stands for itself.
+                        None if spelled_as_bound(impls[j], edge) => {
+                            let (own, receiver) = (&params[j], &params[i]);
+                            own.names
+                                .intersection(&receiver.names)
+                                .chain(own.lifetimes.intersection(&receiver.lifetimes))
+                                .cloned()
+                                .collect()
+                        }
+                        None => continue,
+                    };
+                    hops[i].push((j, same));
+                }
+            }
+        }
+        SameNames { params, hops }
+    }
+
+    /// Whether `p`, a premise of impl `j`, means the same in impl `i`, which may then take it as
+    /// written. Some path of bounds must lead from `i` to `j` and map each parameter of `j` that
+    /// `p` names to itself. A name `i` declares as a parameter and `j` does not is refused: in `i`
+    /// it would mean that parameter.
+    fn carries(&self, i: usize, j: usize, p: &WherePredicate) -> bool {
+        let names = Names::of_predicate(p);
+        let free = |l: &&String| !names.bound.contains(*l);
+        let (own, receiver) = (&self.params[j], &self.params[i]);
+        if names
+            .idents
+            .iter()
+            .any(|n| receiver.names.contains(n) && !own.names.contains(n))
+            || names
+                .lifetimes
+                .iter()
+                .filter(free)
+                .any(|l| receiver.lifetimes.contains(l) && !own.lifetimes.contains(l))
+        {
+            return false;
+        }
+        let need: HashSet<&String> = names
+            .idents
+            .iter()
+            .filter(|n| own.names.contains(*n))
+            .chain(
+                names
+                    .lifetimes
+                    .iter()
+                    .filter(free)
+                    .filter(|l| own.lifetimes.contains(*l)),
+            )
+            .collect();
+        let mut seen = vec![false; self.hops.len()];
+        let mut todo = vec![i];
+        seen[i] = true;
+        while let Some(k) = todo.pop() {
+            for (next, same) in &self.hops[k] {
+                if !need.iter().all(|n| same.contains(*n)) {
+                    continue;
+                }
+                if *next == j {
+                    return true;
+                }
+                if !seen[*next] {
+                    seen[*next] = true;
+                    todo.push(*next);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Whether `j`'s header is spelled as `edge` is: the arguments of its self type and of its trait.
+fn spelled_as_bound(j: &ItemImpl, edge: &CycleEdge) -> bool {
+    let trait_args = |path: &Path| path.segments.last().map(|s| spelling(&s.arguments));
+    j.trait_.as_ref().is_some_and(|(_, path, _)| {
+        trait_args(path).is_some() && trait_args(path) == trait_args(&edge.trait_path)
+    }) && matches!(
+        (last_args_of_type(&j.self_ty), last_args_of_type(&edge.target)),
+        (Some(a), Some(b)) if spelling(a) == spelling(b)
+    )
+}
+
+/// Whether a bound maps parameter `name` of the impl it reaches to the parameter of the same name
+/// of the impl naming it (`receiver`).
+fn maps_to_itself(name: &str, value: &Value, receiver: &Params) -> bool {
+    match value {
+        Value::Type(ty) => {
+            matches!(strip_parens(ty), Type::Path(TypePath { qself: None, path })
+                if path.is_ident(name))
+                && receiver.names.contains(name)
+        }
+        Value::Const(syn::Expr::Path(ep)) => {
+            ep.qself.is_none() && ep.path.is_ident(name) && receiver.names.contains(name)
+        }
+        Value::Const(_) => false,
+        Value::Lifetime(l) => l.to_string() == name && receiver.lifetimes.contains(name),
+    }
 }
 
 /// The generic parameter idents an impl declares.
@@ -924,8 +1061,26 @@ mod tests {
             }
             _ => false,
         };
-        let edges: Vec<Vec<CycleEdge>> = refs
+        let edges = edges_by_head(&refs);
+        mapped_premises(&refs, &edges, &is_edge, respell)
             .iter()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| spelling(p).chars().filter(|c| !c.is_whitespace()).collect())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A bound `X: Tr<..>` as an edge to each impl of `Tr` whose self type has `X`'s head.
+    fn edges_by_head(refs: &[&ItemImpl]) -> Vec<Vec<CycleEdge>> {
+        let head = |ty: &Type| crate::names::local_type_head_ident(strip_parens(ty));
+        let trait_of = |im: &ItemImpl| {
+            im.trait_
+                .as_ref()
+                .map(|(_, p, _)| p.segments.last().unwrap().ident.clone())
+        };
+        refs.iter()
             .map(|im| {
                 let mut out = Vec::new();
                 for pt in crate::names::type_predicates(&im.generics) {
@@ -965,14 +1120,6 @@ mod tests {
                     }
                 }
                 out
-            })
-            .collect();
-        mapped_premises(&refs, &edges, &is_edge, respell)
-            .iter()
-            .map(|ps| {
-                ps.iter()
-                    .map(|p| spelling(p).chars().filter(|c| !c.is_whitespace()).collect())
-                    .collect()
             })
             .collect()
     }
@@ -1412,5 +1559,91 @@ mod tests {
         // Every lap wraps one more `Vec`; the walk gives up after `2n + 2` bounds.
         assert!(got[0].len() <= 6, "{:?}", got[0]);
         assert_eq!(got[0][0], "Vec<T>:Clone");
+    }
+
+    /// Whether the by-name pass may copy premise `p` of `impls[j]` into `impls[i]`.
+    fn carries(impls: &[ItemImpl], i: usize, j: usize, p: WherePredicate) -> bool {
+        let refs: Vec<&ItemImpl> = impls.iter().collect();
+        SameNames::new(&refs, &edges_by_head(&refs)).carries(i, j, &p)
+    }
+
+    #[test]
+    fn a_premise_is_copied_by_name_only_where_the_bounds_map_its_parameters_to_themselves() {
+        let impls: Vec<ItemImpl> = vec![
+            parse_quote!(
+                impl<T> Tr for A<T>
+                where
+                    B<u8>: Tr,
+                    T: Clone,
+                {
+                }
+            ),
+            parse_quote!(impl Tr for B<u8> {}),
+            parse_quote!(
+                impl<T> Tr for B<(T, u16)> where A<u16>: Tr {}
+            ),
+            parse_quote!(
+                impl<T> Tr for C<T> where D<T>: Tr {}
+            ),
+            parse_quote!(
+                impl<T> Tr for D<T> where E<T>: Tr {}
+            ),
+            parse_quote!(
+                impl<T, U> Tr for E<T>
+                where
+                    C<T>: Tr,
+                    T: Clone,
+                    U: Copy,
+                {
+                }
+            ),
+        ];
+        // `A<u16>` maps `A`'s `T` to `u16`.
+        assert!(!carries(&impls, 2, 0, parse_quote!(T: Clone)));
+        // `D<T>` then `E<T>`: `T` stays `T` along the way.
+        assert!(carries(&impls, 3, 5, parse_quote!(T: Clone)));
+        assert!(carries(&impls, 3, 5, parse_quote!(for<'a> &'a T: Clone)));
+        // A premise naming no parameter means the same everywhere.
+        assert!(carries(&impls, 3, 5, parse_quote!(u8: Clone)));
+        // No bound leads from `E` back to `A`.
+        assert!(!carries(&impls, 0, 5, parse_quote!(T: Clone)));
+        // `U` is `E`'s parameter; `C` does not declare it.
+        assert!(!carries(&impls, 3, 5, parse_quote!(U: Copy)));
+    }
+
+    #[test]
+    fn a_name_the_receiver_declares_but_the_source_does_not_is_not_copied() {
+        let impls: Vec<ItemImpl> = vec![
+            parse_quote!(
+                impl<T, Leaf> Tr for A<T, Leaf> where B<T>: Tr {}
+            ),
+            parse_quote!(
+                impl<T> Tr for B<T>
+                where
+                    A<T, u8>: Tr,
+                    Leaf: Clone,
+                {
+                }
+            ),
+        ];
+        assert!(!carries(&impls, 0, 1, parse_quote!(Leaf: Clone)));
+    }
+
+    #[test]
+    fn a_header_spelled_as_the_bound_maps_its_parameters_to_themselves() {
+        let impls: Vec<ItemImpl> = vec![
+            parse_quote!(
+                impl<T> Tr for A<fn(T)> where B<fn(T)>: Tr {}
+            ),
+            parse_quote!(
+                impl<T> Tr for B<fn(T)>
+                where
+                    A<fn(T)>: Tr,
+                    T: Clone,
+                {
+                }
+            ),
+        ];
+        assert!(carries(&impls, 0, 1, parse_quote!(T: Clone)));
     }
 }

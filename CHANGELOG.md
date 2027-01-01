@@ -93,6 +93,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   for `impl<T, X: Other<T>, Y>`. The last used to be read as `Term: Size<T>` too, and failed to
   compile. When decycle cannot read what the impl needs of a member, every member inside the
   wrapper is bounded, as before.
+- **A premise is copied by parameter name only where the cycle maps the parameter to itself.**
+  Take `impl<T> Tr for A<T> where B<u8>: Tr, T: Clone`, `impl Tr for B<u8>`, and
+  `impl<T> Tr for B<(T, u16)> where A<u16>: Tr`. The last one reaches `A<u16>`, so it needs
+  `u16: Clone`. Both engines also copied `A`'s `T: Clone` to it, since it names a parameter `T`
+  too, though its `T` is not `A`'s. So `B::<(Bare, u16)>(PhantomData).f(3)` failed with `E0599`
+  (`Bare: Clone` is not satisfied), though the program compiles without decycle. Now a premise is
+  copied as written only along bounds that map each parameter it names to the parameter of the
+  same name. Otherwise it is carried along the bounds with the parameters mapped, as before. Giving
+  the parameters different names was the workaround.
 
 ## [0.9.2] — 2027-01-02
 

@@ -215,6 +215,18 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   projection in a bound's argument (`String: From<<Stmt<S> as Tr<A>>::Error>`), and for a bound on
   the impl's own associated type (`Self::Error: Into<String>`), which fails without decycle too.
   After the errors, the module is emitted without its cyclic bounds, so no `E0275` follows them.
+- **A type passed as a `macro_rules!` fragment is read as the same tokens written out.** A `$t:ty`
+  fragment reaches the module as an invisible group around the type, and the engines read the group
+  as a type with no head. On the ranked engine, with `$t` = `Pair<Item, Sep>` and
+  `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module, `where $t: Tr<A>` gave the part
+  outside the cycle no premise, and the module failed with `E0277` (`Sep: Tr<A>`). With `$t` =
+  `Tag<Term>` and `impl<T, X> Size<T> for Tag<X>`, which needs nothing of `Term`, the bound was read
+  as `Term: Size<T>` too, so the impl naming it took `Term`'s side bounds and a caller failed with
+  `E0277`. On the structural engine, a bound on a member as a fragment was dropped from the body, so
+  a call that only that bound pins failed with `E0282`. On both engines, an impl whose self type was
+  a fragment was not taken over (`E0275`). Now both engines take the invisible groups and
+  parentheses off each type in an impl's header first. A group around `dyn ..` or `impl ..` stays,
+  and the ranked engine's test of a bound sees through it.
 
 ## [0.9.2] — 2027-01-02
 

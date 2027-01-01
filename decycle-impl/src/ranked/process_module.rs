@@ -669,6 +669,12 @@ fn process_module_inner(
     if recurse_level == 0 {
         return recurse_level_zero(module, decycle);
     }
+    // Read a type passed as a `$t:ty` fragment as the same tokens written out, in every pass.
+    for item in module.content.iter_mut().flat_map(|(_, items)| items) {
+        if let Item::Impl(im) = item {
+            crate::names::ungroup_impl_header(im);
+        }
+    }
     // Under `module = path`, the cycle is solved on the module as written, and re-emitted items
     // are qualified only on output.
     let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));

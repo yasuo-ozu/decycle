@@ -136,6 +136,13 @@ fn expand(
         .map(|s| s.ident.clone())
         .ok_or_else(|| syn::Error::new(decycle.span(), "empty decycle path"))?;
 
+    // Read a type passed as a `$t:ty` fragment as the same tokens written out, in every pass.
+    for item in module.content.iter_mut().flat_map(|(_, items)| items) {
+        if let Item::Impl(im) = item {
+            crate::names::ungroup_impl_header(im);
+        }
+    }
+
     // Reject value-level generic growth first. No engine can break it, and left alone it shows up
     // as a monomorphisation limit that names generated internals.
     crate::growth::check_value_generic_growth(&module, decycle)?;
@@ -166,7 +173,7 @@ fn expand(
         return Ok(quote! { #(for e in errors) { #e } #quiet });
     }
 
-    // Hash the module before any change, so the nonce is stable.
+    // Hash the module before any change but the one above, so the nonce is stable.
     let nonce = make_nonce(&module.to_token_stream());
 
     let brace_items = match &mut module.content {

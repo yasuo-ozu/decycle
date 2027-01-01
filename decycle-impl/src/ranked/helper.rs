@@ -53,6 +53,9 @@ pub(crate) enum Target {
 /// the coverage pass). If they disagreed, a frame could miss a premise that its ranked chain needs,
 /// skip a registration, and panic past the floor.
 ///
+/// It sees through parentheses and invisible groups (a `$t:ty` fragment of a `macro_rules!`), which
+/// the engine also takes off an impl's header first (`names::ungroup_impl_header`).
+///
 /// It works on the impls before `nesting` and after it. `nesting` renames a cycle type the module
 /// declares (`B` to `__DecycleNat_B_m`) in its bare spellings only, so a bare name stays bare and
 /// keeps matching its renamed head, and a path such as `crate::m::B` keeps not matching it.
@@ -61,6 +64,7 @@ pub(crate) fn ranked_target(
     heads: &HashSet<Ident>,
     params: &HashSet<Ident>,
 ) -> Option<Target> {
+    let ty = crate::names::strip_parens(ty);
     if let Type::Path(TypePath { qself: None, path }) = ty {
         if path.is_ident("Self") {
             return Some(Target::SelfType);

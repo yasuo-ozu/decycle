@@ -3640,6 +3640,8 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         .collect();
     let mut contents = args.contents.clone();
     for impl_ in &mut contents {
+        // `process_module` has done this already; a direct caller may not have.
+        crate::names::ungroup_impl_header(impl_);
         normalize_obligation_targets(impl_, &normalize_rules);
     }
 
@@ -3681,6 +3683,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
     for ar in &args.also_rank {
         for impl_ in &ar.foreign_impls {
             let mut impl_ = impl_.clone();
+            crate::names::ungroup_impl_header(&mut impl_);
             normalize_obligation_targets(&mut impl_, &normalize_rules);
             let Some(seg) = impl_.trait_.as_ref().and_then(|t| t.1.segments.last()) else {
                 abort!(

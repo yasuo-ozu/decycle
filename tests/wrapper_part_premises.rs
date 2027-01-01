@@ -131,8 +131,8 @@ fn a_wrapper_inside_a_wrapper_gives_the_parts_of_both_premises() {
 }
 
 // A tuple inside the pair, and the pair inside a tuple. The tuple's impl needs nothing of its
-// second element, so `u8` gets no premise. The bound's type is passed as tokens: a `$ty:ty`
-// fragment reaches the macro as an invisible group, which the engine does not read as a member.
+// second element, so `u8` gets no premise. The bound's type is passed as tokens here;
+// `tests/macro_fragment_types.rs` passes the same types as `$ty:ty` fragments.
 macro_rules! with_tuple {
     ($name:ident [$($args:tt)*] {$($ty:tt)*}, $value:expr, $expect:expr) => {
         under! { $name [$($args)*] {

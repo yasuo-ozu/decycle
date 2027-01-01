@@ -162,6 +162,46 @@ pub(crate) fn strip_parens(ty: &Type) -> &Type {
     }
 }
 
+/// Take the invisible groups and the parentheses off every type in the header of `im`: its self
+/// type, its trait's arguments, and its generics, `where` clause included. The body is left as
+/// written.
+///
+/// A `macro_rules!` fragment `$t:ty` reaches the macro as an invisible group (`Type::Group`). So
+/// `where $t: Tr` with `$t = Pair<Item, Sep>` has a group for its type, and a pass that reads the
+/// type's head, or matches it against an impl, would find none. Both engines call this first, so
+/// every pass reads such a type as it reads the same tokens written out.
+///
+/// A group or parentheses around `dyn ..` or `impl ..` stay: there they may delimit a `+`
+/// (`&(dyn A + Send)`). `strip_parens` sees through those where a pass reads the type.
+pub(crate) fn ungroup_impl_header(im: &mut syn::ItemImpl) {
+    struct Ungroup;
+    impl syn::visit_mut::VisitMut for Ungroup {
+        fn visit_type_mut(&mut self, ty: &mut Type) {
+            loop {
+                let elem = match ty {
+                    Type::Group(g) => &mut g.elem,
+                    Type::Paren(p) => &mut p.elem,
+                    _ => break,
+                };
+                if matches!(**elem, Type::TraitObject(_) | Type::ImplTrait(_)) {
+                    break;
+                }
+                let elem = std::mem::replace(&mut **elem, Type::Verbatim(Default::default()));
+                *ty = elem;
+            }
+            syn::visit_mut::visit_type_mut(self, ty);
+        }
+        // An array length is an expression, which is not part of the header's types.
+        fn visit_expr_mut(&mut self, _: &mut syn::Expr) {}
+    }
+    use syn::visit_mut::VisitMut;
+    Ungroup.visit_type_mut(&mut im.self_ty);
+    if let Some((_, path, _)) = &mut im.trait_ {
+        Ungroup.visit_path_mut(path);
+    }
+    Ungroup.visit_generics_mut(&mut im.generics);
+}
+
 /// `tokens` as a user would write them (`<Stmt<S> as Tr<A>>::Error: Into<String>`), without the
 /// token spacing, for an error message.
 pub(crate) fn shown(tokens: &proc_macro2::TokenStream) -> String {

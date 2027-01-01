@@ -20,7 +20,17 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     one bound node per part, each with the bound's trait as written (associated-type constraints
     like `Out = u8` kept) and the impl's generics: `Vec<Box<Stmt<S>>>: Parse<A>` gives
     `Vec<Box<Stmt<S>>>: Parse<A>` -> `Box<Stmt<S>>: Parse<A>` -> `Stmt<S>: Parse<A>` -> the `Stmt`
-    impl node. Within one impl, one obligation is one bound node.
+    impl node. Within one impl, one obligation is at most one bound node.
+  - A bound node is trimmed when an edge to an impl node says the same: when it reaches exactly
+    one impl node, its type and trait are that impl's, token for token, and nothing peeled below
+    it reaches anything. The edges into it go to the impl node instead. So `Stmt: Tr` toward
+    `impl Tr for Stmt` is an edge from impl node to impl node, `Box<Stmt>: Tr` is one bound node
+    with an edge to the `Stmt` impl node, and `impl<T> Tr for List<T> where List<T>: Tr` has an
+    edge to itself. A bound spelled otherwise is kept, even when it means the same:
+    `Stmt<S>: Parse<A>` toward `impl<S2, A2> Parse<A2> for Stmt<S2>`, `Stmt: Tr<Out = u8>`, or a
+    part `Self`. So is one that reaches two impl nodes. A kept bound node can still have an impl
+    node's whole header (`Wrap<Stmt>: Tr`, which reaches `impl Tr for Wrap<Stmt>` and, through
+    `Stmt`, `impl Tr for Stmt`), so a node's `kind`, not its header, says whether it is an impl.
   - `peel` decides the parts: given the path of a type, it returns the paths of the types inside
     it to look at next. `peel_generic_args` gives the path types in the generic arguments
     (`Vec<Box<Stmt>>` gives `Box<Stmt>`), so every path type inside a type is looked at. A closure
@@ -31,7 +41,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above. A `Self` inside a bound
     (`Box<Self>: Tr`) stands for the impl's own type.
 
-  Paths are compared as `PathKey`s: by segment names, without generic arguments. Nothing is
+  Paths are compared as `PathKey`s: by segment names, without generic arguments. No prefix is
   trimmed, so `self::Stmt` and `Stmt` are two different types. `PathKey` is
   `#[repr(transparent)]` over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`.
   Spelling decides nothing else, so `crate::other::Stmt` is not `Stmt`, and a type that implements
@@ -44,17 +54,20 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   every trait by its full path. Each impl of an impl node, found by its whole header (generic
   parameters, self type and trait), gets its trait and self type spelled bare (node types in
   their arguments too). Its where clause is replaced by the node's premises and one bound for
-  each bound node the impl node has an edge to. Each bound is copied as written, with the trait
-  and node types spelled bare; nothing is put in or taken out. The impl's own where clause is not
-  read. Then the plain engine runs. Limits: a node's type must be nameable in the module by its
-  last segment (two node types with one last segment are a compile error), and a node's trait must
-  be routed there by its last segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a
-  compile error that says so; two node traits with one last segment are a compile error too).
-  Premises are copied as written. A bound on a type parameter is copied as written too, so one
-  that spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as
-  an opt-out, and the ranked engine fails with `E0275`; spell such a bound bare (`T: Tr`). A
-  malformed hand-built graph (a node with an empty type or trait, an edge between two impl nodes,
-  two impl nodes with one header) is a compile error. There is no `module = path` form.
+  each node the impl node has an edge to: a bound node's bound as written, or an impl node's self
+  type and trait as written (`analyze_items` makes such an edge only for a bound spelled as them,
+  and a hand-built graph should too). Each bound has the trait and node types spelled bare;
+  nothing is put in or taken out. Impl nodes are told from bound nodes by `kind`, since a bound
+  node can have the same header. The impl's own where clause is not read. Then the plain engine
+  runs. Limits: a node's type must be nameable in the module by its last segment (two node types
+  with one last segment are a compile error), and a node's trait must be routed there by its last
+  segment (`#[decycle] trait` or `#[decycle] use`; otherwise this is a compile error that says so;
+  two node traits with one last segment are a compile error too). Premises are copied as written.
+  A bound on a type parameter is copied as written too, so one that spells a node's trait by path
+  (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked engine
+  fails with `E0275`; spell such a bound bare (`T: Tr`). A malformed hand-built graph (a node with
+  an empty type or trait, two impl nodes with one header) is a compile error. There is no
+  `module = path` form.
 
 ## [0.9.1] — 2026-12-27
 

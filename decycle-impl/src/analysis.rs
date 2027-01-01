@@ -6,16 +6,23 @@
 //! - an impl node for each impl of a listed trait: its header, with the where predicates that are
 //!   not part of the cycle (its premises);
 //! - bound nodes for each where bound that reaches an impl node: the whole bound as written, and
-//!   each part peeled from it on the way down to a type that reaches an impl node.
+//!   each part peeled from it on the way down to a type that reaches an impl node. A bound node
+//!   with the self type and trait of the one impl node it reaches, token for token, and nothing
+//!   reached below it, is trimmed: the edge goes to the impl node itself (`Stmt: Tr` toward
+//!   `impl Tr for Stmt`).
 //!
 //! Edges carry no data. They go from an impl node to its bounds, from a bound to its peeled parts,
-//! and from a part to each impl node it reaches. `peel` says which parts a type has: given the
-//! path of a type, it returns the paths of the types inside it to look at next.
+//! and from a part to each impl node it reaches, or to the impl node of a trimmed bound node. So
+//! an edge can go from an impl node to an impl node, or to itself. `peel` says which parts a type
+//! has: given the path of a type, it returns the paths of the types inside it to look at next.
 //! [`peel_generic_args`] gives the path types in the generic arguments.
 //!
-//! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. Nothing
-//! is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled decides
-//! nothing else.
+//! A bound node that is kept can have an impl node's whole header (see [`NodeKind`]), so the kind
+//! of a node, not its header, says whether it is an impl.
+//!
+//! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. No
+//! prefix is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled
+//! decides nothing else.
 //!
 //! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
 //! graph, and solve the cycle it describes, not the one the module's spelling describes.
@@ -24,19 +31,22 @@
 //! mod ast {
 //!     #[decycle] pub trait Tr<A> { fn f(&self); }
 //!     impl<A> crate::ast::Tr<A> for Expr where Vec<Box<Stmt>>: crate::ast::Tr<A> { … }
-//!     impl<B> crate::ast::Tr<B> for Stmt where Expr: crate::ast::Tr<Vec<B>>, Expr: Clone { … }
+//!     impl<A> crate::ast::Tr<A> for Stmt where Expr: crate::ast::Tr<Vec<A>>, Expr: Clone { … }
 //! }
 //! traits: { crate::ast::Tr }
 //! peel:   peel_generic_args
 //! nodes:  0: impl   <A> Expr: crate::ast::Tr<A>
-//!         1: impl   <B> Stmt: crate::ast::Tr<B>    where Expr: Clone
+//!         1: impl   <A> Stmt: crate::ast::Tr<A>    where Expr: Clone
 //!         2: bound  <A> Vec<Box<Stmt>>: crate::ast::Tr<A>
 //!         3: bound  <A> Box<Stmt>: crate::ast::Tr<A>
-//!         4: bound  <A> Stmt: crate::ast::Tr<A>
-//!         5: bound  <B> Expr: crate::ast::Tr<Vec<B>>
-//! edges:  0 -> 2 -> 3 -> 4 -> 1
-//!         1 -> 5 -> 0
+//!         4: bound  <A> Expr: crate::ast::Tr<Vec<A>>
+//! edges:  0 -> 2 -> 3 -> 1
+//!         1 -> 4 -> 0
 //! ```
+//!
+//! The part `Stmt: crate::ast::Tr<A>` has the self type and trait of node 1, so it is trimmed,
+//! and node 3 has the edge to node 1. `Expr: crate::ast::Tr<Vec<A>>` has another trait than node
+//! 0, so it is kept.
 //!
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
 //! find the cycle members for its growth check. That one is internal.

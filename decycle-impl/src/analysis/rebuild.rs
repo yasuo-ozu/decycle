@@ -22,20 +22,27 @@ use template_quote::ToTokens;
 /// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
 ///   each type in the arguments that names an impl node's type spelled bare too;
 /// - the where clause is replaced by the node's where clause (its premises), and one bound for
-///   each bound node the impl node has an edge to. The bound is that node's `ty: trait_path` as
-///   written, with the trait spelled bare, and each type in it that names an impl node's type
-///   spelled bare too. So a header and a bound toward it spell a node type alike, wherever it is
-///   (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not changed in any
-///   other way: no argument is put in or taken out.
+///   each node the impl node has an edge to, of either kind. The bound is that node's
+///   `ty: trait_path` as written, with the trait spelled bare, and each type in it that names an
+///   impl node's type spelled bare too. So a header and a bound toward it spell a node type alike,
+///   wherever it is (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not
+///   changed in any other way: no argument is put in or taken out.
+///
+/// For an edge to a bound node, that is the bound as the graph holds it. For an edge to an impl
+/// node, it is that impl's self type and trait. [`analyze_items`](super::analyze_items) makes such
+/// an edge only for a bound spelled as that self type and trait, token for token, so the bound
+/// comes out as written. A caller who builds a graph by hand should add an edge to an impl node
+/// only for such a bound, too. The self type and trait are written as they are, and a parameter of
+/// the impl in them (`T` in `impl<T> Tr for List<T>`) means nothing in another impl.
 ///
 /// An impl is an impl node's impl when its whole header (generic parameters, self type and trait)
-/// is the node's, token for token. Bound nodes are never matched to an impl.
-/// Other items are left as written.
+/// is the node's, token for token. Only impl nodes are matched, by `kind`: a bound node can have
+/// the same header. Other items are left as written.
 ///
-/// An error if a node has an empty self type or trait, if an impl node has an edge to an impl
-/// node, if two impl nodes have one whole header, if two impl node types or two impl node traits
-/// have the same last segment (they would be spelled alike), or if an impl node's trait is not
-/// routed in the module by its last segment (`#[decycle] trait` or `#[decycle] use`).
+/// An error if a node has an empty self type or trait, if two impl nodes have one whole header, if
+/// two impl node types or two impl node traits have the same last segment (they would be spelled
+/// alike), or if an impl node's trait is not routed in the module by its last segment
+/// (`#[decycle] trait` or `#[decycle] use`).
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
@@ -50,20 +57,6 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
                     ),
                 ));
             }
-        }
-    }
-    for (from, to, ()) in &edges {
-        let (from, to) = (&nodes[*from], &nodes[*to]);
-        if from.kind == NodeKind::Impl && to.kind == NodeKind::Impl {
-            return Err(syn::Error::new(
-                from.ty.span(),
-                format!(
-                    "decycle: the graph has an edge from the impl node `{}` to the impl node \
-                     `{}`; an edge from an impl node must go to a bound node",
-                    header_of(from),
-                    header_of(to)
-                ),
-            ));
         }
     }
     let impls = || {
@@ -174,7 +167,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         let mut seen: HashSet<String> = HashSet::new();
         let bounds = edges
             .iter()
-            .filter(|(from, to, ())| *from == n && nodes[*to].kind == NodeKind::Bound)
+            .filter(|(from, _, ())| *from == n)
             .map(|(_, to, ())| bound_predicate(&nodes[*to], &bare_types));
         let premises = nodes[n].generics.where_clause.iter();
         let premises = premises.flat_map(|w| w.predicates.iter().cloned());
@@ -219,7 +212,9 @@ fn header_key(
     )
 }
 
-/// The bound a bound node stands for: its `ty: trait_path` as written, with the trait spelled bare and each type that names an impl node's type spelled bare.
+/// The bound an edge to `node` stands for, for a bound node or an impl node alike: its
+/// `ty: trait_path` as written, with the trait spelled bare and each type that names an impl node's
+/// type spelled bare.
 fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) -> WherePredicate {
     let mut bounded = Type::Path(TypePath {
         qself: None,

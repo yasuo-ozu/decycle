@@ -483,14 +483,6 @@ fn a_malformed_graph_is_an_error() {
         ),
         (
             hand_built(
-                vec![impl_node(parse_quote!(Expr)), impl_node(parse_quote!(Stmt))],
-                &[(0, 1)],
-            ),
-            "decycle: the graph has an edge from the impl node `impl Tr for Expr` to the impl \
-             node `impl Tr for Stmt`; an edge from an impl node must go to a bound node",
-        ),
-        (
-            hand_built(
                 vec![impl_node(parse_quote!(Expr)), impl_node(parse_quote!(Expr))],
                 &[],
             ),
@@ -555,4 +547,130 @@ fn a_hand_built_bound_node_is_copied_as_written() {
         expanded_with(&g, module),
         expected.to_token_stream().to_string()
     );
+}
+
+/// An edge from an impl node to an impl node writes the target's self type and trait, spelled
+/// bare, as an edge to a bound node with that spelling would. The same bound twice is written
+/// once.
+#[test]
+fn an_edge_to_an_impl_node_writes_its_type_and_trait() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl<A> crate::m::Tr<A> for Expr where A: Clone {}
+            impl crate::m::Tr<u8> for crate::m::Stmt {}
+            impl crate::m::Tr<u16> for Leaf {}
+        }
+    };
+    let g = hand_built(
+        vec![
+            node(
+                NodeKind::Impl,
+                parse_quote!(<A>),
+                parse_quote!(Expr),
+                parse_quote!(crate::m::Tr<A>),
+            ),
+            node(
+                NodeKind::Impl,
+                Default::default(),
+                parse_quote!(crate::m::Stmt),
+                parse_quote!(crate::m::Tr<u8>),
+            ),
+            node(
+                NodeKind::Bound,
+                parse_quote!(<A>),
+                parse_quote!(crate::m::Stmt),
+                parse_quote!(crate::m::Tr<u8>),
+            ),
+            node(
+                NodeKind::Impl,
+                Default::default(),
+                parse_quote!(Leaf),
+                parse_quote!(crate::m::Tr<u16>),
+            ),
+        ],
+        &[(0, 1), (0, 2), (0, 3), (1, 3)],
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<X> {}
+            impl<A> Tr<A> for Expr where Stmt: Tr<u8>, Leaf: Tr<u16> {}
+            impl Tr<u8> for Stmt where Leaf: Tr<u16> {}
+            impl Tr<u16> for Leaf {}
+        }
+    };
+    assert_eq!(
+        expanded_with(&g, module),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// An impl whose bound is spelled as its own header has an edge to itself, which writes that
+/// bound back, after the premises. The structural engine passes the module through as it is.
+#[test]
+fn a_self_loop_writes_the_impls_own_header() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl<T> crate::m::Tr for List<T> where List<T>: crate::m::Tr, T: Clone {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr {}
+            impl<T> Tr for List<T> where T: Clone, List<T>: Tr {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// `Wrap<Stmt>: Tr` reaches `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it stays a bound
+/// node, with that impl's whole header. The rebuild matches the impl to the impl node, by `kind`:
+/// it gets the impl node's premise (`u8: Copy`), not the bound node's edges.
+#[test]
+fn an_impl_is_matched_to_the_impl_node_not_a_bound_node_with_its_header() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl crate::m::Tr for Wrap<Stmt> where u8: Copy {}
+            impl crate::m::Tr for Stmt {}
+            impl crate::m::Tr for Expr where Wrap<Stmt>: crate::m::Tr {}
+        }
+    };
+    let g = analyze_items(
+        &m.content.as_ref().unwrap().1,
+        &traits(&[parse_quote!(crate::m::Tr)]),
+        peel_generic_args,
+    );
+    // Node 0 is the impl `Wrap<Stmt>: Tr`, node 3 the bound `Wrap<Stmt>: Tr` of `Expr`'s impl.
+    let nodes: Vec<ObligationNode> = g.scope(|ctx| {
+        ctx.node_indices()
+            .map(|ix| ctx.node(ix.to_ix()).clone())
+            .collect()
+    });
+    let header = |n: &ObligationNode| {
+        [
+            n.generics.params.to_token_stream().to_string(),
+            n.ty.to_token_stream().to_string(),
+            n.trait_path.to_token_stream().to_string(),
+        ]
+    };
+    assert_eq!(nodes.len(), 4);
+    assert_eq!(header(&nodes[0]), header(&nodes[3]));
+    assert_eq!(
+        (nodes[0].kind, nodes[3].kind),
+        (NodeKind::Impl, NodeKind::Bound)
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr {}
+            impl Tr for Wrap<Stmt> where u8: Copy {}
+            impl Tr for Stmt {}
+            impl Tr for Expr where Wrap<Stmt>: Tr {}
+        }
+    };
+    assert_eq!(expanded_with(&g, m), expected.to_token_stream().to_string());
 }

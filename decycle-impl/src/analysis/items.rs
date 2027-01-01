@@ -21,8 +21,8 @@ use template_quote::ToTokens;
 /// Two keys are equal when both have a leading `::` or both have none, and their segments have
 /// the same idents. Generic arguments are kept, but not compared: `Parse<A>` equals `Parse<B>` and
 /// `Parse`. Every prefix counts: `crate::m::Tr`, `::m::Tr`, `self::Tr` and `Tr` are four different
-/// keys. [`analyze_items`] and `process_module_with_graph` compare paths as written: they trim
-/// nothing, so `self::Stmt` and `Stmt` are different types to them.
+/// keys. [`analyze_items`] and `process_module_with_graph` compare paths as written: they trim no
+/// prefix, so `self::Stmt` and `Stmt` are different types to them.
 ///
 /// A key is the path itself (`#[repr(transparent)]`): [`PathKey::from_ref`] and
 /// [`PathKey::from_mut`] view a `Path` as a key without copying it, and `as_ref` / `as_mut` view a
@@ -131,10 +131,14 @@ impl fmt::Debug for PathKey {
 /// A [`Bound`](NodeKind::Bound) node is one obligation, `ty: trait_path`: a whole bound as written
 /// (`Vec<Box<Stmt<S>>>: Parse<A>`), or a part peeled from one with the bound's trait
 /// (`Stmt<S>: Parse<A>`). Its `generics` are those of the impl the bound is on, so the names in it
-/// can be read.
+/// can be read. An obligation with the `ty` and `trait_path` of the one impl node it leads to, and
+/// no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that impl node.
+///
+/// A bound node that is left can still have exactly an impl node's header: the same generic
+/// parameters, `ty` and `trait_path`. So only `kind` says which nodes are impls. See [`NodeKind`].
 #[derive(Clone)]
 pub struct ObligationNode {
-    /// Whether the node is an impl or a bound.
+    /// Whether the node is an impl or a bound. The header alone does not tell: see [`NodeKind`].
     pub kind: NodeKind,
     /// The generic parameters, inline bounds kept: an impl node's own (`<S, A: Copy>`), or those of
     /// the impl that a bound node's bound is on.
@@ -155,6 +159,28 @@ pub struct ObligationNode {
 }
 
 /// What an [`ObligationNode`] stands for.
+///
+/// The header does not tell an impl node from a bound node. A bound node spelled as an impl node's
+/// type and trait is trimmed when it leads to that impl node alone. One that also leads on, through
+/// a part peeled from it, is kept. Its generics are those of the impl the bound is on, so when
+/// those are the target impl's too (here both have none), it has exactly the impl node's header:
+///
+/// ```text
+/// impl Tr for Wrap<Stmt> {}
+/// impl Tr for Stmt {}
+/// impl Tr for Expr where Wrap<Stmt>: Tr {}
+///
+/// 0: impl   Wrap<Stmt>: Tr
+/// 1: impl   Stmt: Tr
+/// 2: impl   Expr: Tr
+/// 3: bound  Wrap<Stmt>: Tr   (reaches 0, and 1 through its part `Stmt: Tr`, so it is kept)
+/// edges: 2 -> 3, 3 -> 0, 3 -> 1
+/// ```
+///
+/// Nodes 0 and 3 are both `impl Tr for Wrap<Stmt>`. `process_module_with_graph` finds each impl
+/// node's impl by its header, so it takes the impl nodes by `kind`: were node 3 taken as an impl,
+/// the impl `Wrap<Stmt>: Tr` would get node 3's edges as its where clause, or the two nodes would
+/// be two impl nodes with one header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeKind {
     /// An impl of a listed trait.
@@ -209,22 +235,48 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// candidate on the way down to each candidate that reaches. All of them have the bound's trait.
 /// The edges go from the impl node to the bounded type's bound node, from each bound node to the
 /// bound nodes of the parts `peel` returned for it on such a way, and from each candidate that
-/// reaches to every impl node it reaches:
+/// reaches to every impl node it reaches.
+///
+/// Then a bound node is trimmed, since an edge to an impl node says the same, when all of these
+/// hold:
+/// - it reaches exactly one impl node;
+/// - its `ty` and `trait_path` are that impl node's, token for token;
+/// - no part peeled below it reaches anything, so that its only edge is the one to the impl node.
+///
+/// Each edge into a trimmed node goes to the impl node instead. The rule looks at all the edges of
+/// the node, from every bound of the impl that makes it. So, with `impl Tr for Stmt`:
+/// - `impl Tr for Expr where Stmt: Tr` has an edge to the impl node `Stmt: Tr`, and no bound node;
+/// - `impl Tr for Expr where Box<Stmt>: Tr` has an edge to the bound node `Box<Stmt>: Tr`, and
+///   that node has an edge to the impl node `Stmt: Tr`: only the part `Stmt: Tr` is trimmed;
+/// - `Stmt: Tr<Out = u8>` is kept: the impl's trait has no `Out = u8`.
+///
+/// A bound spelled otherwise than the impl's self type and trait is kept too, even when the two
+/// mean the same: `Stmt<S>: Parse<A>` toward `impl<S2, A2> Parse<A2> for Stmt<S2>`, `List<u8>: Tr`
+/// toward `impl<T> Tr for List<T>`, and a part `Self` (`Self` is not the impl's type as written).
+/// So is `A: Tr<V>`, which reaches both `impl<T> Tr<Vec<T>> for A` and
+/// `impl<U> Tr<Option<U>> for A`, with an edge to each, and `Wrap<Stmt>: Tr` toward
+/// `impl Tr for Wrap<Stmt>` when it also reaches `impl Tr for Stmt` through its part `Stmt`. An
+/// impl with a bound spelled as its own self type and trait
+/// (`impl<T> Tr for List<T> where List<T>: Tr`) gets an edge to itself.
 ///
 /// ```text
 /// impl<S, A> Parse<A> for Expr<S> where Vec<Box<Stmt<S>>>: Parse<A>
+/// impl<S, A> Parse<A> for Stmt<S>
 ///
 /// Expr<S>: Parse<A>  (impl)
 ///   -> Vec<Box<Stmt<S>>>: Parse<A>  (bound)
 ///   -> Box<Stmt<S>>: Parse<A>  (bound)
-///   -> Stmt<S>: Parse<A>  (bound)
-///   -> Stmt<S2>: Parse<A2>  (impl, from `impl<S2, A2> Parse<A2> for Stmt<S2>`)
+///   -> Stmt<S>: Parse<A>  (impl, from `impl<S, A> Parse<A> for Stmt<S>`)
 /// ```
 ///
-/// Within one impl, one obligation (the same `ty` and `trait_path`) is one bound node, and an edge
-/// is never made twice. Bound nodes of different impls are never shared. The impl nodes come first,
-/// in item order, then the bound nodes, in the order they are made. A bound node or an edge is made
-/// whether or not it is on a cycle.
+/// The part `Stmt<S>: Parse<A>` has the self type and trait of the impl it reaches, so it is
+/// trimmed. Were that impl `impl<S2, A2> Parse<A2> for Stmt<S2>`, the part would be kept, as a
+/// bound node between `Box<Stmt<S>>: Parse<A>` and the impl node.
+///
+/// Within one impl, one obligation (the same `ty` and `trait_path`) is at most one bound node, and
+/// an edge is never made twice. Bound nodes of different impls are never shared. The impl nodes
+/// come first, in item order, then the bound nodes that are kept, in the order they are made. A
+/// bound node or an edge is made whether or not it is on a cycle.
 ///
 /// Every other bound is a premise: it goes in the where clause of the impl node's `generics`.
 /// Types are matched by their full path, so `crate::other::Stmt` does not reach a node for `Stmt`.
@@ -244,7 +296,7 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// with no segments is left out. `peel` should return parts of its input: one that keeps returning
 /// new, larger paths makes `analyze_items` run forever.
 ///
-/// Paths are compared as written, and the nodes hold them as written: nothing is trimmed. So
+/// Paths are compared as written, and the nodes hold them as written: no prefix is trimmed. So
 /// `self::Stmt` does not reach a node for `Stmt`, and listing `self::Tr` does not list `Tr`. Spell
 /// each type and trait one way in `items` and `traits`.
 pub fn analyze_items<'a>(
@@ -259,100 +311,166 @@ pub fn analyze_items<'a>(
             _ => None,
         })
         .collect();
+    let mut index: HashMap<(&PathKey, &PathKey), Vec<(usize, &NodeImpl)>> = HashMap::new();
+    for (i, im) in impls.iter().enumerate() {
+        index
+            .entry((&im.ty, &im.trait_path))
+            .or_default()
+            .push((i, im));
+    }
+
+    // First every bound node and edge, before any is trimmed: each impl's premises, the bound
+    // nodes in the order they are made (with the position of the impl they are on), and the edges,
+    // each once.
+    let mut premises: Vec<Vec<WherePredicate>> = Vec::with_capacity(impls.len());
+    let mut bounds: Vec<(usize, Path, Path)> = Vec::new();
+    let mut edges: Vec<(End, End)> = Vec::new();
+    let mut seen = HashSet::new();
+    for (i, im) in impls.iter().enumerate() {
+        let mut source = Source::of(im, &mut peel);
+        // This impl's bound nodes, by the tokens of their `ty` and `trait_path`.
+        let mut bound_ixs = HashMap::new();
+        let mut own: Vec<WherePredicate> = Vec::new();
+        for pred in crate::names::where_predicates(&im.generics) {
+            let pt = match pred {
+                WherePredicate::Type(pt) if pt.lifetimes.is_none() => pt,
+                _ => {
+                    own.push(pred.clone());
+                    continue;
+                }
+            };
+            let mut premise_bounds = Punctuated::new();
+            for bound in &pt.bounds {
+                let Some((trait_path, parts)) = source.parts(&pt.bounded_ty, bound, traits, &index)
+                else {
+                    premise_bounds.push(bound.clone());
+                    continue;
+                };
+                let trait_key = trait_path.to_token_stream().to_string();
+                let part_ixs: Vec<End> = parts
+                    .iter()
+                    .map(|part| {
+                        let key = (part.ty.to_token_stream().to_string(), trait_key.clone());
+                        *bound_ixs.entry(key).or_insert_with(|| {
+                            bounds.push((i, part.ty.clone(), trait_path.clone()));
+                            End::Bound(bounds.len() - 1)
+                        })
+                    })
+                    .collect();
+                let mut pairs = vec![(End::Impl(i), part_ixs[0])];
+                for (part, &ix) in parts.iter().zip(&part_ixs) {
+                    pairs.extend(part.inside.iter().map(|&p| (ix, part_ixs[p])));
+                    pairs.extend(part.reaches.iter().map(|&to| (ix, End::Impl(to))));
+                }
+                edges.extend(pairs.into_iter().filter(|&pair| seen.insert(pair)));
+            }
+            if !premise_bounds.is_empty() {
+                own.push(WherePredicate::Type(PredicateType {
+                    bounds: premise_bounds,
+                    ..pt.clone()
+                }));
+            }
+        }
+        premises.push(own);
+    }
+
+    // The impl node each trimmed bound node gives its place to: the one node it has an edge to,
+    // when that is an impl node with its `ty` and `trait_path`, token for token.
+    let mut out: Vec<Vec<End>> = vec![Vec::new(); bounds.len()];
+    for &(from, to) in &edges {
+        if let End::Bound(b) = from {
+            out[b].push(to);
+        }
+    }
+    let trimmed: Vec<Option<usize>> = bounds
+        .iter()
+        .zip(&out)
+        .map(|((_, ty, trait_path), out)| match out[..] {
+            [End::Impl(t)]
+                if same_tokens(ty, impls[t].ty.as_ref())
+                    && same_tokens(trait_path, impls[t].trait_path.as_ref()) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
 
     let mut graph = Graph::default();
     graph.scope_mut(|mut ctx| {
-        // One impl node per impl, in item order.
+        // One impl node per impl, in item order, then the bound nodes that are left.
         let impl_ixs: Vec<_> = impls
             .iter()
-            .map(|im| {
+            .zip(premises)
+            .map(|(im, premises)| {
+                let mut generics = Generics {
+                    where_clause: None,
+                    ..im.generics.clone()
+                };
+                if !premises.is_empty() {
+                    generics.make_where_clause().predicates.extend(premises);
+                }
                 ctx.insert_node(ObligationNode {
                     kind: NodeKind::Impl,
-                    generics: Generics {
-                        where_clause: None,
-                        ..im.generics.clone()
-                    },
+                    generics,
                     ty: im.ty.as_ref().clone(),
                     trait_path: im.trait_path.as_ref().clone(),
                 })
                 .expect("insertion into a VecGraph cannot fail")
             })
             .collect();
-        let mut index: HashMap<(&PathKey, &PathKey), Vec<_>> = HashMap::new();
-        for (im, &ix) in impls.iter().zip(&impl_ixs) {
-            index
-                .entry((&im.ty, &im.trait_path))
-                .or_default()
-                .push((ix, im));
-        }
+        let bound_ixs: Vec<_> = bounds
+            .into_iter()
+            .zip(&trimmed)
+            .map(|((i, ty, trait_path), trimmed)| {
+                trimmed.is_none().then(|| {
+                    ctx.insert_node(ObligationNode {
+                        kind: NodeKind::Bound,
+                        generics: Generics {
+                            where_clause: None,
+                            ..impls[i].generics.clone()
+                        },
+                        ty,
+                        trait_path,
+                    })
+                    .expect("insertion into a VecGraph cannot fail")
+                })
+            })
+            .collect();
+        let node = |end: End| match end {
+            End::Impl(i) => impl_ixs[i],
+            End::Bound(b) => match trimmed[b] {
+                Some(t) => impl_ixs[t],
+                None => bound_ixs[b].expect("a bound node that is not trimmed is made"),
+            },
+        };
 
-        let mut edges = HashSet::new();
-        for (im, &from) in impls.iter().zip(&impl_ixs) {
-            let mut source = Source::of(im, &mut peel);
-            // This impl's bound nodes, by the tokens of their `ty` and `trait_path`.
-            let mut bound_ixs = HashMap::new();
-            let mut premises: Vec<WherePredicate> = Vec::new();
-            for pred in crate::names::where_predicates(&im.generics) {
-                let pt = match pred {
-                    WherePredicate::Type(pt) if pt.lifetimes.is_none() => pt,
-                    _ => {
-                        premises.push(pred.clone());
-                        continue;
-                    }
-                };
-                let mut premise_bounds = Punctuated::new();
-                for bound in &pt.bounds {
-                    let Some((trait_path, parts)) =
-                        source.parts(&pt.bounded_ty, bound, traits, &index)
-                    else {
-                        premise_bounds.push(bound.clone());
-                        continue;
-                    };
-                    let trait_key = trait_path.to_token_stream().to_string();
-                    let part_ixs: Vec<_> = parts
-                        .iter()
-                        .map(|part| {
-                            let key = (part.ty.to_token_stream().to_string(), trait_key.clone());
-                            *bound_ixs.entry(key).or_insert_with(|| {
-                                ctx.insert_node(ObligationNode {
-                                    kind: NodeKind::Bound,
-                                    generics: Generics {
-                                        where_clause: None,
-                                        ..im.generics.clone()
-                                    },
-                                    ty: part.ty.clone(),
-                                    trait_path: trait_path.clone(),
-                                })
-                                .expect("insertion into a VecGraph cannot fail")
-                            })
-                        })
-                        .collect();
-                    let mut pairs = vec![(from, part_ixs[0])];
-                    for (part, &ix) in parts.iter().zip(&part_ixs) {
-                        pairs.extend(part.inside.iter().map(|&p| (ix, part_ixs[p])));
-                        pairs.extend(part.reaches.iter().map(|&to| (ix, to)));
-                    }
-                    for (a, b) in pairs {
-                        if edges.insert((a, b)) {
-                            ctx.insert_edge((), [a, b])
-                                .expect("both endpoints are nodes");
-                        }
-                    }
-                }
-                if !premise_bounds.is_empty() {
-                    premises.push(WherePredicate::Type(PredicateType {
-                        bounds: premise_bounds,
-                        ..pt.clone()
-                    }));
-                }
+        let mut made = HashSet::new();
+        for (from, to) in edges {
+            // A trimmed node's one edge, to the impl node that takes its place.
+            if matches!(from, End::Bound(b) if trimmed[b].is_some()) {
+                continue;
             }
-            if !premises.is_empty() {
-                let where_clause = ctx.node_mut(from).generics.make_where_clause();
-                where_clause.predicates.extend(premises);
+            let ends = [node(from), node(to)];
+            if made.insert(ends) {
+                ctx.insert_edge((), ends).expect("both endpoints are nodes");
             }
         }
     });
     graph
+}
+
+/// An end of an edge of [`analyze_items`], before bound nodes are trimmed: an impl, or a bound
+/// node, by position.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum End {
+    Impl(usize),
+    Bound(usize),
+}
+
+/// Whether `a` and `b` are the same tokens.
+fn same_tokens(a: &Path, b: &Path) -> bool {
+    a.to_token_stream().to_string() == b.to_token_stream().to_string()
 }
 
 /// The path types nearest inside the generic arguments of `ty`: one level of peeling, for
@@ -431,7 +549,8 @@ struct Source<'a> {
     peeled: HashMap<String, Vec<Path>>,
 }
 
-/// A part of a bound that becomes a bound node: the bounded type, or a path below it.
+/// A part of a bound that becomes a bound node, unless it is trimmed: the bounded type, or a path
+/// below it.
 struct Part<N> {
     /// The part as the bound spells it.
     ty: Path,
@@ -452,9 +571,10 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The trait of `bounded: bound`, and its parts that become bound nodes, outermost first: the
-    /// bounded type, and each candidate on the way down to each candidate that reaches an impl
-    /// node. `None` when no candidate reaches one: the bound is a premise.
+    /// The trait of `bounded: bound`, and its parts that become bound nodes (some are trimmed
+    /// later), outermost first: the bounded type, and each candidate on the way down to each
+    /// candidate that reaches an impl node. `None` when no candidate reaches one: the bound is a
+    /// premise.
     fn parts<N: Copy>(
         &mut self,
         bounded: &Type,

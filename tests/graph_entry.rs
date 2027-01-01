@@ -774,3 +774,74 @@ fn structural_keeps_associated_type_constraints_of_cycle_bounds() {
     let leafy = Expr(vec![Stmt(None, Some(Box::new(Leaf)))]);
     assert_eq!(leafy.get(&()), 6);
 }
+
+/// A cycle whose graph has trimmed bound nodes. `Box<Stmt>: Tr` keeps a bound node, and its part
+/// `Stmt: Tr` is trimmed to an edge to the `Stmt` impl node. `Wrap<Expr>: Tr` reaches
+/// `impl Tr for Wrap<Expr>`, and `Expr` by peeling, so it stays a bound node with that impl's whole
+/// header; the rebuild still matches the impl to the impl node. `Expr: Tr` in the `Wrap<Expr>` impl
+/// is trimmed to an edge from impl node to impl node.
+macro_rules! trimmed {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::boxed::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::boxed::Tr;
+
+            pub struct Expr(pub Option<Box<Stmt>>);
+            pub struct Stmt(pub Option<Wrap<Expr>>);
+            pub struct Wrap<T>(pub T);
+
+            impl crate::boxed::Tr for Expr
+            where
+                Box<Stmt>: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |s| s.depth() + 1)
+                }
+            }
+
+            impl crate::boxed::Tr for Stmt
+            where
+                Wrap<Expr>: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |w| w.depth())
+                }
+            }
+
+            impl crate::boxed::Tr for Wrap<Expr>
+            where
+                Expr: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.depth() + 10
+                }
+            }
+        }
+    };
+}
+
+trimmed!(trimmed_ranked, ranked_with_graph);
+trimmed!(trimmed_structural, structural_with_graph);
+
+macro_rules! check_trimmed {
+    ($m:ident) => {{
+        use crate::boxed::Tr;
+        use $m::{Expr, Stmt, Wrap};
+        let mut e = Expr(None);
+        for _ in 0..20 {
+            e = Expr(Some(Box::new(Stmt(Some(Wrap(e))))));
+        }
+        assert_eq!(e.depth(), 20 * 11, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_trimmed_bound_nodes() {
+    check_trimmed!(trimmed_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_trimmed_bound_nodes() {
+    check_trimmed!(trimmed_structural);
+}

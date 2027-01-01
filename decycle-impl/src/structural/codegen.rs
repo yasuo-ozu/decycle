@@ -125,8 +125,7 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     let natural: Type = parse_quote!(#m_ident #args);
     let term_ty: Type = parse_quote!(#term #args);
 
-    let (reduced, local, stripped_wrapped) =
-        reduce_generics(&im.item.generics, &im.item.self_ty, scc, model);
+    let (reduced, local, stripped_wrapped) = reduce_generics(&im.item, scc, model);
     let (impl_g, _, where_g) = reduced.split_for_impl();
 
     // Copy `unsafe impl` onto both trait impls. The local `__DecycleBody` trait is safe.
@@ -1207,12 +1206,16 @@ pub(crate) struct StrippedWrapped {
 ///    generics the body cannot infer (`N` in `B.frob(n)`).
 ///  * `wrapped`: the stripped wrapped bounds, for forwarding assertions. They stay out of `local`,
 ///    so a bound reached through `Deref` need not be provable.
+///
+/// A cyclic bound more general than the member's impls (`A: Tr<V>` with only
+/// `impl<T> Tr<Vec<T>> for A`) is not dropped: the natural impl cannot prove it for every `V`, so
+/// it stays in both as a premise (`strip::outruns_headers`).
 fn reduce_generics(
-    generics: &syn::Generics,
-    self_ty: &Type,
+    im: &ItemImpl,
     scc: &Scc,
     model: &Model,
 ) -> (syn::Generics, syn::Generics, Vec<StrippedWrapped>) {
+    let (generics, self_ty) = (&im.generics, &*im.self_ty);
     let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
     let member_set = scc.types();
     let mut reduced = generics.clone();
@@ -1238,11 +1241,10 @@ fn reduce_generics(
         let mut cyclic_paths: Vec<syn::Path> = Vec::new();
         let mut noncyclic: Punctuated<syn::TypeParamBound, syn::Token![+]> = Punctuated::new();
         for b in &pt.bounds {
-            let is_cyclic_bound = matches!(b,
-                syn::TypeParamBound::Trait(tb) if trait_key(&tb.path)
-                    .is_some_and(|key| refs.iter().any(|r| scc.contains(r, &key))));
             match b {
-                syn::TypeParamBound::Trait(tb) if is_cyclic_bound => {
+                syn::TypeParamBound::Trait(tb)
+                    if is_stripped_bound(im, &pt.bounded_ty, tb, scc, model, &adt_names) =>
+                {
                     cyclic_paths.push(tb.path.clone())
                 }
                 _ => noncyclic.push(b.clone()),

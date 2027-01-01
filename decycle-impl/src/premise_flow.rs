@@ -140,9 +140,26 @@ pub(crate) fn share_premises(
     respell: Respell,
     by_name: &[(Vec<usize>, Vec<Vec<usize>>)],
 ) -> bool {
+    share_premises_keeping(impls, edges, is_edge, &|_, _| false, respell, by_name)
+}
+
+/// `share_premises` for an engine that keeps some cyclic bounds as premises: those `is_edge` and
+/// `kept` both mark. Along the bounds, such a bound is shared like a premise, and the impl
+/// receiving it takes it only if it is kept there too. It is never shared by name: a sibling's
+/// parameter of the same name need not mean the same, and a cyclic bound on it could be false
+/// there.
+pub(crate) fn share_premises_keeping(
+    impls: &mut [&mut ItemImpl],
+    edges: &[Vec<CycleEdge>],
+    is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
+    kept: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
+    respell: Respell,
+    by_name: &[(Vec<usize>, Vec<Vec<usize>>)],
+) -> bool {
+    let along_edge = |im: &ItemImpl, p: &WherePredicate| is_edge(im, p) && !kept(im, p);
     let along_bounds = {
         let written: Vec<&ItemImpl> = impls.iter().map(|im| &**im).collect();
-        mapped_premises(&written, edges, is_edge, respell)
+        mapped_premises(&written, edges, &along_edge, respell)
     };
     let mut changed = false;
     for (members, sources) in by_name {

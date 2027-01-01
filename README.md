@@ -508,7 +508,9 @@ mod ast {
 - a third-party trait brought in with `#[decycle] use` and implemented for your own types;
 - methods that take a `&mut dyn Trait` argument;
 - a wrapped cyclic bound such as `Box<Stmt>: Tr`. Decycle checks at compile time that
-  `Box<T>: Tr` holds for every `T: Tr`.
+  `Box<T>: Tr` holds for every `T: Tr`;
+- a cyclic bound more general than the impls of its type, such as `A: Tr<V>` with only
+  `impl<T> Tr<Vec<T>> for A`. It is kept as a premise.
 
 **Limitations.** The cast works on one concrete type, so a cycle cannot recurse across **several
 instantiations** of a generic method. Use the ranked engine for that. See

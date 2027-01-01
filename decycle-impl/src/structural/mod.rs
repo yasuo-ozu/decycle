@@ -21,6 +21,7 @@ mod codegen;
 mod collect;
 mod member_bindings;
 mod rho;
+mod strip;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,7 @@ pub(crate) use analyze::*;
 pub(crate) use codegen::*;
 pub(crate) use collect::*;
 pub(crate) use rho::*;
+pub(crate) use strip::*;
 
 /// Apply `#[decycle(structural)]` to `module`, for macro authors. `decycle` is the path to the
 /// decycle crate; its first segment is used to recognise `#[<crate>::decycle]` on inner items.
@@ -355,10 +357,13 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
             .collect();
         let is_edge =
             |im: &ItemImpl, pred: &WherePredicate| is_cycle_edge(im, pred, scc, &adt_names);
-        changed |= crate::premise_flow::share_premises(
+        let kept =
+            |im: &ItemImpl, pred: &WherePredicate| is_kept_edge(im, pred, scc, model, &adt_names);
+        changed |= crate::premise_flow::share_premises_keeping(
             &mut impls,
             &edges,
             &is_edge,
+            &kept,
             crate::premise_flow::Respell::Any,
             &by_name,
         );
@@ -486,7 +491,8 @@ fn reached_impls(
         .collect()
 }
 
-/// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these.
+/// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these, unless
+/// `is_kept_edge`.
 fn is_cycle_edge(
     im: &ItemImpl,
     pred: &WherePredicate,
@@ -496,11 +502,33 @@ fn is_cycle_edge(
     let WherePredicate::Type(pt) = pred else {
         return false;
     };
-    let refs = local_refs(&subst_self(&pt.bounded_ty, &im.self_ty), adt_names);
+    let bounded = subst_self(&pt.bounded_ty, &im.self_ty);
     pt.bounds.iter().any(|b| {
-        matches!(b, syn::TypeParamBound::Trait(tb) if trait_key(&tb.path)
-            .is_some_and(|key| refs.iter().any(|r| scc.contains(r, &key))))
+        matches!(b, syn::TypeParamBound::Trait(tb) if is_cyclic_bound(&bounded, tb, scc, adt_names))
     })
+}
+
+/// Is `pred`, a bound on a member, more general than the member's impls, so that `reduce_generics`
+/// keeps it (`strip::outruns_headers`)? Premise sharing passes such a bound on along the bounds.
+fn is_kept_edge(
+    im: &ItemImpl,
+    pred: &WherePredicate,
+    scc: &Scc,
+    model: &Model,
+    adt_names: &HashSet<String>,
+) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    let bounded = subst_self(&pt.bounded_ty, &im.self_ty);
+    let mut cyclic = pt.bounds.iter().filter_map(|b| match b {
+        syn::TypeParamBound::Trait(tb) if is_cyclic_bound(&bounded, tb, scc, adt_names) => Some(tb),
+        _ => None,
+    });
+    cyclic
+        .next()
+        .is_some_and(|tb| outruns_headers(im, &bounded, tb, model))
+        && cyclic.all(|tb| outruns_headers(im, &bounded, tb, model))
 }
 
 /// Collect the traits marked `#[decycle]` (on a `trait` or a `use`) and strip the markers.

@@ -3,6 +3,17 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Structural: a cyclic bound more general than the impls of its type is kept.** With
+  `impl<V> Tr<V> for X where A: Tr<V>` and only `impl<T> Tr<Vec<T>> for A where X: Tr<Vec<T>>`,
+  `X`'s method failed with `E0277` (`A: Tr<V>` is not satisfied): `A`'s impl proves that bound only
+  for `V = Vec<_>`. Now such a bound stays on `X`'s impl as a premise, and only the bounds that the
+  cycle proves are dropped (here `X: Tr<Vec<T>>`). An impl that reaches `X` through a dropped bound
+  gets the premise too, with the parameters mapped.
+
 ## [0.9.2] — 2027-01-02
 
 ### Added

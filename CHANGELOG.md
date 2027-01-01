@@ -7,6 +7,17 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 
 ### Fixed
 
+- **Structural: a bound on a wrapper the module implements keeps what that impl needs of the
+  other parts.** With `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module,
+  `impl<A> Tr<A> for List where Pair<Item, Sep>: Tr<A>` lost the bound whole. When `Sep`
+  implements `Tr<u8>` only, a body that builds `Pair(Item, Sep)` failed with `E0308` (method
+  syntax) or `E0277`. Now the bound becomes what the impl asks of each part: `Item: Tr<A>`, which
+  the cycle proves, and the premise `Sep: Tr<A>`, which the impls of the cycle that reach `List`
+  get too. This covers tuples, wrappers inside wrappers, `for<'r>` bounds read through the
+  module's impl for `&X`, and parts that project through a parameter. A part that names a member
+  by a path, a type alias or a `use .. as` rename gets no premise: shared with the member, it
+  would overflow. Writing the premise by hand was the workaround, and still works. A wrapper
+  implemented outside the module is unchanged, so its parts still need the premise by hand.
 - **Structural: a wrapper whose impl asks another trait of its argument makes no cycle.** With
   `impl<T: Clone> Tr for Wrap<T>` and `impl Tr for Stmt where Wrap<Stmt>: Tr`, the build failed
   with `E0277` (`__DecycleElem: Clone` is not satisfied), though `Wrap<Stmt>: Tr` needs only

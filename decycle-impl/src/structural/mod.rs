@@ -187,12 +187,19 @@ fn expand(
         return Ok(as_written(module, scope));
     }
 
+    // A cyclic bound on a wrapper the module implements becomes what that impl demands of the
+    // wrapper's arguments: bounds on members, and premises (`strip::unfold_wrapped_bounds`). This
+    // comes first, so the premises are shared below like written ones.
+    let unfolded = unfold_wrapped_bounds(brace_items, &sccs, &model);
+    if unfolded {
+        model = Model::collect(brace_items, nonce)?;
+    }
     // The impls of one cycle share their non-cyclic premises. A terminator impl reaches the other
     // members through their natural impls, which need their own leaf premises. Plain Rust proves
     // those through the cyclic bound, but the unroll strips that bound, so the member must state
     // them itself. This does not change what a natural impl requires in effect: the stripped bound
     // already required them. Impls outside the cycle get nothing.
-    if share_cycle_premises(brace_items, &sccs, &model) {
+    if share_cycle_premises(brace_items, &sccs, &model) || unfolded {
         items = brace_items.clone();
         model = Model::collect(&items, nonce)?;
     }

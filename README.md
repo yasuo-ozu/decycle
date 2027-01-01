@@ -509,8 +509,10 @@ mod ast {
 - methods that take a `&mut dyn Trait` argument;
 - a wrapped cyclic bound such as `Box<Stmt>: Tr`. Decycle checks at compile time that
   `Box<T>: Tr` holds for every `T: Tr`. For a wrapper the module implements, the engine reads that
-  impl to find the cycle: with `impl<T: Clone> Tr for Wrap<T>`, `Wrap<Stmt>: Tr` asks only
-  `Stmt: Clone`, which makes no cycle;
+  impl instead: with `impl<T: Tr, P: Tr> Tr for Pair<T, P>`, `Pair<Stmt, Sep>: Tr` becomes
+  `Stmt: Tr` and the premise `Sep: Tr`, and a part that the impl asks only another trait of
+  (`T: Clone`) is no part of the cycle. For a wrapper implemented outside the module, write the
+  premises of its other parts by hand (`Sep: Tr`);
 - a cyclic bound more general than the impls of its type, such as `A: Tr<V>` with only
   `impl<T> Tr<Vec<T>> for A`. It is kept as a premise.
 

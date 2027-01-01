@@ -1342,7 +1342,7 @@ fn is_wrapped_member(ty: &Type, members: &HashSet<String>) -> bool {
     !is_member_path(ty, members)
 }
 
-fn is_member_path(ty: &Type, members: &HashSet<String>) -> bool {
+pub(crate) fn is_member_path(ty: &Type, members: &HashSet<String>) -> bool {
     match ty {
         Type::Path(tp) if tp.qself.is_none() => {
             bare_ident(&tp.path).is_some_and(|h| members.contains(&h.to_string()))

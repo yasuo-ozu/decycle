@@ -617,6 +617,99 @@ pub mod boxed {
     }
 }
 
+pub mod other_ranked {
+    pub struct Leaf(pub u8);
+}
+
+pub mod other_structural {
+    pub struct Leaf(pub u8);
+}
+
+/// Whether `T: crate::boxed::Tr`, asked without requiring it: the inherent `IMPLS` exists only when
+/// `T: Tr`, and then shadows the trait's.
+struct Impls<T>(::core::marker::PhantomData<T>);
+trait NoImpl {
+    const IMPLS: bool = false;
+}
+impl<T> NoImpl for Impls<T> {}
+impl<T: crate::boxed::Tr> Impls<T> {
+    const IMPLS: bool = true;
+}
+
+/// An impl for another module's type, spelled by path, in a module with a type of the same name.
+/// The rebuild leaves `crate::$other::Leaf` as written. It used to spell it `Leaf`, which moved the
+/// impl to the module's own `Leaf`: `crate::$other::Leaf` lost it, and the module's `Leaf` got it.
+macro_rules! foreign_leaf {
+    ($m:ident, $bridge:ident, $other:ident) => {
+        #[expand_bridge::$bridge(crate::boxed::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::boxed::Tr;
+
+            /// Unrelated to `crate::$other::Leaf`.
+            pub struct Leaf;
+            pub struct Expr(pub crate::$other::Leaf, pub Option<Box<Stmt>>);
+            pub struct Stmt(pub Box<Expr>);
+
+            impl crate::boxed::Tr for crate::$other::Leaf {
+                fn depth(&self) -> usize {
+                    self.0 as usize
+                }
+            }
+
+            impl crate::boxed::Tr for Expr
+            where
+                Stmt: crate::boxed::Tr,
+                crate::$other::Leaf: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    <crate::$other::Leaf as crate::boxed::Tr>::depth(&self.0)
+                        + self.1.as_ref().map_or(0, |s| s.depth() + 1)
+                }
+            }
+
+            impl crate::boxed::Tr for Stmt
+            where
+                Expr: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.depth()
+                }
+            }
+        }
+    };
+}
+
+foreign_leaf!(foreign_leaf_ranked, ranked_with_graph, other_ranked);
+foreign_leaf!(
+    foreign_leaf_structural,
+    structural_with_graph,
+    other_structural
+);
+
+macro_rules! check_foreign_leaf {
+    ($m:ident, $other:ident) => {{
+        use $m::{Expr, Leaf, Stmt};
+        let mut e = Expr($other::Leaf(1), None);
+        for _ in 0..30 {
+            e = Expr($other::Leaf(0), Some(Box::new(Stmt(Box::new(e)))));
+        }
+        assert_eq!(crate::boxed::Tr::depth(&e), 31, "{}", stringify!($m));
+        assert!(Impls::<$other::Leaf>::IMPLS, "{}", stringify!($m));
+        assert!(!Impls::<Leaf>::IMPLS, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_keeps_an_impl_for_another_modules_type_on_it() {
+    check_foreign_leaf!(foreign_leaf_ranked, other_ranked);
+}
+
+#[test]
+fn structural_keeps_an_impl_for_another_modules_type_on_it() {
+    check_foreign_leaf!(foreign_leaf_structural, other_structural);
+}
+
 /// A cycle written with `Self` inside the bound (`Box<Self>: Tr`). `Self` there stands for the
 /// impl's type, so the bound reaches the impl and is spelled bare. It used to stay a premise,
 /// spelled `crate::boxed::Tr`, which the engine read as an opt-out (`E0275`). The ranked engine

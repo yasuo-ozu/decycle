@@ -498,23 +498,33 @@ pub fn process_module_at(
 /// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. The
 /// impl of each `in_module = true` node is rewritten before the engine runs. An impl is found by
 /// its whole header: its generic parameters, self type and trait equal the node's, token for token.
-/// Its trait and self type are spelled bare, and so is each node type in their arguments. Its where
-/// clause is replaced by the node's where clause (its premises) and one bound for each node the
-/// impl's node has an edge to. For an `in_module = false` node, the bound is copied as the graph
-/// holds it, under its `for<..>` binder if it has one. For an `in_module = true` node, it is that
-/// impl's self type and trait, as written: `analyze_items` makes such an edge only for a bound
-/// spelled as them. Either way the trait and each node type are spelled bare, wherever the node
-/// type is in the bound (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`): no
-/// argument is put in or taken out. The impl's own where clause is not read. A node with
-/// `in_module = false` is never matched to an impl, even when it has the header of one, and other
-/// items stay as written.
+/// Its trait is spelled bare, and so are its self type and each node type in their arguments, when
+/// they are the module's own types (below). Its where clause is replaced by the node's where clause
+/// (its premises) and one bound for each node the impl's node has an edge to. For an
+/// `in_module = false` node, the bound is copied as the graph holds it, under its `for<..>` binder
+/// if it has one. For an `in_module = true` node, it is that impl's self type and trait, as
+/// written: `analyze_items` makes such an edge only for a bound spelled as them. Either way the
+/// trait is spelled bare, and so is each of the module's own node types, wherever it is in the bound
+/// (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`): no argument is put in or taken
+/// out. The impl's own where clause is not read. A node with `in_module = false` is never matched to
+/// an impl, even when it has the header of one, and other items stay as written.
+///
+/// A node type is one of the module's own, and spelled bare, when it is written bare or `self::X`,
+/// or through a module of this module's name to a type the module declares (`crate::ast::Expr<S>`
+/// in a `mod ast` with its own `struct Expr`). Any other path is left as written, in the header
+/// and in the bounds: `crate::other::Leaf` stays so even when the module has a `Leaf` of its own.
+/// The engine reads such a type as no cycle member, so its impl is emitted as written. That is right
+/// off a cycle, and for a wrapper on one (`impl<T: Tr> Tr for ::std::boxed::Box<T>`), but a cycle
+/// through an impl for another module's type fails with `E0275`, as in a plain module.
 ///
 /// Limits:
-/// - each node's type must be nameable inside the module by its last segment, and two node types
-///   with one last segment are a compile error;
+/// - two node types spelled bare with one last segment (`Stmt` and `self::Stmt`) are a compile
+///   error, and so is a bare spelling that would name a type parameter of the impl it is written
+///   into;
 /// - each node's trait must be routed in the module by its last segment, with `#[decycle] trait`
-///   or `#[decycle] use`; otherwise the result is a compile error that says so. Two node traits
-///   with one last segment are a compile error too;
+///   or `#[decycle] use`, and that name must be the trait: the module's own trait for a path to the
+///   module's own item, or a `#[decycle] use` of the same path. Otherwise the result is a compile
+///   error that says so. Two node traits with one last segment are a compile error too;
 /// - premises are copied as written. A premise that names a routed trait bare, on a type the
 ///   engine takes part in the cycle, is read by the engine as a cycle bound;
 /// - a bound on a type parameter is copied as written too, inline or in the where clause. When it

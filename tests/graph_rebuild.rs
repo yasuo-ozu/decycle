@@ -76,13 +76,17 @@ fn hand_built(nodes: Vec<ObligationNode>, edges: &[(usize, usize)]) -> Graph {
 }
 
 /// A generic module that spells every path in full, as generated code does, comes out in the
-/// engines' spelling: bare headers, bare cycle bounds, premises as written.
+/// engines' spelling: bare headers, bare cycle bounds, premises as written. The module's own types
+/// (`self::Expr`, `crate::ast::Stmt` in `mod ast`) are spelled bare.
 #[test]
 fn a_fully_qualified_generic_module_is_spelled_bare() {
     let m: ItemMod = parse_quote! {
         mod ast {
             #[decycle]
             use ::syan::Parse;
+
+            pub struct Expr<S>(S);
+            pub struct Stmt<S>(S);
 
             impl<S, A> ::syan::Parse<A> for self::Expr<S>
             where
@@ -105,6 +109,9 @@ fn a_fully_qualified_generic_module_is_spelled_bare() {
         mod ast {
             #[allow(unused_imports)]
             use ::syan::Parse;
+
+            pub struct Expr<S>(S);
+            pub struct Stmt<S>(S);
 
             impl<S, A> Parse<A> for Expr<S>
             where
@@ -232,20 +239,152 @@ fn an_error_comes_with_the_module_as_given() {
     }
 }
 
+/// A node type is spelled bare only when its last segment names it in the module: written bare or
+/// `self::X`, or through a module of this module's name (`crate::m::X` in `mod m`) to a type the
+/// module declares. Any other is left as written, in the header and in every bound: spelled `Leaf`,
+/// `crate::other::Leaf` would name the module's own `Leaf`, and the impl would move to it.
+#[test]
+fn a_node_type_is_spelled_bare_only_where_its_name_means_it() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct Leaf;
+            pub struct Expr;
+            impl crate::outer::Tr for crate::other::Leaf {}
+            impl crate::outer::Tr for crate::x::m::Item {}
+            impl crate::outer::Tr for crate::m::Reexported {}
+            impl crate::outer::Tr for self::m::Leaf {}
+            impl crate::outer::Tr for crate::m::Expr
+            where
+                crate::other::Leaf: crate::outer::Tr,
+                Vec<crate::other::Leaf>: crate::outer::Tr,
+                crate::x::m::Item: crate::outer::Tr,
+                crate::m::Reexported: crate::outer::Tr,
+                self::m::Leaf: crate::outer::Tr,
+            {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            #[allow(unused_imports)]
+            use crate::outer::Tr;
+            pub struct Leaf;
+            pub struct Expr;
+            impl Tr for crate::other::Leaf {}
+            impl Tr for crate::x::m::Item {}
+            impl Tr for crate::m::Reexported {}
+            impl Tr for self::m::Leaf {}
+            impl Tr for Expr
+            where
+                crate::other::Leaf: Tr,
+                Vec<crate::other::Leaf>: Tr,
+                crate::x::m::Item: Tr,
+                crate::m::Reexported: Tr,
+                self::m::Leaf: Tr
+            {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::outer::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// `crate::m::Stmt` would be spelled `Stmt` in an impl with a type parameter `Stmt`, which names
+/// the parameter: an error, not a guess.
+#[test]
+fn a_bare_spelling_that_names_a_type_parameter_is_an_error() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct Stmt;
+            pub struct Wrap<T>(T);
+            impl crate::outer::Tr for crate::m::Stmt {}
+            impl<Stmt> crate::outer::Tr for Wrap<Stmt> where crate::m::Stmt: crate::outer::Tr {}
+        }
+    };
+    let out = rewritten(m, &[parse_quote!(crate::outer::Tr)]);
+    assert!(
+        out.contains(
+            "decycle: the node type `crate::m::Stmt` would be spelled `Stmt` in this impl, which \
+             names its type parameter `Stmt`; rename the parameter"
+        ),
+        "{out}"
+    );
+}
+
+/// A node trait is spelled by its last segment, so that name must be routed here and be that trait:
+/// the module's own `#[decycle] trait` for a path to the module's own item, or a `#[decycle] use`
+/// of the same path. Otherwise the impl would move to another trait: an error.
+#[test]
+fn a_trait_whose_name_here_is_another_trait_is_an_error() {
+    let cases: [(ItemMod, &str); 2] = [
+        (
+            parse_quote! {
+                mod m {
+                    #[decycle] use crate::b::Tr;
+                    impl crate::a::Tr for Expr {}
+                }
+            },
+            "decycle: the trait `crate::a::Tr` of the graph would be spelled `Tr` in this module, \
+             but `Tr` here is `crate::b::Tr`; route the trait by its own path: \
+             `#[decycle] use crate::a::Tr;`",
+        ),
+        (
+            parse_quote! {
+                mod m {
+                    #[decycle] pub trait Tr {}
+                    impl crate::a::Tr for Expr {}
+                }
+            },
+            "decycle: the trait `crate::a::Tr` of the graph would be spelled `Tr` in this module, \
+             but `Tr` here is the module's own trait; route the trait by its own path: \
+             `#[decycle] use crate::a::Tr;`",
+        ),
+    ];
+    for (m, message) in cases {
+        let out = rewritten(m, &[parse_quote!(crate::a::Tr)]);
+        assert!(out.contains(message), "{out}");
+    }
+    // The same trait by another spelling is taken: the module's own trait through the module's
+    // path, and a `use` by the path it uses.
+    let own: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl crate::m::Tr for Expr {}
+        }
+    };
+    let out = rewritten(own, &[parse_quote!(crate::m::Tr)]);
+    assert!(!out.contains("compile_error"), "{out}");
+    let used: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::a::{Tr};
+            impl crate::a::Tr<u8> for Expr {}
+        }
+    };
+    let out = rewritten(used, &[parse_quote!(crate::a::Tr)]);
+    assert!(!out.contains("compile_error"), "{out}");
+}
+
+/// `Stmt` and `self::Stmt` are two types to the graph, but would both be spelled `Stmt`: an error,
+/// not a silent merge.
 #[test]
 fn two_nodes_with_one_name_are_an_error() {
     let m: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr {}
+            #[decycle] pub trait Other {}
+            pub struct Stmt;
             impl Tr for Stmt {}
-            impl Tr for crate::other::Stmt {}
+            impl Other for self::Stmt {}
         }
     };
-    let out = expanded(&m.clone(), m, &[parse_quote!(Tr)]);
+    let out = expanded(&m.clone(), m, &[parse_quote!(Tr), parse_quote!(Other)]);
     assert!(out.contains("compile_error"), "{out}");
     assert!(
         out.contains(
-            "decycle: the graph has two node types named `Stmt`, `Stmt` and `crate::other::Stmt`"
+            "decycle: the graph has two node types named `Stmt`, `Stmt` and `self::Stmt`; \
+             process_module_with_graph spells both `Stmt` in this module, so these must differ"
         ),
         "{out}"
     );
@@ -312,6 +451,9 @@ fn node_types_in_the_headers_arguments_are_spelled_bare() {
     let m: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr<X> {}
+            pub struct Leaf;
+            pub struct Wrap<A, B>(A, B);
+            pub struct Expr;
             impl crate::m::Tr<crate::m::Leaf> for crate::m::Leaf {}
             impl crate::m::Tr<crate::m::Leaf> for crate::m::Wrap<crate::m::Leaf, crate::other::Leaf>
             where
@@ -326,6 +468,9 @@ fn node_types_in_the_headers_arguments_are_spelled_bare() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr<X> {}
+            pub struct Leaf;
+            pub struct Wrap<A, B>(A, B);
+            pub struct Expr;
             impl Tr<Leaf> for Leaf {}
             impl Tr<Leaf> for Wrap<Leaf, crate::other::Leaf> where Leaf: Tr<Leaf> {}
             impl Tr<u8> for Expr where Wrap<Leaf, crate::other::Leaf>: Tr<Leaf> {}
@@ -565,6 +710,9 @@ fn a_bound_on_a_type_that_is_not_a_path_spells_node_types_bare() {
     let m: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Parse<A> {}
+            pub struct Expr<S>(S);
+            pub struct Value<S>(S);
+            pub struct Leaf;
             impl<S, A> crate::m::Parse<A> for crate::m::Expr<S>
             where
                 [Box<crate::m::Value<S>>; 2]: crate::m::Parse<A>,
@@ -579,6 +727,9 @@ fn a_bound_on_a_type_that_is_not_a_path_spells_node_types_bare() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Parse<A> {}
+            pub struct Expr<S>(S);
+            pub struct Value<S>(S);
+            pub struct Leaf;
             impl<S, A> Parse<A> for Expr<S>
             where
                 [crate::other::Value<S>; 2]: crate::m::Parse<A>,
@@ -602,6 +753,7 @@ fn a_hand_built_in_module_false_node_of_any_type_is_copied() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr {}
+            pub struct Stmt;
             impl crate::m::Tr for Expr {}
             impl crate::m::Tr for crate::m::Stmt {}
         }
@@ -632,6 +784,7 @@ fn a_hand_built_in_module_false_node_of_any_type_is_copied() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr {}
+            pub struct Stmt;
             impl Tr for Expr where <Alias as Proj<Stmt>>::Y: Tr {}
             impl Tr for Stmt {}
         }
@@ -650,6 +803,7 @@ fn a_hand_built_in_module_false_node_is_copied_as_written() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr<X> {}
+            pub struct Stmt;
             impl<A> crate::m::Tr<A> for Expr where A: Clone {}
             impl crate::m::Tr<u8> for crate::m::Stmt {}
         }
@@ -686,6 +840,7 @@ fn a_hand_built_in_module_false_node_is_copied_as_written() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr<X> {}
+            pub struct Stmt;
             impl<A> Tr<A> for Expr where Pair<Stmt, A>: Tr<Vec<Stmt>> {}
             impl Tr<u8> for Stmt {}
         }
@@ -704,6 +859,7 @@ fn an_edge_to_an_in_module_true_node_writes_its_type_and_trait() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr<X> {}
+            pub struct Stmt;
             impl<A> crate::m::Tr<A> for Expr where A: Clone {}
             impl crate::m::Tr<u8> for crate::m::Stmt {}
             impl crate::m::Tr<u16> for Leaf {}
@@ -741,6 +897,7 @@ fn an_edge_to_an_in_module_true_node_writes_its_type_and_trait() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr<X> {}
+            pub struct Stmt;
             impl<A> Tr<A> for Expr where Stmt: Tr<u8>, Leaf: Tr<u16> {}
             impl Tr<u8> for Stmt where Leaf: Tr<u16> {}
             impl Tr<u16> for Leaf {}
@@ -865,6 +1022,7 @@ fn a_hand_built_binder_is_written_back() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr<X> {}
+            pub struct Sub<'r>(&'r u8);
             impl<A> crate::m::Tr<A> for List {}
             impl<'r, A> crate::m::Tr<A> for crate::m::Sub<'r> {}
         }
@@ -898,6 +1056,7 @@ fn a_hand_built_binder_is_written_back() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr<X> {}
+            pub struct Sub<'r>(&'r u8);
             impl<A> Tr<A> for List where for<'s> Box<Sub<'s>>: Tr<A> {}
             impl<'r, A> Tr<A> for Sub<'r> {}
         }

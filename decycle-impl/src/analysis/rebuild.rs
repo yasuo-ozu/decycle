@@ -20,20 +20,40 @@ use syn::{
 use template_quote::{quote, ToTokens};
 
 /// `module` with the impl of each `in_module = true` node rewritten from `graph`:
-/// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
-///   each type in the arguments that names the type of an `in_module = true` node spelled bare too;
+/// - the header's trait is spelled bare (its last segment, arguments kept), and so is its self type
+///   when it is one of the module's own types (see below). Each node type in their arguments is
+///   respelled the same way;
 /// - the where clause is replaced by the node's where clause (its premises), and one bound for each
 ///   node it has an edge to, whatever that node's `in_module`. The bound is that node's
 ///   `ty: trait_path` as written, under its `binder` if it has one (`for<'r> Sub<'r>: Tr<A>`), with
-///   the trait spelled bare, and each type in it that names the type of an `in_module = true` node
-///   spelled bare too. So a header and a bound toward it spell a node type alike, wherever it is
-///   (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). That holds in a bounded type that
-///   is not a path too: `[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`, and
+///   the trait spelled bare, and each node type in it respelled as in a header. So a header and a
+///   bound toward it spell a node type alike, wherever it is (`Wrap<Leaf>` in both, never
+///   `Wrap<crate::m::Leaf>` in one). That holds in a bounded type that is not a path too:
+///   `[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`, and
 ///   `<crate::m::Wrap<Stmt> as Proj>::Y` is written `<Wrap<Stmt> as Proj>::Y`. Bounds are not
 ///   changed in any other way: no argument is put in or taken out.
 ///
-/// For an edge to an `in_module = false` node, that is the bound as the graph holds it. For an edge
-/// to an `in_module = true` node, it is that impl's self type and trait.
+/// A node type is spelled bare only where its last segment names it in the module: when it is
+/// written bare or `self::X`, or through a module of this module's name to a type the module
+/// declares (a struct, enum, union or type alias): `crate::ast::Expr<S>` in a `mod ast` with its
+/// own `Expr`. Whether that module is this one cannot be seen from inside it, so it is taken on
+/// trust. Any other path is left as written, in the header and in every bound:
+/// `crate::other::Leaf` stays `crate::other::Leaf`, also when the module has a `Leaf` of its own,
+/// which `Leaf` would name. The engines read a type spelled by path as no cycle member, so its impl
+/// is emitted as written (an opt-out). Off a cycle that is what it means. A wrapper on a cycle
+/// (`impl<T: Tr> Tr for ::std::boxed::Box<T>`) works as one outside the module does. An impl for
+/// another module's type that the cycle goes through (`crate::other::Leaf: Tr` leading back to
+/// it) fails with `E0275`, as in a plain module. A bare spelling that would name a type parameter
+/// of the impl it is written into is an error.
+///
+/// A node trait is spelled by its last segment. That name must be routed in the module
+/// (`#[decycle] trait` or `#[decycle] use`), and must be that trait: the module's own
+/// `#[decycle] trait` when the path names the module's own item (bare, `self::Tr`, or
+/// `crate::ast::Tr` in `mod ast`), or a `#[decycle] use` of the same path (`::syan::Parse` for
+/// `#[decycle] use ::syan::Parse;`). Otherwise it is an error.
+///
+/// For an edge to an `in_module = false` node, the bound is the node as the graph holds it. For an
+/// edge to an `in_module = true` node, it is that impl's self type and trait.
 /// [`analyze_items`](super::analyze_items) makes such an edge only for a bound spelled as that self
 /// type and trait, token for token, so the bound comes out as written. A caller who builds a graph
 /// by hand should add an edge to an `in_module = true` node only for such a bound, too. The self
@@ -47,8 +67,8 @@ use template_quote::{quote, ToTokens};
 ///
 /// An error if a node has an empty self type or trait, or if, among the nodes with
 /// `in_module = true`, one has a self type that is not a path, two have one whole header, two types
-/// or two traits have the same last segment (they would be spelled alike), or a trait is not routed
-/// in the module by its last segment (`#[decycle] trait` or `#[decycle] use`).
+/// spelled bare or two traits have the same last segment (they would be spelled alike), or a trait
+/// is not the trait its last segment names in the module.
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
@@ -90,8 +110,9 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             .map(|(i, n)| (i, n, path_of(&n.ty).expect("checked above")))
     };
 
+    let scope = Scope::of(&module, decycle);
     let mut by_header: HashMap<String, usize> = HashMap::new();
-    // The type of each `in_module = true` node spelled bare: its last segment.
+    // The type of each `in_module = true` node that is spelled bare here: its last segment.
     let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     let mut by_name: HashMap<String, &PathKey> = HashMap::new();
     let mut traits_by_name: HashMap<String, &PathKey> = HashMap::new();
@@ -111,20 +132,21 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             PathKey::from_ref(self_path),
             PathKey::from_ref(&node.trait_path),
         );
-        let ident = last_ident(self_path);
-        if let Some(other) = by_name.insert(ident.to_string(), ty) {
-            if other != ty {
-                return Err(syn::Error::new(
-                    node.ty.span(),
-                    format!(
-                        "decycle: the graph has two node types named `{ident}`, `{other}` and \
-                         `{ty}`; process_module_with_graph spells a node's type by its last \
-                         segment, so these must differ"
-                    ),
-                ));
+        if let Some(ident) = scope.bare_type(self_path) {
+            if let Some(other) = by_name.insert(ident.to_string(), ty) {
+                if other != ty {
+                    return Err(syn::Error::new(
+                        node.ty.span(),
+                        format!(
+                            "decycle: the graph has two node types named `{ident}`, `{other}` \
+                             and `{ty}`; process_module_with_graph spells both `{ident}` in this \
+                             module, so these must differ"
+                        ),
+                    ));
+                }
             }
+            bare_types.insert(ty.clone(), ident.clone());
         }
-        bare_types.insert(ty.clone(), ident.clone());
         let trait_ident = last_ident(&node.trait_path);
         if let Some(other) = traits_by_name.insert(trait_ident.to_string(), trait_path) {
             if other != trait_path {
@@ -139,27 +161,8 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             }
         }
     }
-
-    let routed: HashSet<Ident> = super::module_routes(&module, decycle)
-        .map(|(_, routed)| routed)
-        .unwrap_or_default();
     for (_, node, _) in impls() {
-        let path = &node.trait_path;
-        if !routed.contains(last_ident(path)) {
-            let mut bare = path.clone();
-            if let Some(last) = bare.segments.last_mut() {
-                last.arguments = PathArguments::None;
-            }
-            return Err(syn::Error::new(
-                path.span(),
-                format!(
-                    "decycle: the trait `{}` of the graph is not routed in this module by its last \
-                     segment; add `#[decycle] use {};` (or mark the module's trait `#[decycle]`)",
-                    PathKey::from_ref(path),
-                    written(&bare)
-                ),
-            ));
-        }
+        scope.check_trait(&node.trait_path)?;
     }
 
     let Some((_, items)) = module.content.as_mut() else {
@@ -183,20 +186,25 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         let Item::Impl(im) = &mut items[k] else {
             unreachable!("matched only impls")
         };
+        let mut respell = Respell::new(&bare_types, &im.generics);
         let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
-        *trait_path = bare(trait_path, &bare_types);
+        *trait_path = respell.trait_path(trait_path);
         let (_, self_path) = node_header(im).expect("matched only node headers");
-        *im.self_ty = Type::Path(TypePath {
+        let mut self_ty = Type::Path(TypePath {
             qself: None,
-            path: bare(&self_path, &bare_types),
+            path: self_path,
         });
+        respell.visit_type_mut(&mut self_ty);
+        *im.self_ty = self_ty;
 
         let mut predicates: Vec<WherePredicate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let bounds = edges
+        let bounds: Vec<WherePredicate> = edges
             .iter()
             .filter(|(from, _, ())| *from == n)
-            .map(|(_, to, ())| bound_predicate(&nodes[*to], &bare_types));
+            .map(|(_, to, ())| respell.bound(&nodes[*to]))
+            .collect();
+        respell.done()?;
         let premises = nodes[n].generics.where_clause.iter();
         let premises = premises.flat_map(|w| w.predicates.iter().cloned());
         for pred in premises.chain(bounds) {
@@ -210,6 +218,167 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         });
     }
     Ok(module)
+}
+
+/// What names mean in the module, as far as the rebuild needs: its name, the types it declares,
+/// and the traits it routes.
+struct Scope {
+    ident: Ident,
+    /// The idents of the module's own structs, enums, unions and type aliases.
+    types: HashSet<Ident>,
+    /// Each name a routed trait has here: `None` for the module's own `#[decycle] trait`, or the
+    /// path a `#[decycle] use` binds it to (`crate::outer::Tr` for `#[decycle] use crate::outer::Tr;`).
+    routes: HashMap<Ident, Option<Path>>,
+}
+
+impl Scope {
+    fn of(module: &ItemMod, decycle: &Path) -> Self {
+        let decycle_crate = decycle.segments.first().map(|s| &s.ident);
+        let marked = |attrs: &[syn::Attribute]| {
+            attrs
+                .iter()
+                .any(|a| crate::names_decycle_attribute(a, decycle_crate))
+        };
+        let mut scope = Scope {
+            ident: module.ident.clone(),
+            types: HashSet::new(),
+            routes: HashMap::new(),
+        };
+        for item in module.content.iter().flat_map(|(_, items)| items) {
+            match item {
+                Item::Struct(syn::ItemStruct { ident, .. })
+                | Item::Enum(syn::ItemEnum { ident, .. })
+                | Item::Union(syn::ItemUnion { ident, .. })
+                | Item::Type(syn::ItemType { ident, .. }) => {
+                    scope.types.insert(ident.clone());
+                }
+                Item::Trait(t) if marked(&t.attrs) => {
+                    scope.routes.insert(t.ident.clone(), None);
+                }
+                Item::Use(u) if marked(&u.attrs) => {
+                    for (local, path) in use_bindings(u) {
+                        scope.routes.insert(local, Some(path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        scope
+    }
+
+    /// Whether `path` names what its last segment alone names in the module: it is that segment
+    /// (`X`), `self::X`, or it goes through a module named as this one to its last segment
+    /// (`crate::ast::X` in `mod ast`), and `own(X)`: `X` is declared here. Whether that module is
+    /// really this one cannot be known from inside it, so this is taken on trust.
+    fn names_own(&self, path: &Path, own: impl Fn(&Ident) -> bool) -> bool {
+        let segments: Vec<&Ident> = path.segments.iter().map(|s| &s.ident).collect();
+        if path.leading_colon.is_some() {
+            return false;
+        }
+        match segments[..] {
+            [_] => true,
+            [first, _] => first == "self",
+            [first, .., parent, last] => first != "self" && *parent == self.ident && own(last),
+            [] => false,
+        }
+    }
+
+    /// The bare ident the node type `path` is spelled by in the module, when its last segment alone
+    /// names it there (see `names_own`); `None` when it must stay as written.
+    fn bare_type<'p>(&self, path: &'p Path) -> Option<&'p Ident> {
+        self.names_own(path, |ident| self.types.contains(ident))
+            .then(|| last_ident(path))
+    }
+
+    /// Whether the node trait `path` is routed here by its last segment, and that name is it: the
+    /// module's own `#[decycle] trait` when `path` names the module's own item, or a
+    /// `#[decycle] use` of the same path.
+    fn check_trait(&self, path: &Path) -> syn::Result<()> {
+        let name = last_ident(path);
+        let mut bare = path.clone();
+        if let Some(last) = bare.segments.last_mut() {
+            last.arguments = PathArguments::None;
+        }
+        let route = match self.routes.get(name) {
+            Some(route) => route,
+            None => {
+                return Err(syn::Error::new(
+                    path.span(),
+                    format!(
+                        "decycle: the trait `{}` of the graph is not routed in this module by its \
+                         last segment; add `#[decycle] use {};` (or mark the module's trait \
+                         `#[decycle]`)",
+                        PathKey::from_ref(path),
+                        written(&bare)
+                    ),
+                ))
+            }
+        };
+        let is_it = self.names_own(path, |_| true)
+            || route
+                .as_ref()
+                .is_some_and(|used| PathKey::from_ref(used) == PathKey::from_ref(path));
+        if is_it {
+            return Ok(());
+        }
+        let here = match route {
+            Some(used) => format!("`{}`", PathKey::from_ref(used)),
+            None => "the module's own trait".to_string(),
+        };
+        Err(syn::Error::new(
+            path.span(),
+            format!(
+                "decycle: the trait `{}` of the graph would be spelled `{name}` in this module, but \
+                 `{name}` here is {here}; route the trait by its own path: \
+                 `#[decycle] use {};`",
+                PathKey::from_ref(path),
+                written(&bare)
+            ),
+        ))
+    }
+}
+
+/// The names a `use` binds, each with the path it binds it to: `use crate::m::{Tr, Other as O};`
+/// binds `Tr` to `crate::m::Tr` and `O` to `crate::m::Other`. A glob binds none.
+fn use_bindings(item: &syn::ItemUse) -> Vec<(Ident, Path)> {
+    fn walk(tree: &syn::UseTree, prefix: &mut Vec<Ident>, out: &mut Vec<(Ident, Vec<Ident>)>) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                prefix.push(p.ident.clone());
+                walk(&p.tree, prefix, out);
+                prefix.pop();
+            }
+            // `use m::{self}` binds `m`.
+            syn::UseTree::Name(n) if n.ident == "self" => {
+                if let Some(last) = prefix.last() {
+                    out.push((last.clone(), prefix.clone()));
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let mut path = prefix.clone();
+                path.push(n.ident.clone());
+                out.push((n.ident.clone(), path));
+            }
+            syn::UseTree::Rename(r) => {
+                let mut path = prefix.clone();
+                path.push(r.ident.clone());
+                out.push((r.rename.clone(), path));
+            }
+            syn::UseTree::Glob(_) => {}
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| walk(t, prefix, out)),
+        }
+    }
+    let mut out = Vec::new();
+    walk(&item.tree, &mut Vec::new(), &mut out);
+    out.into_iter()
+        .map(|(local, segments)| {
+            let path = Path {
+                leading_colon: item.leading_colon,
+                segments: segments.into_iter().map(PathSegment::from).collect(),
+            };
+            (local, path)
+        })
+        .collect()
 }
 
 /// What `process_module_with_graph` gives when [`rebuild`] fails: the error, and `module` as given,
@@ -258,26 +427,6 @@ fn header_written(
     written(&quote!(impl #params #trait_path for #ty))
 }
 
-/// The bound an edge to `node` stands for, whatever its `in_module`: its `ty: trait_path` as
-/// written, under its `binder` (on the predicate), with the trait spelled bare and each type that
-/// names the type of an `in_module = true` node spelled bare, wherever it is in `ty`.
-fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) -> WherePredicate {
-    let mut bounded = node.ty.clone();
-    BareTypes(bare_types).visit_type_mut(&mut bounded);
-    let trait_path = &node.trait_path;
-    WherePredicate::Type(PredicateType {
-        lifetimes: node.binder.clone(),
-        bounded_ty: bounded,
-        colon_token: Default::default(),
-        bounds: Punctuated::from_iter([TypeParamBound::Trait(TraitBound {
-            paren_token: None,
-            modifier: TraitBoundModifier::None,
-            lifetimes: None,
-            path: bare(trait_path, bare_types),
-        })]),
-    })
-}
-
 /// The path of `ty`, when it is a path type with no `<X as T>`: the only kind of self type an
 /// `in_module = true` node has.
 fn path_of(ty: &Type) -> Option<&Path> {
@@ -304,26 +453,76 @@ fn last_ident(path: &Path) -> &Ident {
         .ident
 }
 
-/// `path`'s last segment alone, with its arguments, node types in them spelled bare.
-fn bare(path: &Path, bare_types: &HashMap<PathKey, Ident>) -> Path {
-    let mut path = Path::from(
-        path.segments
-            .last()
-            .expect("rebuild checks that a node's path has a segment")
-            .clone(),
-    );
-    BareTypes(bare_types).visit_path_mut(&mut path);
-    path
+/// The node types of the module spelled bare where [`Scope::bare_type`] allows it, in the header of
+/// one impl and the bounds written into it. A node type whose bare spelling would name a type
+/// parameter of that impl is an error (`done`), not a guess.
+struct Respell<'a> {
+    bare_types: &'a HashMap<PathKey, Ident>,
+    params: HashSet<Ident>,
+    error: Option<syn::Error>,
 }
 
-/// Spells each path type that names the self type of an `in_module = true` node (by [`PathKey`]) by
-/// its last segment, arguments kept.
-struct BareTypes<'a>(&'a HashMap<PathKey, Ident>);
+impl<'a> Respell<'a> {
+    fn new(bare_types: &'a HashMap<PathKey, Ident>, generics: &syn::Generics) -> Self {
+        Respell {
+            bare_types,
+            params: crate::names::type_param_idents(generics),
+            error: None,
+        }
+    }
 
-impl VisitMut for BareTypes<'_> {
+    /// `path`'s last segment alone, with its arguments, node types in them respelled.
+    fn trait_path(&mut self, path: &Path) -> Path {
+        let mut path = Path::from(
+            path.segments
+                .last()
+                .expect("rebuild checks that a node's path has a segment")
+                .clone(),
+        );
+        self.visit_path_mut(&mut path);
+        path
+    }
+
+    /// The bound an edge to `node` stands for, whatever its `in_module`: its `ty: trait_path` as
+    /// written, under its `binder` (on the predicate), with the trait spelled bare and the node
+    /// types in it respelled, wherever they are in `ty`.
+    fn bound(&mut self, node: &ObligationNode) -> WherePredicate {
+        let mut bounded = node.ty.clone();
+        self.visit_type_mut(&mut bounded);
+        WherePredicate::Type(PredicateType {
+            lifetimes: node.binder.clone(),
+            bounded_ty: bounded,
+            colon_token: Default::default(),
+            bounds: Punctuated::from_iter([TypeParamBound::Trait(TraitBound {
+                paren_token: None,
+                modifier: TraitBoundModifier::None,
+                lifetimes: None,
+                path: self.trait_path(&node.trait_path),
+            })]),
+        })
+    }
+
+    /// The first error met, if any.
+    fn done(&mut self) -> syn::Result<()> {
+        self.error.take().map_or(Ok(()), Err)
+    }
+}
+
+impl VisitMut for Respell<'_> {
     fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
         if tp.qself.is_none() && !tp.path.segments.is_empty() {
-            if let Some(ident) = self.0.get(PathKey::from_ref(&tp.path)) {
+            if let Some(ident) = self.bare_types.get(PathKey::from_ref(&tp.path)) {
+                let respelled = tp.path.segments.len() > 1;
+                if respelled && self.params.contains(ident) && self.error.is_none() {
+                    self.error = Some(syn::Error::new(
+                        tp.path.span(),
+                        format!(
+                            "decycle: the node type `{}` would be spelled `{ident}` in this impl, \
+                             which names its type parameter `{ident}`; rename the parameter",
+                            PathKey::from_ref(&tp.path)
+                        ),
+                    ));
+                }
                 let args = tp.path.segments.last().map(|s| s.arguments.clone());
                 tp.path = Path::from(PathSegment {
                     ident: ident.clone(),

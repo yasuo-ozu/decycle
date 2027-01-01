@@ -77,19 +77,30 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
   every trait by its full path. The impl of each `in_module = true` node, found by its whole header
-  (generic parameters, self type and trait), gets its trait and self type spelled bare (node types
-  in their arguments too). Its where clause is replaced by the node's premises and one bound for
-  each node the impl's node has an edge to: an `in_module = false` node's bound as written, or an
-  `in_module = true` node's self type and trait as written (`analyze_items` makes such an edge only
-  for a bound spelled as them, and a hand-built graph should too). Each bound has the trait and node
-  types spelled bare, wherever they are in it (`[Box<crate::m::Value<S>>; 2]` is written
-  `[Box<Value<S>>; 2]`); nothing is put in or taken out. Only nodes with `in_module = true` are
-  matched to impls, since an `in_module = false` node can have the same header. The impl's own where
-  clause is not read. Then the plain engine runs. Limits: a node's type must be nameable in the
-  module by its last segment (two node types with one last segment are a compile error), and a
-  node's trait must be routed there by its last segment (`#[decycle] trait` or `#[decycle] use`;
-  otherwise this is a compile error that says so; two node traits with one last segment are a
-  compile error too). Premises are copied as written. A bound on a type parameter is copied as
+  (generic parameters, self type and trait), gets its trait spelled bare, and its self type too when
+  that is one of the module's own types (node types in their arguments too). Its where clause is
+  replaced by the node's premises and one bound for each node the impl's node has an edge to: an
+  `in_module = false` node's bound as written, or an `in_module = true` node's self type and trait
+  as written (`analyze_items` makes such an edge only for a bound spelled as them, and a hand-built
+  graph should too). Each bound has the trait and the module's own node types spelled bare,
+  wherever they are in it (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`); nothing
+  is put in or taken out. Only nodes with `in_module = true` are matched to impls, since an
+  `in_module = false` node can have the same header. The impl's own where clause is not read. Then
+  the plain engine runs. A node type is the module's own, and spelled by its last segment, when it
+  is written bare or `self::X`, or through a module of this module's name to a type the module
+  declares (`crate::ast::Expr<S>` in a `mod ast` with its own `struct Expr`). Any other path is left
+  as written, in the header and in every bound, so `impl Tr for crate::other::Leaf` stays an impl
+  for `crate::other::Leaf` even in a module with a `Leaf` of its own (spelled `Leaf`, it would have
+  moved to that type). The engines read a type spelled by path as no cycle member and emit its impl
+  as written: right off a cycle and for a wrapper on one (`::std::boxed::Box<T>`), while a cycle
+  through an impl for another module's type fails with `E0275`, as in a plain module. Limits: two
+  node types spelled bare with one last segment (`Stmt` and `self::Stmt`), and a bare spelling that
+  would name a type parameter of the impl it is written into, are compile errors. A node's trait
+  must be routed by its last segment (`#[decycle] trait` or `#[decycle] use`), and that name must be
+  the trait: the module's own trait for a path to the module's own item, or a `#[decycle] use` of
+  the same path (`#[decycle] use ::syan::Parse;` for `::syan::Parse<A>`). Otherwise it is a compile
+  error that says so; two node traits with one last segment are a compile error too. Premises are
+  copied as written. A bound on a type parameter is copied as
   written too, so one that spells a node's trait by path
   (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked engine
   fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the node

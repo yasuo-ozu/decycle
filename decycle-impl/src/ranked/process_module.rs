@@ -603,8 +603,8 @@ fn process_module_inner(
     };
     let path_check = scope.as_ref().map(|scope| scope.path_check());
     // Value-level generic growth: no engine can break it. Checked here, before the markers it
-    // needs are stripped. Reported after `set_dummy` installs the stripped module; otherwise the
-    // fallback adds a spurious "cannot find attribute `decycle`".
+    // needs are stripped. Reported after `set_dummy` installs the quiet module; otherwise the
+    // fallback adds a spurious "cannot find attribute `decycle`" and an E0275 per cyclic bound.
     let growth = crate::growth::check_value_generic_growth(&module, decycle);
     let contents = &mut module
         .content
@@ -628,42 +628,32 @@ fn process_module_inner(
         .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
         .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
         .collect();
+    // The fallback for any abort below: the module with its markers taken, and without the routed
+    // traits' global bounds (`crate::ranked::opt_out::quiet`). So the impls do not overflow, and
+    // the reported error stands alone.
     proc_macro_error::set_dummy(quote! {
         #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
-            #(for content in contents.iter()) { #{qualify(content)} }
+            #(for content in contents.iter()) {
+                #{crate::ranked::opt_out::quiet(qualify(content), &all_traits)}
+            }
             #path_check
         }
     });
-    // The fallback when an opt-out bound closes a cycle (`crate::ranked::opt_out`). It drops the
-    // routed traits' global bounds, so the impls do not overflow and the reported errors stand
-    // alone. Only `module = path` reports this, and only when no module attribute can remove the
-    // module (an off `#[cfg]` must still compile).
+    // An opt-out bound that closes a cycle is reported (`crate::ranked::opt_out`) only with
+    // `module = path`, and only when no module attribute can remove the module (an off `#[cfg]`
+    // must still compile).
     let check_opt_outs =
         scope.is_some() && module.attrs.iter().all(crate::ranked::opt_out::is_inert);
-    let quiet_dummy = check_opt_outs.then(|| {
-        quote! {
-            #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
-                #(for content in contents.iter()) {
-                    #{crate::ranked::opt_out::quiet(qualify(content), &all_traits)}
-                }
-                #path_check
-            }
-        }
-    });
     if let Err(e) = growth {
         abort!(e.span(), "{}", e);
     }
+    // A macro definition or call in the module is re-emitted as written, in place, as the
+    // structural engine does. It comes before the helper modules, so the textual scope of a
+    // `macro_rules!` still covers them. What a call expands to is not seen: an impl it writes
+    // takes no part in the cycle.
     for item in contents.iter() {
-        match item {
-            Item::Mod(item_mod) => {
-                crate::markers::check_submodule(item_mod, decycle_crate);
-            }
-            // A `macro_rules!` definition adds no item the rewrite must see. It is re-emitted
-            // before the helper modules, so its textual scope still covers them. Any other macro
-            // call may expand to impls or traits decycle cannot see.
-            Item::Macro(m) if m.mac.path.is_ident("macro_rules") => (),
-            Item::Macro(_) => abort!(&item, "macro is not supported in #[decycle] module"),
-            _ => (),
+        if let Item::Mod(item_mod) = item {
+            crate::markers::check_submodule(item_mod, decycle_crate);
         }
     }
     check_no_deep_super_paths(contents);
@@ -807,11 +797,10 @@ fn process_module_inner(
     // An opt-out bound naming an own type by path can close a cycle, which overflows in rustc on
     // the generated `…Ranked` traits. Report it at the bound, in the module's terms, with the
     // quiet fallback installed.
-    if let (Some(scope), Some(quiet_dummy)) = (&scope, quiet_dummy) {
+    if let Some(scope) = scope.as_ref().filter(|_| check_opt_outs) {
         let cycles =
             crate::ranked::opt_out::opt_out_cycles(contents, scope, &all_traits, recurse_level);
         if !cycles.is_empty() {
-            proc_macro_error::set_dummy(quiet_dummy);
             for cycle in cycles {
                 emit_error!(cycle.at, "{}", cycle.message; help = "{}", cycle.help);
             }

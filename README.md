@@ -544,6 +544,9 @@ related bounds into one flat set, which removes the loop at the type level.
     under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
   - The module must be inline and must not be empty. The ranked engine also needs a `#[decycle]`
     trait or `use` in it; the structural engine leaves a module without one unchanged.
+  - A macro call among the module's items (`leaf!(One);`) is emitted as written, in place, and a
+    `macro_rules!` defined there can be used in the impl bodies. decycle does not see what a call
+    expands to, so an impl it writes takes no part in the cycle.
 - **Naming cycle participants** (both engines):
   - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait

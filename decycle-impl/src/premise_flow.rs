@@ -743,12 +743,36 @@ pub(crate) fn wrapper_demands(
     tb: &TraitBound,
     impls: &[&ItemImpl],
 ) -> Option<Vec<PredicateType>> {
+    demands_of(receiver, pt, tb, impls).map(|(demands, _)| demands)
+}
+
+/// `wrapper_demands`, but `None` also when a trait bound of a matching impl cannot be said in
+/// `receiver`'s terms. The list is then short of a demand, and a caller that replaces the bound
+/// with it would lose one.
+pub(crate) fn all_wrapper_demands(
+    receiver: &ItemImpl,
+    pt: &PredicateType,
+    tb: &TraitBound,
+    impls: &[&ItemImpl],
+) -> Option<Vec<PredicateType>> {
+    demands_of(receiver, pt, tb, impls).and_then(|(demands, all)| all.then_some(demands))
+}
+
+/// The demands of `wrapper_demands`, and whether every trait bound of the matching impls is among
+/// them.
+fn demands_of(
+    receiver: &ItemImpl,
+    pt: &PredicateType,
+    tb: &TraitBound,
+    impls: &[&ItemImpl],
+) -> Option<(Vec<PredicateType>, bool)> {
     let trait_ident = bare_ident(&tb.path)?;
     let receiver_params = Params::of(receiver);
     let binder: Vec<Lifetime> = binder_lifetimes(pt.lifetimes.as_ref())
         .chain(binder_lifetimes(tb.lifetimes.as_ref()))
         .collect();
     let mut found = false;
+    let mut all = true;
     let mut demands = Vec::new();
     for w in impls {
         let Some((_, w_trait, _)) = &w.trait_ else {
@@ -782,14 +806,13 @@ pub(crate) fn wrapper_demands(
             {
                 continue;
             }
-            if let Some(WherePredicate::Type(q)) =
-                translate(&p, &vars, &m.subst, &binder, &receiver_params)
-            {
-                demands.push(q);
+            match translate(&p, &vars, &m.subst, &binder, &receiver_params) {
+                Some(WherePredicate::Type(q)) => demands.push(q),
+                _ => all = false,
             }
         }
     }
-    found.then_some(demands)
+    found.then_some((demands, all))
 }
 
 // ----- translating a premise ------------------------------------------------------------------

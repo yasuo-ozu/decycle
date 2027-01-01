@@ -7,6 +7,14 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 
 ### Fixed
 
+- **Structural: a wrapper whose impl asks another trait of its argument makes no cycle.** With
+  `impl<T: Clone> Tr for Wrap<T>` and `impl Tr for Stmt where Wrap<Stmt>: Tr`, the build failed
+  with `E0277` (`__DecycleElem: Clone` is not satisfied), though `Wrap<Stmt>: Tr` needs only
+  `Stmt: Clone`. The engine now reads the module's impl of a wrapper to find the cycle, instead of
+  taking the wrapper to need `Stmt: Tr`. The same error came from the check that a wrapper
+  forwards the trait (`for<E: Tr> Box<Wrap<E>>: Tr`, with `Box`'s impl outside the module) when
+  `Wrap`'s impl asks `T: Tr + Clone`. That check now gives its element the other bounds that the
+  module's wrapper impls ask of it.
 - **Structural: a cyclic bound more general than the impls of its type is kept.** With
   `impl<V> Tr<V> for X where A: Tr<V>` and only `impl<T> Tr<Vec<T>> for A where X: Tr<Vec<T>>`,
   `X`'s method failed with `E0277` (`A: Tr<V>` is not satisfied): `A`'s impl proves that bound only

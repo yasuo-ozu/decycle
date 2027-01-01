@@ -133,7 +133,7 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
 
     let assertions: TokenStream = stripped_wrapped
         .iter()
-        .map(|sw| emit_forwarding_assertion(sw, scc, &reduced))
+        .map(|sw| emit_forwarding_assertion(sw, scc, &reduced, model))
         .collect();
 
     // Associated types and consts go on both impls, and into each `__DecycleBody` as declarations,
@@ -1401,12 +1401,18 @@ fn generalize_members(ty: &Type, members: &HashSet<String>) -> Type {
 /// HRTB cannot carry trait bounds. If it fails, the container does not forward the trait.
 /// Skipped when the trait or container still mentions an impl generic, which is out of scope there.
 ///
+/// A wrapper inside the container that the module implements may ask its element for more than
+/// `Trait`: `Box<Wrap<Stmt>>: Tr` with `impl<T: Tr + Clone> Tr for Wrap<T>` holds only for a
+/// `Clone` member. Those bounds go on the element too (`carried_bounds`), so the check asks only
+/// whether the container forwards the trait.
+///
 /// The items are local to the block, so they need no nonce. The helper fn is named as a sentence,
 /// so rustc's "required by a bound in ..." note reads as guidance.
 fn emit_forwarding_assertion(
     sw: &StrippedWrapped,
     scc: &Scc,
     reduced: &syn::Generics,
+    model: &Model,
 ) -> TokenStream {
     let member_set = scc.types();
     let generalized = generalize_members(&sw.container, &member_set);
@@ -1427,15 +1433,113 @@ fn emit_forwarding_assertion(
     let assert = Ident::new("__decycle_check_wrapped_bound_forwards", Span::call_site());
     let u = memberx_ident();
     let x = memberx_ident();
+    let carried = carried_bounds(&generalized, trait_path, model);
     quote! {
         const _: () = {
             #[allow(dead_code, non_snake_case)]
             fn #needs<#u: #trait_path>() {}
             #[allow(dead_code, non_snake_case)]
-            fn #assert<#x: #trait_path>() {
+            fn #assert<#x: #trait_path #(+ #carried)*>() {
                 #needs::<#generalized>()
             }
         };
+    }
+}
+
+/// The bounds that the module's impls of wrappers inside `container` put on its element
+/// (`__DecycleElem`), other than `trait_path`, for the forwarding assertion.
+///
+/// Each wrapper around the element is read through the module's impl of `trait_path` for it,
+/// with its arguments put in (`premise_flow::wrapper_demands`). A demand on the element is carried.
+/// A demand on another type around the element is read the same way. A wrapper with no impl in
+/// the module is taken to ask `trait_path` of each argument.
+fn carried_bounds(container: &Type, trait_path: &syn::Path, model: &Model) -> Vec<syn::TraitBound> {
+    struct Carry<'a> {
+        elem: Ident,
+        probe: ItemImpl,
+        module_impls: Vec<&'a ItemImpl>,
+        out: Vec<syn::TraitBound>,
+        seen: HashSet<String>,
+    }
+    impl Carry<'_> {
+        fn walk(&mut self, ty: &Type, tb: &syn::TraitBound, depth: usize) {
+            let elem: HashSet<String> = std::iter::once(self.elem.to_string()).collect();
+            if depth >= WRAPPER_DEPTH || is_elem(ty, &self.elem) || !type_mentions(ty, &elem) {
+                return;
+            }
+            let pt = syn::PredicateType {
+                lifetimes: None,
+                bounded_ty: ty.clone(),
+                colon_token: Default::default(),
+                bounds: std::iter::once(syn::TypeParamBound::Trait(tb.clone())).collect(),
+            };
+            let demands =
+                crate::premise_flow::wrapper_demands(&self.probe, &pt, tb, &self.module_impls);
+            let Some(demands) = demands else {
+                for part in type_parts(ty) {
+                    self.walk(part, tb, depth + 1);
+                }
+                return;
+            };
+            for q in demands {
+                let Some(syn::TypeParamBound::Trait(qb)) = q.bounds.first() else {
+                    continue;
+                };
+                if q.lifetimes.is_some() {
+                    continue;
+                }
+                if is_elem(&q.bounded_ty, &self.elem) {
+                    if self.seen.insert(qb.to_token_stream().to_string()) {
+                        self.out.push(qb.clone());
+                    }
+                } else {
+                    self.walk(&q.bounded_ty, qb, depth + 1);
+                }
+            }
+        }
+    }
+    fn is_elem(ty: &Type, elem: &Ident) -> bool {
+        matches!(strip_parens(ty), Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident(elem))
+    }
+    let elem = memberx_ident();
+    let tb: syn::TraitBound = parse_quote!(#trait_path);
+    let mut carry = Carry {
+        probe: parse_quote!(impl<#elem> #trait_path for #elem {}),
+        elem,
+        module_impls: model.module_impls.iter().collect(),
+        out: Vec::new(),
+        seen: std::iter::once(tb.to_token_stream().to_string()).collect(),
+    };
+    carry.walk(container, &tb, 0);
+    carry.out
+}
+
+/// The types directly inside `ty`: a path's type arguments, a tuple's elements, and the element of
+/// a reference, pointer, slice or array.
+fn type_parts(ty: &Type) -> Vec<&Type> {
+    match strip_parens(ty) {
+        Type::Path(tp) if tp.qself.is_none() => tp
+            .path
+            .segments
+            .iter()
+            .flat_map(|seg| match &seg.arguments {
+                PathArguments::AngleBracketed(ab) => ab
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        Type::Tuple(t) => t.elems.iter().collect(),
+        Type::Reference(r) => vec![&*r.elem],
+        Type::Ptr(p) => vec![&*p.elem],
+        Type::Slice(s) => vec![&*s.elem],
+        Type::Array(a) => vec![&*a.elem],
+        _ => Vec::new(),
     }
 }
 

@@ -32,6 +32,10 @@ pub(crate) struct Model {
     /// (`canonicalize_method_sig`). Only the declaration tells which positions are `Self`; a
     /// declared concrete `&A` parameter must stay as it is.
     pub traits: BTreeMap<String, syn::ItemTrait>,
+    /// Every trait impl in the module, in order, as `Model::collect` saw it. Unlike `impls`, this
+    /// includes impls for a type with no local head, such as a tuple or an imported wrapper. A
+    /// bound on a wrapper is read through the module's impl of it.
+    pub module_impls: Vec<ItemImpl>,
     pub nonce: u64,
 }
 
@@ -51,6 +55,7 @@ impl Model {
         let mut adts = BTreeMap::new();
         let mut impls = Vec::new();
         let mut traits = BTreeMap::new();
+        let mut module_impls = Vec::new();
         for it in items {
             match it {
                 Item::Struct(ItemStruct {
@@ -81,6 +86,7 @@ impl Model {
                     traits.insert(t.ident.to_string(), t.clone());
                 }
                 Item::Impl(im) if im.trait_.is_some() => {
+                    module_impls.push(im.clone());
                     if let (Some(key), Some(self_id)) = (impl_trait_key(im), impl_self_ident(im)) {
                         impls.push(ImplBlock {
                             trait_key: key,
@@ -97,6 +103,7 @@ impl Model {
             adts,
             impls,
             traits,
+            module_impls,
             nonce,
         })
     }

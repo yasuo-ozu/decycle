@@ -28,6 +28,9 @@ impl Model {
     /// A component is cyclic if it has more than one pair or one self-looping pair. Pairs are
     /// sorted inside each SCC, and SCCs come in the order of their smallest pair. Impls of other
     /// traits are ignored.
+    ///
+    /// A bound reaches the pair of its type's head, and what the type's parts are asked for (see
+    /// `EdgeWalk`).
     pub fn cyclic_sccs(&self, allowed_traits: &HashSet<String>) -> Vec<Scc> {
         use safegraph::graph::Graph as _;
         let adt_names: HashSet<String> = self.adts.keys().cloned().collect();
@@ -43,6 +46,8 @@ impl Model {
             .into_iter()
             .collect();
         let position = |p: &Pair| nodes.binary_search(p).ok();
+        let module_impls: Vec<&ItemImpl> = self.module_impls.iter().collect();
+        let opaque_traits = self.traits_with_cyclic_supertraits(allowed_traits);
         // edge: `impl Tr for A where <ref B>: TrB`  =>  (A, Tr) -> (B, TrB), when (B, TrB) is a node.
         let mut graph = safegraph::VecGraph::default();
         graph.scope_mut(|mut ctx| {
@@ -58,18 +63,24 @@ impl Model {
                 for pt in crate::names::type_predicates(&im.item.generics) {
                     // Resolve `Self` to the self type. `Self` alone never matches a local ADT, so
                     // `where Self: Tr` would otherwise form no edge.
-                    let bounded = subst_self(&pt.bounded_ty, &im.item.self_ty);
-                    let refs = local_refs(&bounded, &adt_names);
+                    let mut pt = pt.clone();
+                    pt.bounded_ty = subst_self(&pt.bounded_ty, &im.item.self_ty);
                     for bound in &pt.bounds {
                         let syn::TypeParamBound::Trait(tb) = bound else {
                             continue;
                         };
-                        let Some(btr) = trait_key(&tb.path).filter(|t| allowed_traits.contains(t))
-                        else {
-                            continue;
+                        let mut walk = EdgeWalk {
+                            im: &im.item,
+                            module_impls: &module_impls,
+                            allowed_traits,
+                            opaque_traits: &opaque_traits,
+                            adt_names: &adt_names,
+                            seen: HashSet::new(),
+                            out: Vec::new(),
                         };
-                        for b in &refs {
-                            if let Some(dst) = position(&(b.clone(), btr.clone())) {
+                        walk.bound(&pt, tb, 0);
+                        for p in &walk.out {
+                            if let Some(dst) = position(p) {
                                 ctx.insert_edge((), [ix[src], ix[dst]])
                                     .expect("both endpoints are nodes");
                             }
@@ -84,6 +95,96 @@ impl Model {
                 pairs: component.into_iter().map(|k| nodes[k].clone()).collect(),
             })
             .collect()
+    }
+
+    /// The traits among `allowed_traits` declared in the module with a supertrait among them
+    /// (`trait Tr: Size`, or `where Self: Size`). Proving `W: Tr` also proves `W: Size`, which
+    /// the module's impl of `Tr` for `W` does not show, so `EdgeWalk` does not follow it.
+    fn traits_with_cyclic_supertraits(&self, allowed_traits: &HashSet<String>) -> HashSet<String> {
+        let allowed = |b: &syn::TypeParamBound| {
+            matches!(b, syn::TypeParamBound::Trait(tb)
+                if trait_key(&tb.path).is_some_and(|k| allowed_traits.contains(&k)))
+        };
+        self.traits
+            .iter()
+            .filter(|(name, tr)| {
+                allowed_traits.contains(*name)
+                    && (tr.supertraits.iter().any(allowed)
+                        || crate::names::type_predicates(&tr.generics).any(|pt| {
+                            matches!(&pt.bounded_ty, Type::Path(tp) if tp.path.is_ident("Self"))
+                                && pt.bounds.iter().any(allowed)
+                        }))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
+/// How many bounds `EdgeWalk` follows in all from one bound. Past that, or past `WRAPPER_DEPTH`
+/// wrappers deep, a wrapper is taken to need every local type inside it.
+const FOLLOW_BUDGET: usize = 64;
+
+/// The pairs one bound of `im` reaches.
+///
+/// A bound `W<..>: Tr` reaches `(W, Tr)` when `W` is a local type. What `W`'s parts are asked for
+/// depends on `W`'s impl. When the module implements `Tr` for `W`, the walk follows that impl with
+/// `W`'s arguments put in (`premise_flow::all_wrapper_demands`), so a part reaches only what the
+/// impl asks of it. With `impl<T: Clone> Tr for Wrap<T>`, `Wrap<Stmt>: Tr` asks `Stmt: Clone`, a
+/// trait outside the cycle: no edge to `(Stmt, Tr)`. When the impl is not in sight (`Box<Stmt>`,
+/// or a bound it asks cannot be said in `im`'s terms), every local type inside the wrapper is taken
+/// to need `Tr`, as `Box<Stmt>: Tr` needs `Stmt: Tr`. So is a trait with a `#[decycle]`
+/// supertrait (`opaque_traits`).
+struct EdgeWalk<'a> {
+    im: &'a ItemImpl,
+    module_impls: &'a [&'a ItemImpl],
+    allowed_traits: &'a HashSet<String>,
+    opaque_traits: &'a HashSet<String>,
+    adt_names: &'a HashSet<String>,
+    /// The bounds already followed, by spelling.
+    seen: HashSet<String>,
+    out: Vec<Pair>,
+}
+
+impl EdgeWalk<'_> {
+    fn bound(&mut self, pt: &syn::PredicateType, tb: &syn::TraitBound, depth: usize) {
+        let Some(key) = trait_key(&tb.path).filter(|t| self.allowed_traits.contains(t)) else {
+            return;
+        };
+        let refs = local_refs(&pt.bounded_ty, self.adt_names);
+        if refs.is_empty() {
+            return;
+        }
+        let head = crate::names::local_type_head_ident(crate::names::strip_parens(&pt.bounded_ty));
+        if let Some(head) = head {
+            self.out.push((head.to_string(), key.clone()));
+        }
+        let spelled = format!(
+            "{}: {}",
+            pt.bounded_ty.to_token_stream(),
+            tb.to_token_stream()
+        );
+        if !self.seen.insert(spelled) {
+            // Its pairs are in `out` already.
+            return;
+        }
+        if depth < WRAPPER_DEPTH
+            && self.seen.len() <= FOLLOW_BUDGET
+            && !self.opaque_traits.contains(&key)
+        {
+            let demands =
+                crate::premise_flow::all_wrapper_demands(self.im, pt, tb, self.module_impls);
+            if let Some(demands) = demands {
+                for q in &demands {
+                    for b in &q.bounds {
+                        if let syn::TypeParamBound::Trait(qb) = b {
+                            self.bound(q, qb, depth + 1);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.out.extend(refs.into_iter().map(|r| (r, key.clone())));
     }
 }
 

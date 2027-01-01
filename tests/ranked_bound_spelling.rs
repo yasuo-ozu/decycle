@@ -15,11 +15,17 @@
 //! - `Vec<u8>: Loop` beside the module's `impl<T: Loop> Loop for Vec<T>`: an edge, through which
 //!   the chain reaches `u8`. By its path, `::std::vec::Vec<u8>` is a premise
 //!   (`foreign_head_by_path` in `tests/ui.rs`).
+//! - In a body, `<Leaf as Tr<A>>::run` for a type outside the cycle goes to the original trait, as
+//!   the premise `Leaf: Tr<A>` does. It used to go to the ranked twin, which `Leaf` has no impl
+//!   of (E0277).
+//! - `<crate::m::B as Ts>::f` names the member `B` by its path, so it goes to the original trait.
 //!
 //! Each run starts on a fresh thread. A re-entry fn that an earlier run on the thread registered
 //! stays registered, and would stand in for the one missing.
 
 #![allow(dead_code)]
+
+use decycle::decycle;
 
 /// Run `f` on a thread of its own, whose re-entry registry is empty.
 fn fresh(f: impl FnOnce() + Send + 'static) {
@@ -241,5 +247,164 @@ fn foreign_head_bare() {
         use vec_bare_l1::Loop;
         assert_eq!(vec_bare_l1::A.step(200), 203);
         assert_eq!(vec_bare_l1::B.step(201), 204);
+    });
+}
+
+// ---- a qualified call on a type outside the cycle, with the bare trait name ------------------
+
+#[decycle]
+pub trait Tr<A>: ::core::marker::Sized {
+    type Error: ::core::convert::Into<::std::string::String>;
+    fn run(a: &A, depth: u32) -> ::core::result::Result<Self, Self::Error>;
+}
+
+pub struct LeafErr;
+
+impl From<LeafErr> for String {
+    fn from(_: LeafErr) -> String {
+        String::from("leaf")
+    }
+}
+
+/// Outside the cycle: its impls are outside the modules.
+pub struct Leaf;
+
+impl Tr<u8> for Leaf {
+    type Error = LeafErr;
+    fn run(_: &u8, _: u32) -> Result<Self, LeafErr> {
+        Ok(Leaf)
+    }
+}
+
+impl Tr<char> for Leaf {
+    type Error = LeafErr;
+    fn run(_: &char, _: u32) -> Result<Self, LeafErr> {
+        Ok(Leaf)
+    }
+}
+
+macro_rules! bare_call_on_leaf {
+    ($m:ident [$($args:tt)*]) => {
+        #[decycle::decycle($($args)*)]
+        pub mod $m {
+            #[decycle]
+            use crate::Tr;
+            use crate::Leaf;
+            use ::core::marker::PhantomData;
+
+            pub struct Expr<S>(pub PhantomData<S>);
+            pub struct Stmt<S>(pub PhantomData<S>);
+
+            impl<A, S> Tr<A> for Expr<S>
+            where
+                Leaf: Tr<A>,
+                Stmt<S>: Tr<A>,
+            {
+                type Error = ::std::string::String;
+                fn run(a: &A, depth: u32) -> Result<Self, Self::Error> {
+                    if depth == 0 {
+                        // The premise `Leaf: Tr<A>`, its method and its associated type, by the
+                        // bare trait name.
+                        <Leaf as Tr<A>>::run(a, 0)
+                            .map_err(<<Leaf as Tr<A>>::Error as Into<String>>::into)?;
+                        return Ok(Expr(PhantomData));
+                    }
+                    <Stmt<S> as Tr<A>>::run(a, depth - 1)
+                        .map_err(<<Stmt<S> as Tr<A>>::Error as Into<String>>::into)?;
+                    Ok(Expr(PhantomData))
+                }
+            }
+
+            impl<A, S> Tr<A> for Stmt<S>
+            where
+                Leaf: Tr<A>,
+                Expr<S>: Tr<A>,
+            {
+                type Error = ::std::string::String;
+                fn run(a: &A, depth: u32) -> Result<Self, Self::Error> {
+                    if depth == 0 {
+                        <Leaf as self::Tr<A>>::run(a, 0)
+                            .map_err(<<Leaf as self::Tr<A>>::Error as Into<String>>::into)?;
+                        return Ok(Stmt(PhantomData));
+                    }
+                    <Expr<S> as Tr<A>>::run(a, depth - 1)
+                        .map_err(<<Expr<S> as Tr<A>>::Error as Into<String>>::into)?;
+                    Ok(Stmt(PhantomData))
+                }
+            }
+        }
+    };
+}
+
+bare_call_on_leaf!(bare_leaf []);
+bare_call_on_leaf!(bare_leaf_l1[recurse_level = 1]);
+
+#[test]
+fn bare_call_on_a_type_outside_the_cycle() {
+    fresh(|| {
+        assert!(<bare_leaf::Expr<()> as Tr<u8>>::run(&b'x', 30).is_ok());
+        assert!(<bare_leaf::Stmt<()> as Tr<char>>::run(&'x', 31).is_ok());
+    });
+    fresh(|| {
+        assert!(<bare_leaf_l1::Expr<()> as Tr<u8>>::run(&b'x', 30).is_ok());
+        assert!(<bare_leaf_l1::Stmt<()> as Tr<char>>::run(&'x', 31).is_ok());
+    });
+}
+
+// ---- a qualified call on a member named by its path ------------------------------------------
+
+macro_rules! member_by_path_call {
+    ($m:ident [$($args:tt)*]) => {
+        #[decycle::decycle($($args)*)]
+        pub mod $m {
+            #[decycle]
+            pub trait Ts {
+                fn f(&self, n: u32) -> u32;
+            }
+
+            pub struct A;
+            pub struct B;
+
+            impl Ts for A
+            where
+                B: Ts,
+            {
+                fn f(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        <crate::$m::B as Ts>::f(&B, n - 1) + 1
+                    }
+                }
+            }
+
+            impl Ts for B
+            where
+                A: Ts,
+            {
+                fn f(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        <A as Ts>::f(&A, n - 1) + 1
+                    }
+                }
+            }
+        }
+    };
+}
+
+member_by_path_call!(member_path []);
+member_by_path_call!(member_path_l1[recurse_level = 1]);
+
+#[test]
+fn qualified_call_on_a_member_by_its_path() {
+    fresh(|| {
+        use member_path::Ts;
+        assert_eq!(member_path::A.f(201), 201);
+    });
+    fresh(|| {
+        use member_path_l1::Ts;
+        assert_eq!(member_path_l1::A.f(201), 201);
     });
 }

@@ -71,6 +71,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     is ranked, and `u8` is outside the module. It used to be ranked by its last segment, which gave
     the same `E0277` at the default `recurse_level`, and a panic past the floor at
     `recurse_level = 1`. Write `Vec<u8>`, which is a cycle member.
+- **Ranked: a qualified call on a type outside the cycle reaches the public trait.** In
+  `impl<A, S> Tr<A> for Expr<S> where Leaf: Tr<A>, Stmt<S>: Tr<A>`, with `Leaf`'s impls outside the
+  module, the body's `<Leaf as Tr<A>>::run(a, 0)` went to the ranked twin, which `Leaf` has no impl
+  of (`E0277` on `Leaf: TrRanked…`). Now a qualified path whose type is not a cycle member, by the
+  test above, is left on the public trait, as the premise `Leaf: Tr<A>` is. So is an associated
+  type (`<Leaf as Tr<A>>::Error`), and a member named by its path (`<crate::m::B as Tr<A>>::run`).
+  A call that names no type (`Tr::<A>::run(a, 0)`) and a method call still go to the ranked twin:
+  decycle cannot tell from the syntax whether they are calls on a member. Name the type there, or
+  the trait by its path.
 
 ## [0.9.2] — 2027-01-02
 

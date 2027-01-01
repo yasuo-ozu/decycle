@@ -4062,6 +4062,66 @@ mod opt_out {
 
         fn main() {}
     }
+
+    // `Tr::<A>::run(a, 0)` names no self type, so the engine cannot tell it from a call on a
+    // member, and it goes to the ranked twin, which `Leaf` (outside the cycle) has no impl of. Name
+    // the self type: `<Leaf as Tr<A>>::run(a, 0)` goes to the original trait, as the premise
+    // `Leaf: Tr<A>` does (`tests/ranked_bound_spelling.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "the trait bound `Leaf: TrRanked",
+        error_count = 1
+    )]
+    mod bare_trait_call_without_self_type {
+        use decycle::decycle;
+
+        #[decycle]
+        pub trait Tr<A>: ::core::marker::Sized {
+            fn run(a: &A, depth: u32) -> ::core::result::Result<Self, ()>;
+        }
+        pub struct Leaf;
+        impl Tr<u8> for Leaf {
+            fn run(_: &u8, _: u32) -> Result<Self, ()> {
+                Ok(Leaf)
+            }
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            use super::Leaf;
+            #[decycle]
+            use super::Tr;
+            use ::core::marker::PhantomData;
+            pub struct Expr<S>(pub PhantomData<S>);
+            pub struct Stmt<S>(pub PhantomData<S>);
+
+            impl<A, S> Tr<A> for Expr<S>
+            where
+                Leaf: Tr<A>,
+                Stmt<S>: Tr<A>,
+            {
+                fn run(a: &A, depth: u32) -> Result<Self, ()> {
+                    if depth == 0 {
+                        let _: Result<Leaf, ()> = Tr::<A>::run(a, 0);
+                        return Ok(Expr(PhantomData));
+                    }
+                    <Stmt<S> as Tr<A>>::run(a, depth - 1)?;
+                    Ok(Expr(PhantomData))
+                }
+            }
+            impl<A, S> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+            {
+                fn run(a: &A, depth: u32) -> Result<Self, ()> {
+                    <Expr<S> as Tr<A>>::run(a, depth)?;
+                    Ok(Stmt(PhantomData))
+                }
+            }
+        }
+
+        fn main() {}
+    }
 }
 
 /// Cycles that grow, in a bound or in an instantiation.

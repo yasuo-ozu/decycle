@@ -46,6 +46,15 @@ struct TraitReplacer {
     /// Trait ident → (rank_loc, ranked path such as `ranked_traits::EvaluateRanked`).
     table: HashMap<Ident, (usize, Path)>,
     rank_type: Type,
+    /// Set by `keep_premise_calls`.
+    premises: Option<Premises>,
+}
+
+/// What `TraitReplacer` needs to tell a qualified path on a premise from one on an edge: the heads
+/// of the impls taken over, and every type parameter declared in the impl.
+struct Premises {
+    heads: HashSet<Ident>,
+    params: HashSet<Ident>,
 }
 
 impl TraitReplacer {
@@ -58,7 +67,82 @@ impl TraitReplacer {
                 (ident.clone(), (*rank_loc, ranked))
             })
             .collect();
-        Self { table, rank_type }
+        Self {
+            table,
+            rank_type,
+            premises: None,
+        }
+    }
+
+    /// For the inductive copy of `impl_`, inside `shadowing_module`: leave a qualified path whose
+    /// self type is a premise (`<Leaf as Tr<A>>::run`) on the original trait, spelled `super::Tr`,
+    /// as `requalify_foreign_premises` leaves the premise `Leaf: Tr<A>`. The self type is read by
+    /// `ranked_target`, the test that tells the bounds apart. Its ranked twin has no impl for a
+    /// type outside the cycle (E0277).
+    ///
+    /// A type parameter of any item inside `impl_` counts as the impl's, so a method's `T` in
+    /// `<T as Tr>::run` stays ranked, as its bound `T: Tr` is.
+    fn keep_premise_calls(mut self, impl_: &ItemImpl, table: &Table) -> Self {
+        struct Params(HashSet<Ident>);
+        impl<'ast> syn::visit::Visit<'ast> for Params {
+            fn visit_type_param(&mut self, tp: &'ast TypeParam) {
+                self.0.insert(tp.ident.clone());
+                syn::visit::visit_type_param(self, tp);
+            }
+        }
+        let mut params = Params(HashSet::new());
+        syn::visit::Visit::visit_item_impl(&mut params, impl_);
+        self.premises = Some(Premises {
+            heads: cycle_self_heads(table),
+            params: params.0,
+        });
+        self
+    }
+
+    /// Whether `ty`, the self type of a qualified path, is a premise target (see
+    /// `keep_premise_calls`). A type that syntax cannot place is not: `_`, a projection (`T::Out`,
+    /// `<T as X>::Y`, `Self::Out`), `dyn ..` or `impl ..`. It stays on the ranked twin, as before.
+    fn is_premise_target(&self, ty: &Type) -> bool {
+        let Some(premises) = &self.premises else {
+            return false;
+        };
+        struct Placeable<'a> {
+            premises: &'a Premises,
+            ok: bool,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for Placeable<'_> {
+            fn visit_type(&mut self, ty: &'ast Type) {
+                match ty {
+                    Type::Infer(_)
+                    | Type::ImplTrait(_)
+                    | Type::TraitObject(_)
+                    | Type::Macro(_)
+                    | Type::Verbatim(_)
+                    | Type::Path(TypePath { qself: Some(_), .. }) => self.ok = false,
+                    _ => syn::visit::visit_type(self, ty),
+                }
+            }
+            fn visit_path(&mut self, path: &'ast Path) {
+                // `Self::Out`, `T::Out`, `B::Out`: a projection.
+                let projection = path.leading_colon.is_none()
+                    && path.segments.len() > 1
+                    && path.segments.first().is_some_and(|first| {
+                        first.ident == "Self"
+                            || self.premises.params.contains(&first.ident)
+                            || self.premises.heads.contains(&first.ident)
+                    });
+                if projection {
+                    self.ok = false;
+                }
+                syn::visit::visit_path(self, path);
+            }
+            fn visit_expr(&mut self, _: &'ast Expr) {
+                // An array length says nothing about the type.
+            }
+        }
+        let mut v = Placeable { premises, ok: true };
+        syn::visit::Visit::visit_type(&mut v, ty);
+        v.ok && ranked_target(ty, &premises.heads, &premises.params).is_none()
     }
 
     /// The ranked path for the written trait segment `seg` (`Trait<A>` →
@@ -96,6 +180,10 @@ impl TraitReplacer {
 
     /// The same for qualified paths such as `<_ as Trait>::method` or `<T as Trait>::Assoc`,
     /// where the trait is the first segment (optionally after `self`).
+    ///
+    /// With `keep_premise_calls`, a path whose self type is a premise target is respelled
+    /// `<Leaf as super::Trait>::method` instead. It returns `false` then, so the caller still
+    /// visits the self type and the arguments.
     fn try_replace_qself_path(&self, qself: &mut Option<QSelf>, path: &mut Path) -> bool {
         // `<_ as ::Trait>::method` names the item itself, the opt-out: left as written.
         let Some(qs) = qself.as_mut().filter(|_| path.leading_colon.is_none()) else {
@@ -115,6 +203,17 @@ impl TraitReplacer {
         let Some(mut new_path) = self.ranked(&path.segments[offset]) else {
             return false;
         };
+        if self.is_premise_target(&qs.ty) {
+            // `<Leaf as self::Tr>::run` -> `<Leaf as super::Tr>::run`: the public trait, seen
+            // from `shadowing_module`.
+            let span = path.segments[offset].ident.span();
+            let rest: Vec<PathSegment> = path.segments.iter().skip(offset).cloned().collect();
+            path.segments = std::iter::once(PathSegment::from(Ident::new("super", span)))
+                .chain(rest)
+                .collect();
+            qs.position = qs.position - offset + 1;
+            return false;
+        }
         // Shift the QSelf position for the dropped `self::` and the longer replacement.
         qs.position = qs.position - offset - 1 + new_path.segments.len();
         new_path
@@ -3408,6 +3507,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                             .visit_path_mut(&mut modified_impl.trait_.as_mut().unwrap().1);
 
                         TraitReplacer::new(&replacing_table, &rt_prefix, rank)
+                            .keep_premise_calls(impl_, &replacing_table)
                             .visit_item_impl_mut(&mut modified_impl);
 
                         // Desugar input-position `impl Trait` after the ranking passes, so its

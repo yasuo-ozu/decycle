@@ -37,6 +37,12 @@
 //! `B.step(n)` beside `(Leaf, B): Tr` needs `B: Tr`, as it does without decycle. Without the edge
 //! the ranked copy of the body cannot tell the rank of the call (`E0283`). Only a call that plainly
 //! names the member counts (`directly_called`).
+//!
+//! **A named wrapper the module implements is a member.** `Pair<Item, crate::other::Sep>: Tr<A>`,
+//! beside `impl<A, X: Tr<A>, Y: Tr<A>> Tr<A> for Pair<X, Y>`, has a member head, so it is left as
+//! written. Its impl's demands on the parts outside the cycle become premises all the same
+//! (`crate::other::Sep: Tr<A>`, see `Cx::head_premises`). A part naming a member is followed into
+//! through its own impl, here and inside a wrapper kept whole, outside a `for<..>` binder.
 
 use std::collections::HashSet;
 use syn::punctuated::Punctuated;
@@ -73,6 +79,7 @@ pub(crate) fn peel_cyclic_bounds(
         heads: cycle_self_heads,
         keep_whole,
         whole_demands,
+        is_local_target,
     };
     let params = crate::names::type_param_idents(&item_impl.generics);
     // A type parameter that shadows a member's name would read as the member below.
@@ -117,6 +124,14 @@ pub(crate) fn peel_cyclic_bounds(
                 }
             }
             push(pred, &mut out);
+            // A member may be a wrapper (`Pair<Item, crate::other::Sep>: Tr<A>`, with the module's
+            // `impl<A, X: Tr<A>, Y: Tr<A>> Tr<A> for Pair<X, Y>`). What its impl needs of the
+            // parts outside the cycle becomes premises, as for a wrapper kept whole below.
+            if !shadows_member {
+                for p in cx.head_premises(pt, &params, all_traits) {
+                    push(p, &mut out);
+                }
+            }
             continue;
         }
         let (mut cyclic, other): (Vec<TypeParamBound>, Vec<TypeParamBound>) = pt
@@ -158,6 +173,13 @@ pub(crate) fn peel_cyclic_bounds(
             loose.iter().for_each(|t| edges.add(t, b));
             for w in wrappers {
                 let demands = whole_demands(&w, b);
+                // What the impls of the members inside need of their own parts (`Sep` in
+                // `(Pair<Item, Sep>, u8)`), as for a bound on a member head above.
+                let mut inner = Vec::new();
+                if binder.is_none() {
+                    let mut seen = HashSet::from([format!("{}|{}", quote!(#w), quote!(#b))]);
+                    cx.follow_members(&w, demands.members.clone(), 0, &mut seen, &mut inner);
+                }
                 cx.demanded_edges(&w, b, demands.members, 0, &mut edges);
                 // A member the bodies call themselves needs the edge anyway.
                 for t in cycle_types_within(&w, cycle_self_heads) {
@@ -168,6 +190,11 @@ pub(crate) fn peel_cyclic_bounds(
                 }
                 for (part, tb) in demands.premises {
                     whole.push(syn::parse_quote!(#binder #part: #tb));
+                }
+                for (part, tb) in inner {
+                    if cx.gives_premise(&part, &params) {
+                        whole.push(syn::parse_quote!(#part: #tb));
+                    }
                 }
                 whole.push(syn::parse_quote!(#binder #w: #b));
             }
@@ -297,9 +324,122 @@ struct Cx<'a> {
     heads: &'a HashSet<Ident>,
     keep_whole: &'a dyn Fn(&Type, &TypeParamBound) -> bool,
     whole_demands: &'a WholeDemandsOf<'a>,
+    is_local_target: &'a dyn Fn(&Type) -> bool,
 }
 
 impl Cx<'_> {
+    /// The premises for `pt`, a bound whose head is a member, on what the member's impl needs of
+    /// the parts of its type outside the cycle. With `impl<A, X: Tr<A>, Y: Tr<A>> Tr<A> for
+    /// Pair<X, Y>` taken over, `Pair<Item, crate::other::Sep>: Tr<A>` gives
+    /// `crate::other::Sep: Tr<A>`. They follow from the bound through that impl, so they narrow
+    /// nothing, and the frame needs them to register the bridges of those parts.
+    ///
+    /// A part that names a member, and that the impl bounds, is followed into: its own impl's
+    /// premises are added too (`Pair<Group<Open, Item, Close>, Leaf>` gives `Leaf`, `Open` and
+    /// `Close`). Not under a `for<..>` binder: the engine registers no chain under one, so a premise
+    /// that made such a chain compile would panic past the floor. Only the member's own parts get
+    /// premises there.
+    ///
+    /// No premise names a member (`kept_whole_demands` leaves those parts out), and none is given
+    /// when the type might name one that the peel does not see: through a type alias or a
+    /// `use .. as` rename (spelled `self::L` by now), another relative path, or `Self`. Nor does a
+    /// part that `gives_premise` refuses.
+    fn head_premises(
+        &self,
+        pt: &syn::PredicateType,
+        params: &HashSet<Ident>,
+        all_traits: &HashSet<Ident>,
+    ) -> Vec<WherePredicate> {
+        let Some(ty) = bare_wrapper(&pt.bounded_ty, self.heads) else {
+            return Vec::new();
+        };
+        let binder = &pt.lifetimes;
+        let mut found: Vec<(Type, TraitBound)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for b in pt.bounds.iter() {
+            if !crate::names::is_routed_bound(b, all_traits) {
+                continue;
+            }
+            let mut b = b.clone();
+            if let TypeParamBound::Trait(TraitBound { path, .. }) = &mut b {
+                crate::names::strip_leading_self(path);
+            }
+            self.parts_premises(&ty, &b, binder.is_none(), 0, &mut seen, &mut found);
+        }
+        found
+            .into_iter()
+            .filter(|(part, _)| self.gives_premise(part, params))
+            .map(|(part, tb)| syn::parse_quote!(#binder #part: #tb))
+            .collect()
+    }
+
+    /// Add to `out` what the impl of `ty` (a member, or a wrapper kept whole) demands of its parts
+    /// outside the cycle under `bound`, and, when `follow`, what the impls of its parts naming a
+    /// member demand of theirs (`follow_members`). `seen` holds the `ty: bound` already read.
+    fn parts_premises(
+        &self,
+        ty: &Type,
+        bound: &TypeParamBound,
+        follow: bool,
+        depth: usize,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(Type, TraitBound)>,
+    ) {
+        if !seen.insert(format!("{}|{}", quote!(#ty), quote!(#bound))) {
+            return;
+        }
+        let demands = (self.whole_demands)(ty, bound);
+        out.extend(demands.premises);
+        if follow {
+            self.follow_members(ty, demands.members, depth, seen, out);
+        }
+    }
+
+    /// Add to `out` the premises of the parts of `ty` that name a member, under the bounds `ty`'s
+    /// impl puts on them (`members`): a member is read like `ty`, and a wrapper without a member
+    /// head through the wrappers kept whole inside it. Only a part of `ty` itself is followed. A
+    /// bound the impl puts on another member (`where B: Tr`) is that member's own edge, along which
+    /// premise sharing carries its premises.
+    fn follow_members(
+        &self,
+        ty: &Type,
+        members: Option<Vec<(Type, TraitBound)>>,
+        depth: usize,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(Type, TraitBound)>,
+    ) {
+        if depth >= WRAPPER_DEPTH {
+            return;
+        }
+        let within = |part: &Type| {
+            let part = quote!(#part).to_string();
+            crate::names::type_has(ty, &|t| quote!(#t).to_string() == part)
+        };
+        for (part, tb) in members.into_iter().flatten() {
+            if !within(&part) {
+                continue;
+            }
+            let b = TypeParamBound::Trait(tb);
+            if crate::names::local_type_head_ident(&part).is_some_and(|h| self.heads.contains(&h)) {
+                self.parts_premises(&part, &b, true, depth + 1, seen, out);
+                continue;
+            }
+            let (wrappers, _) = self.split(&part, &b);
+            for w in wrappers {
+                self.parts_premises(&w, &b, true, depth + 1, seen, out);
+            }
+        }
+    }
+
+    /// Whether a part the impl of a member demands something of may get that as a premise. Not a
+    /// part that is `Self` or one of the impl's type parameters: a routed bound on it is an edge,
+    /// which the ranked chain descends, not a premise. Nor a part that is a projection
+    /// (`<H as Delims>::Open`, or `H::Open` for one of `params`): no ranked impl can be written for
+    /// it, so the chain through it fails whatever the impl states.
+    fn gives_premise(&self, part: &Type, params: &HashSet<Ident>) -> bool {
+        !(self.is_local_target)(part) && !has_projection(part, params)
+    }
+
     /// The wrappers inside `ty` kept whole under `bound` (`kept_wrappers`), and the members
     /// outside them, in bare spelling.
     fn split(&self, ty: &Type, bound: &TypeParamBound) -> (Vec<Type>, Vec<Type>) {
@@ -400,6 +540,17 @@ fn kept_wrappers(
         Type::Group(g) => kept_wrappers(&g.elem, heads, keep, out),
         _ => {}
     }
+}
+
+/// Whether `ty` holds a projection: a qualified path (`<H as Delims>::Open`) or a path under one of
+/// `params` (`H::Open`).
+fn has_projection(ty: &Type, params: &HashSet<Ident>) -> bool {
+    crate::names::type_has(ty, &|t| {
+        matches!(t, Type::Path(TypePath { qself, path }) if qself.is_some()
+            || (path.leading_colon.is_none()
+                && path.segments.len() > 1
+                && params.contains(&path.segments[0].ident)))
+    })
 }
 
 /// `ty` with every member's `self::` dropped, or `None` when it mentions `Self` or another

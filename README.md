@@ -414,6 +414,16 @@ decycle cannot see a type alias declared outside the module: if it names the sam
 path in the module, the build fails with `E0119`. A wrapper implemented outside the module can be
 called by path only: `<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`.
 
+A named wrapper the module implements works the same way. With
+`impl<X: Loop, Y: Loop> Loop for Pair<X, Y>` in the module, `Pair<B, crate::other::Leaf>: Loop`
+stays as written and gets the premise `crate::other::Leaf: Loop`. A part that the module implements
+too is read through its own impl: `Pair<Group<Open, B, Close>, Leaf>: Loop` gets premises on
+`Open`, `Close` and `Leaf`. Under a `for<..>` binder only the wrapper's own parts get premises, and
+a part that is a projection (`<H as Delims>::Open`) gets none. The ranked engine cannot rank a call
+through either, so the bound fails with `E0277`; use `#[decycle(structural)]` there. Do not also
+write the wrapped bound by the trait's path (`Pair<B, Leaf>: crate::m::Loop`): it names `B`, so
+rustc proves it through `B`'s impl, which is the cycle again (`E0275`).
+
 </details>
 
 

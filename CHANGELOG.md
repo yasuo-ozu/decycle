@@ -103,6 +103,18 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   copied as written only along bounds that map each parameter it names to the parameter of the
   same name. Otherwise it is carried along the bounds with the parameters mapped, as before. Giving
   the parameters different names was the workaround.
+- **Ranked: a bound on a named wrapper the module implements gives its other parts premises.**
+  Take `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module, and
+  `impl<A> Tr<A> for List where Pair<Item, crate::other::Sep>: Tr<A>`, where `Sep` implements
+  `Tr<u8>` only. A wrapper that the module implements has a ranked impl, so the engine kept the
+  bound as written, but unlike a tuple it added no premise for the parts outside the cycle. The
+  module failed with `E0277` (`Sep: Tr<A>`), and writing `crate::other::Sep: Tr<A>` by hand was the
+  workaround. Now `List`'s impl gets what the wrapper's impl needs of those parts, as for a tuple.
+  A part that the module implements too is read through its own impl
+  (`Pair<Group<Open, Item, Close>, Sep>` gives `Open`, `Close` and `Sep`), also inside a tuple
+  (`(Pair<Item, Sep>, u8)`). Under a `for<..>` binder only the wrapper's own parts get premises,
+  and a part that is a projection (`<H as Delims>::Open`) gets none: the ranked engine cannot rank
+  a call through either, so those still fail with `E0277`.
 
 ## [0.9.2] — 2027-01-02
 

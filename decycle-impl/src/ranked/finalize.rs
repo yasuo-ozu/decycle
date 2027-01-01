@@ -2374,7 +2374,8 @@ fn build_self_registrations(
 /// A chain through a wrapper reaches floors no other frame registers: the wrapper's own (its
 /// frames are bare-param ones, which register nothing) and a member's that `impl_` reaches only
 /// through it. Registered in the frame that names the wrapper, they stay live for the whole
-/// descent below it.
+/// descent below it. A bound under `for<..>` is planned too: each type of its chain keeps the
+/// bound's binder, which the register-once fn declares.
 fn rule2_targets(
     impl_: &ItemImpl,
     replacing_table: &Table,
@@ -2393,20 +2394,14 @@ fn rule2_targets(
     let params = crate::names::type_param_idents(&impl_.generics);
     for cb in cbs {
         let is_wrapper = ranked_target(&cb.target, &heads, &params) == Some(Target::Wrapper);
-        let plan = cb
-            .binder
-            .is_empty()
-            .then(|| {
-                wrapper::Planner::plan(
-                    replacing_table,
-                    impl_,
-                    &cb.target,
-                    &cb.trait_ident,
-                    &cb.targs,
-                )
-            })
-            .flatten()
-            .filter(|p| settled.admits(p));
+        let plan = wrapper::Planner::plan(
+            replacing_table,
+            impl_,
+            &cb.target,
+            &cb.trait_ident,
+            &cb.targs,
+        )
+        .filter(|p| settled.admits(p));
         let ok = if is_wrapper {
             plan.as_ref()
                 .is_some_and(|p| wrapper::registration_ok(impl_, p, 0, replacing_table))
@@ -2419,6 +2414,7 @@ fn rule2_targets(
                 replacing_table,
             )
         };
+        let binder = cb.binder.clone();
         if ok {
             out.push(cb);
         }
@@ -2435,7 +2431,7 @@ fn rule2_targets(
             }
             if wrapper::registration_ok(impl_, &plan, ix, replacing_table) {
                 out.push(CyclicBound {
-                    binder: Vec::new(),
+                    binder: binder.clone(),
                     target: e.ty.clone(),
                     trait_ident: e.trait_ident.clone(),
                     targs: e.targs.clone(),
@@ -2453,7 +2449,8 @@ fn rule2_targets(
 /// targets a type other than `Self`, so hoisting avoids rule 1's same-cast-twice problem.
 ///
 /// Also returns the fresh HRTB binder lifetimes the surviving targets need. The caller declares
-/// them on the register-once fn (E0261 otherwise).
+/// them on the register-once fn (E0261 otherwise). Each once: the types of a chain planned under
+/// `for<..>` share their bound's binder.
 fn build_shared_registrations(
     impl_: &ItemImpl,
     replacing_table: &Table,
@@ -2469,7 +2466,14 @@ fn build_shared_registrations(
         let Some((sibling_trait, _, _)) = replacing_table.get(&cb.trait_ident) else {
             continue;
         };
-        binders.extend(cb.binder.iter().cloned());
+        for lt in &cb.binder {
+            if !binders
+                .iter()
+                .any(|b| quote!(#b).to_string() == quote!(#lt).to_string())
+            {
+                binders.push(lt.clone());
+            }
+        }
         let target_unsized =
             bound_target_floor_is_unsized(&cb.target, &cb.trait_ident, &cb.targs, replacing_table);
         // A generic sibling cannot be instantiated here: this fn is shared by every method and

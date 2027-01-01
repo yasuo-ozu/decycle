@@ -127,6 +127,14 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   bound is never added to the impl. With the fix above, the generic issue shape
   (`Pair<Item<S>, Sep>: Tr<A>`, where `Item`'s impl needs `Leaf: Tr<A>`) compiles without any
   premise written by hand.
+- **Ranked: a cycle through a wrapper under `for<..>` runs past the floor.** With
+  `impl<'x, A, X: Tr<A>> Tr<A> for &'x X` and
+  `impl<A, T: Tr<A>, O: Tr<A>, C: Tr<A>> Tr<A> for Group<T, O, C>` in the module,
+  `impl<A> Tr<A> for List where for<'r> Group<&'r Item, &'r Open, &'r Close>: Tr<A>` (with
+  `Open: Tr<A>, Close: Tr<A>` written by hand) registered only the fn of the group. The types below
+  it (`&'r Item`, `Item`, `&'r Open`, `&'r Close`) have frames of `impl for &'x X`, which register
+  nothing, so a run past the floor panicked. Now the frame naming a wrapper under a binder registers
+  the types below it, as it did without a binder.
 
 ## [0.9.2] — 2027-01-02
 

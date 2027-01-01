@@ -420,10 +420,13 @@ stays as written and gets the premise `crate::other::Leaf: Loop`. The impl namin
 gets `B`'s side bounds, since the pair's impl bounds `X`, as it would for `B: Loop`. A part that
 the module implements too is read through its own impl: `Pair<Group<Open, B, Close>, Leaf>: Loop`
 gets premises on `Open`, `Close` and `Leaf`. Under a `for<..>` binder only the wrapper's own parts
-get premises, and a part that is a projection (`<H as Delims>::Open`) gets none. The ranked engine
-cannot rank a call through either, so the bound fails with `E0277`; use `#[decycle(structural)]`
-there. Do not also write the wrapped bound by the trait's path (`Pair<B, Leaf>: crate::m::Loop`):
-it names `B`, so rustc proves it through `B`'s impl, which is the cycle again (`E0275`).
+get premises: the bound fails with `E0277` until you write the others by hand
+(`for<'r> Pair<&'r B, &'r Leaf>: Loop` with `impl<'x, X: Loop> Loop for &'x X` needs
+`crate::other::Leaf: Loop`), and then it runs past the floor as without a binder. A part that is a
+projection (`<H as Delims>::Open`) gets no premise, and the ranked engine cannot rank a call through
+it, so the bound fails with `E0277`; use `#[decycle(structural)]` there. Do not also write the
+wrapped bound by the trait's path (`Pair<B, Leaf>: crate::m::Loop`): it names `B`, so rustc proves
+it through `B`'s impl, which is the cycle again (`E0275`).
 
 </details>
 

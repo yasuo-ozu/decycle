@@ -198,57 +198,37 @@ impl fmt::Debug for ObligationNode {
 /// `a -> b` says that `a` needs `b`.
 pub type Graph = VecGraph<ObligationNode, ()>;
 
-/// The obligation graph of `items`, for the traits in `traits`, peeling bounded types with `peel`.
+/// The obligation graph of `items` for the traits in `traits`, with bounded types peeled by `peel`.
 ///
-/// Each impl of a listed trait for a path type is an impl node (`in_module: true`), one per impl.
-/// So two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>` for `A`) are two
-/// nodes, each with its own premises. A trait is listed when its path, as written in the impl,
-/// equals one of `traits` as a [`PathKey`]. An impl whose self type is not a path (`&T`,
-/// `(A, B)`), or is one of its own type parameters (`impl<T> Tr for T`), is no node. A negative
-/// impl (`impl !Tr for A`) is no node either.
+/// # Impl nodes
 ///
-/// Each where bound of an impl node that reaches an impl node becomes a chain of
-/// bound nodes (`in_module: false`). `peel` decides which types a bound looks at. The candidates
-/// of a bound are the path of its bounded type, then the paths `peel` returns for it, then the
-/// paths `peel` returns for each of those, and so on. [`peel_generic_args`] gives the path types
-/// inside the generic arguments, at any depth: `Vec<Box<Stmt<S>>>`, then `Box<Stmt<S>>`, then
-/// `Stmt<S>` and `S`.
+/// Each impl of a listed trait for a path type is one impl node, in item order. A trait is listed
+/// when its path, as written, equals an entry of `traits` as a [`PathKey`]. An impl for a type
+/// that is not a path (`&T`, `(A, B)`), an impl for one of its own type parameters
+/// (`impl<T> Tr for T`), and a negative impl (`impl !Tr for A`) are no nodes.
 ///
-/// A candidate reaches an impl node when its path equals the node's self type as a [`PathKey`],
-/// the bound's trait equals the node's trait, and the two headers match: the generic parameters
-/// of one side can be given arguments that make its self type and trait the other side's. So
-/// `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both
-/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. A bare `Self` below the bounded
-/// type (`Box<Self>: Tr`) stands for the impl's own self type here. A candidate that reaches an
-/// impl node is still peeled: `Wrap<Stmt>: Tr` can reach both `Wrap` and `Stmt`.
+/// # Bounds
 ///
-/// When some candidates reach, there is a bound node for the bounded type, and one for each
-/// candidate on the way down to each candidate that reaches. All of them have the bound's trait.
-/// The edges go from the impl node to the bounded type's bound node, from each bound node to the
-/// bound nodes of the parts `peel` returned for it on such a way, and from each candidate that
-/// reaches to every impl node it reaches.
+/// Each bound of a where predicate is looked at on its own: `B: Tr + Clone` is `B: Tr` and
+/// `B: Clone`. Its candidates are the bounded type, then the paths `peel` returns for it, then the
+/// paths `peel` returns for those, and so on. A candidate reaches an impl node when its path and
+/// the bound's trait are the node's type and trait as [`PathKey`]s, and one header can be given
+/// arguments that make it the other. So `Stmt<S>: Parse<A>` reaches
+/// `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both `impl<T> Tr<Vec<T>> for A` and
+/// `impl<U> Tr<Option<U>> for A`. A `Self` inside the bounded type (`Box<Self>`) stands for the
+/// impl's type. A candidate that reaches is still peeled: `Wrap<Stmt>: Tr` can reach both `Wrap`
+/// and `Stmt`.
 ///
-/// Then a bound node is trimmed, since an edge to an impl node says the same, when all of these
-/// hold:
-/// - it reaches exactly one impl node;
-/// - its `ty` and `trait_path` are that impl node's, token for token;
-/// - no part peeled below it reaches anything, so that its only edge is the one to the impl node.
+/// A bound that reaches nothing is a premise: it goes in the impl node's where clause. These never
+/// reach anything: a bound under `for<..>`, a `?Trait` bound, and a bound on a type that is not a
+/// path (`&Stmt: Tr`). These candidates reach nothing, but are still peeled: `Self` as the whole
+/// bounded type (`Self: Tr`), a type parameter of the impl, and a projection (`T::Out`).
 ///
-/// Each edge into a trimmed node goes to the impl node instead. The rule looks at all the edges of
-/// the node, from every bound of the impl that makes it. So, with `impl Tr for Stmt`:
-/// - `impl Tr for Expr where Stmt: Tr` has an edge to the impl node `Stmt: Tr`, and no bound node;
-/// - `impl Tr for Expr where Box<Stmt>: Tr` has an edge to the bound node `Box<Stmt>: Tr`, and
-///   that node has an edge to the impl node `Stmt: Tr`: only the part `Stmt: Tr` is trimmed;
-/// - `Stmt: Tr<Out = u8>` is kept: the impl's trait has no `Out = u8`.
+/// # Bound nodes and edges
 ///
-/// A bound spelled otherwise than the impl's self type and trait is kept too, even when the two
-/// mean the same: `Stmt<S>: Parse<A>` toward `impl<S2, A2> Parse<A2> for Stmt<S2>`, `List<u8>: Tr`
-/// toward `impl<T> Tr for List<T>`, and a part `Self` (`Self` is not the impl's type as written).
-/// So is `A: Tr<V>`, which reaches both `impl<T> Tr<Vec<T>> for A` and
-/// `impl<U> Tr<Option<U>> for A`, with an edge to each, and `Wrap<Stmt>: Tr` toward
-/// `impl Tr for Wrap<Stmt>` when it also reaches `impl Tr for Stmt` through its part `Stmt`. An
-/// impl with a bound spelled as its own self type and trait
-/// (`impl<T> Tr for List<T> where List<T>: Tr`) gets an edge to itself.
+/// A bound that reaches has a bound node, and so does each candidate on the way down to one that
+/// reaches. The edges go from the impl node to the bound's node, from each bound node to its parts
+/// on that way, and from each candidate that reaches to every impl node it reaches:
 ///
 /// ```text
 /// impl<S, A> Parse<A> for Expr<S> where Vec<Box<Stmt<S>>>: Parse<A>
@@ -257,39 +237,32 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// Expr<S>: Parse<A>  (impl)
 ///   -> Vec<Box<Stmt<S>>>: Parse<A>  (bound)
 ///   -> Box<Stmt<S>>: Parse<A>  (bound)
-///   -> Stmt<S>: Parse<A>  (impl, from `impl<S, A> Parse<A> for Stmt<S>`)
+///   -> Stmt<S>: Parse<A>  (impl)
 /// ```
 ///
-/// The part `Stmt<S>: Parse<A>` has the self type and trait of the impl it reaches, so it is
-/// trimmed. Were that impl `impl<S2, A2> Parse<A2> for Stmt<S2>`, the part would be kept, as a
-/// bound node between `Box<Stmt<S>>: Parse<A>` and the impl node.
+/// A bound node whose only edge goes to an impl node with the same `ty` and `trait_path`, token
+/// for token, is trimmed: the edges into it go to that impl node. Above, the part
+/// `Stmt<S>: Parse<A>` is trimmed; toward `impl<S2, A2> Parse<A2> for Stmt<S2>` it would be kept.
+/// A bound node is kept too when it is spelled otherwise (`List<u8>` toward `List<T>`,
+/// `Tr<Out = u8>`, a `Self` part), when it reaches two impl nodes, and when a part of it reaches
+/// an impl node too. A bound spelled as its own impl's header
+/// (`impl<T> Tr for List<T> where List<T>: Tr`) gives an edge from the impl node to itself.
 ///
-/// Within one impl, one obligation (the same `ty` and `trait_path`) is at most one bound node, and
-/// an edge is never made twice. Bound nodes of different impls are never shared. The impl nodes
-/// come first, in item order, then the bound nodes that are kept, in the order they are made. A
-/// bound node or an edge is made whether or not it is on a cycle.
+/// Within one impl, one obligation (`ty` and `trait_path`) is one bound node, and each edge is made
+/// once. Bound nodes of different impls are never shared. Bound nodes come after the impl nodes, in
+/// the order they are made. Nodes and edges are made whether or not they are on a cycle.
 ///
-/// Every other bound is a premise: it goes in the where clause of the impl node's `generics`.
-/// Types are matched by their full path, so `crate::other::Stmt` does not reach a node for `Stmt`.
-/// These reach no node, whatever they name:
-/// - `Self` as the whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection
-///   (`Self::Out`, `T::Out`). They are still peeled;
-/// - a bound under a `for<..>` binder, on the predicate or on the bound;
-/// - a bound on a type that is not a path (`(A, Stmt): Tr`, `&Stmt: Tr`);
-/// - a `?Trait` bound.
+/// # `peel`
 ///
-/// Bounds in one predicate are taken one by one: in `B: Tr + Clone`, `B: Tr` may become a bound
-/// node and `B: Clone` a premise.
+/// `peel` gets each candidate's path as the bound spells it (`Self` included), at most once per
+/// path within one impl. [`peel_generic_args`] gives the path types in the generic arguments, one
+/// level at a time: `Vec<Box<Stmt<S>>>` gives `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives
+/// `S`. A path with no segments is skipped, and so is a path `peel` gives again within one bound,
+/// so a `peel` that goes round in a circle still ends. One that keeps giving larger paths never
+/// ends.
 ///
-/// `peel` gets each candidate's path as the bound spells it (`Self` included).
-/// Within one impl, it is called at most once per path (compared by tokens). Within one bound, each
-/// path is looked at once, so a `peel` that comes back to a path it gave before still ends. A path
-/// with no segments is left out. `peel` should return parts of its input: one that keeps returning
-/// new, larger paths makes `analyze_items` run forever.
-///
-/// Paths are compared as written, and the nodes hold them as written: no prefix is trimmed. So
-/// `self::Stmt` does not reach a node for `Stmt`, and listing `self::Tr` does not list `Tr`. Spell
-/// each type and trait one way in `items` and `traits`.
+/// Paths are compared as written: no prefix is trimmed. So `self::Stmt` does not reach a node for
+/// `Stmt`, and listing `self::Tr` does not list `Tr`.
 pub fn analyze_items<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     traits: &HashSet<PathKey>,

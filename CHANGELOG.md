@@ -56,8 +56,14 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     ends and makes no loop of its own. It should return parts of its input: one that keeps
     returning new, larger types never ends.
   - A part reaches an `in_module = true` node when it is a path type, its path equals the node's
-    type, the traits are equal, and the two headers match: one side's generic parameters can be
-    given arguments that make it the other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above.
+    type, the traits are equal, and the two unify: one substitution of both impls' generic
+    parameters (type, const and lifetime), renamed apart first, makes the part and the bound's
+    trait the node's header, with an occurs check. So `A: Tr<V>` reaches both impls of `Tr` for `A`
+    above, and `Stmt<S, u8>: Tr<A>` reaches `impl<T, B> Tr<Vec<B>> for Stmt<u16, T>` (`S = u16`,
+    `T = u8`, `A = Vec<B>`), though neither side alone can be made the other. References,
+    pointers, slices, arrays and tuples are taken apart; any other type (`_`, `impl Trait`,
+    `dyn Trait`, a qualified path, a projection) unifies only with one spelled alike that names no
+    parameter, and a macro with nothing. `'_` and an elided lifetime unify with any lifetime.
     When the two traits have another number of type and const arguments, only the first ones, which
     both have, are compared, since defaults can only be a trait's last parameters: `Stmt: Tr`
     reaches `impl Tr<u8> for Stmt` (`trait Tr<A = u8>`), and `Expr: Tr<u16>` reaches

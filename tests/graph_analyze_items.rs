@@ -507,6 +507,52 @@ fn a_bound_that_reaches_two_impls_is_kept() {
     );
 }
 
+/// A bound reaches a header when the two unify: one substitution of both impls' parameters makes
+/// them equal. `Stmt<S, u8>: Tr<A>` reaches `impl<T, B> Tr<Vec<B>> for Stmt<u16, T>` with
+/// `S = u16`, `T = u8` and `A = Vec<B>`. Neither side alone can be given arguments that make it the
+/// other, which is all the graph used to ask, so this was no edge. A bound that the two sides
+/// cannot be made equal by any substitution reaches nothing: `Pair<U, Vec<U>>` would need
+/// `U = Vec<U>` toward `impl<T> Tr for Pair<T, T>`. And `A: Tr<V>` still reaches both
+/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`.
+#[test]
+fn a_bound_reaches_a_header_it_unifies_with() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<S, A> Tr<A> for Expr where Stmt<S, u8>: Tr<A>, Pair<S, Vec<S>>: Tr<A> {}
+            impl<T, B> Tr<Vec<B>> for Stmt<u16, T> {}
+            impl<T, B> Tr<B> for Pair<T, T> {}
+            impl<T> Tr<Vec<T>> for A {}
+            impl<U> Tr<Option<U>> for A {}
+            impl<V> Tr<V> for Leaf where A: Tr<V> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g)[6..],
+        strings(&[
+            "in_module = false Stmt < S , u8 > : Tr < A >",
+            "in_module = false A : Tr < V >",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 6", "5 -> 7", "6 -> 1", "7 -> 3", "7 -> 4"])
+    );
+    assert_eq!(
+        premises(&g, 0),
+        strings(&["Pair < S , Vec < S > > : Tr < A >"])
+    );
+    // One substitution for both paths: `S = u16` from the type cannot also be `u8` in the trait.
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<S> Tr<S> for Expr where Stmt<S>: Tr<S> {}
+            impl Tr<u8> for Stmt<u16> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(premises(&g, 0), strings(&["Stmt < S > : Tr < S >"]));
+}
+
 /// `Box<Stmt>: Tr` keeps its `in_module = false` node, since its part `Stmt: Tr` reaches an
 /// `in_module = true` node. The part is spelled as that impl's header, so it is trimmed: the
 /// wrapper's node has the edge to the `in_module = true` node.

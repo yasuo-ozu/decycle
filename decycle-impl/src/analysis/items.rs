@@ -1,7 +1,6 @@
 //! [`analyze_items`]: the obligation graph of impls a caller hands over, matched by full path.
 
 use crate::names::strip_parens;
-use crate::unify::{Matcher, Params, Reading};
 use crate::written::written;
 use proc_macro2::{Ident, TokenStream};
 use safegraph::graph::Graph as _;
@@ -13,8 +12,9 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
-    BoundLifetimes, GenericArgument, Generics, Item, ItemImpl, Path, PathArguments, PredicateType,
-    TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath, WherePredicate,
+    BoundLifetimes, GenericArgument, GenericParam, Generics, Item, ItemImpl, Path, PathArguments,
+    PredicateType, Token, TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath,
+    WherePredicate,
 };
 use template_quote::ToTokens;
 
@@ -232,9 +232,17 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// `B: Clone`. Its candidates are the bounded type, then the types `peel` returns for it, then the
 /// types `peel` returns for those, and so on. A candidate reaches an `in_module = true` node when
 /// it is a path type, its path and the bound's trait are the node's type and trait as
-/// [`PathKey`]s, and one header can be given arguments that make it the other. So
-/// `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both
-/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. When the two traits have another
+/// [`PathKey`]s, and the two unify: one substitution of the generic parameters of both impls,
+/// renamed apart first, makes the candidate and the bound's trait the node's self type and trait.
+/// So `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, `A: Tr<V>` reaches both
+/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`, and `Stmt<S, u8>: Tr<A>` reaches
+/// `impl<T, B> Tr<Vec<B>> for Stmt<u16, T>` (`S = u16`, `T = u8`, `A = Vec<B>`), though neither
+/// side alone can be made the other. Type, const and lifetime parameters are variables, with an
+/// occurs check: `Pair<U, Vec<U>>` does not reach `impl<T> Tr for Pair<T, T>`. `'_` and an elided
+/// lifetime unify with any lifetime, and other lifetimes only with themselves. References,
+/// pointers, slices, arrays and tuples are taken apart. Any other type (`_`, `impl Trait`,
+/// `dyn Trait`, a function type, a qualified path, a projection like `T::Out`) unifies only with a
+/// type spelled alike that names no parameter, and a macro with nothing. When the two traits have another
 /// number of type and const arguments, only the first ones, which both have, are compared: a trait
 /// can have defaults only for its last parameters, so `Stmt: Tr` reaches `impl Tr<u8> for Stmt`
 /// (`trait Tr<A = u8>`). The graph cannot see the default, so `Expr: Tr<u16>` reaches
@@ -604,7 +612,6 @@ pub(crate) fn node_header(im: &ItemImpl) -> Option<(Path, Path)> {
 /// The impl a bound is on, with the `peel` of [`analyze_items`] and what it returned in this impl.
 struct Source<'a> {
     im: &'a NodeImpl,
-    params: Params,
     type_params: HashSet<Ident>,
     peel: &'a mut dyn FnMut(&Type) -> Vec<Type>,
     /// What `peel` returned for each type, by its tokens: it is called once per type.
@@ -626,7 +633,6 @@ impl<'a> Source<'a> {
     fn of(im: &'a NodeImpl, peel: &'a mut dyn FnMut(&Type) -> Vec<Type>) -> Self {
         Source {
             im,
-            params: Params::of_params(&im.generics.params),
             type_params: crate::names::type_param_idents(&im.generics),
             peel,
             peeled: HashMap::new(),
@@ -796,7 +802,7 @@ impl<'a> Source<'a> {
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|(_, target)| header_matches(target, ty, &trait_path, &self.params))
+            .filter(|(_, target)| header_matches(target, ty, &trait_path, &self.im.generics.params))
             .map(|&(ix, _)| ix)
             .collect()
     }
@@ -820,21 +826,28 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Whether `target`'s header and the obligation `ty: trait_path`, in the terms of the impl with
-/// parameters `source`, match: the generic parameters of one side can be given arguments that make
-/// it the other. The paths are known to be equal as [`PathKey`]s, so only their arguments are
-/// matched, segment by segment. Associated-type constraints (`Out = u8`) select no impl, and are
-/// left out. When the two traits have another number of type and const arguments, only the ones
-/// both have are matched (`Tr` and `Tr<u8>`, for `trait Tr<A = u8>`): a trait's defaults can only
+/// Whether `target`'s header and the obligation `ty: trait_path` of the impl with generic
+/// parameters `source` unify: one substitution of both impls' parameters, renamed apart, makes
+/// them equal ([`crate::unify::unify_paths`]). The paths are known to be equal as [`PathKey`]s, so
+/// it is their arguments that decide. Associated-type constraints (`Out = u8`) select no impl, and
+/// are left out. When the two traits have another number of type and const arguments, only the ones
+/// both have are unified (`Tr` and `Tr<u8>`, for `trait Tr<A = u8>`): a trait's defaults can only
 /// be its last parameters.
-fn header_matches(target: &NodeImpl, ty: &Path, trait_path: &Path, source: &Params) -> bool {
-    let vars = Params::of_params(&target.generics.params);
+fn header_matches(
+    target: &NodeImpl,
+    ty: &Path,
+    trait_path: &Path,
+    source: &Punctuated<GenericParam, Token![,]>,
+) -> bool {
     let mut trait_path = without_constraints(trait_path);
     let mut header_trait = target.matched_trait.clone();
     common_arguments(&mut header_trait, &mut trait_path);
-    let header = [target.ty.as_ref(), &header_trait];
-    let bound = [ty, &trait_path];
-    instance(&vars, source, header, bound) || instance(source, &vars, bound, header)
+    crate::unify::unify_paths(
+        source,
+        &[ty, &trait_path],
+        &target.generics.params,
+        &[target.ty.as_ref(), &header_trait],
+    )
 }
 
 /// Cut the type and const arguments of the last segments of `a` and `b` to the ones both have, the
@@ -875,19 +888,6 @@ fn common_arguments(a: &mut Path, b: &mut Path) {
     let keep = count(a).min(count(b));
     cut(a, keep);
     cut(b, keep);
-}
-
-/// Whether `pattern`, with the parameters `vars` as variables, can be made `target`, in the terms of
-/// the impl with parameters `receiver`. Each pattern path and its target are equal as
-/// [`PathKey`]s.
-fn instance(vars: &Params, receiver: &Params, pattern: [&Path; 2], target: [&Path; 2]) -> bool {
-    let mut m = Matcher::new(vars, receiver, Reading::Premises);
-    pattern.iter().zip(&target).all(|(p, t)| {
-        p.segments
-            .iter()
-            .zip(&t.segments)
-            .all(|(p, t)| m.args(&p.arguments, &t.arguments))
-    })
 }
 
 /// `path` without its associated-item constraints: `Tr<A, Out = u8>` is `Tr<A>`.

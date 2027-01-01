@@ -251,8 +251,8 @@ both! {
 
 // Premises with lifetimes are also mapped by position. `Term<'t>`'s `'t: 'b`, `U: 'b` and
 // `for<'x> &'x U: Debug` reach `Expr<'s>` as `'s: 'x`, `T: 'x`, and a `for<..>` bound whose binder
-// is renamed apart from the impl's own `'x`. The ranked engine compares premises by spelling, so
-// it takes only the first two.
+// is renamed apart from the impl's own `'x`. The ranked engine compares premises by spelling, up to
+// the names a `for<..>` binds, so it takes all three.
 both! {
     lifetimes {
         #[decycle] pub trait Eval<'a, T> { fn eval(&self, t: &'a T) -> usize; }

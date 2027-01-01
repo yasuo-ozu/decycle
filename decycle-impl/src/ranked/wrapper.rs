@@ -965,9 +965,7 @@ pub(super) fn reached(plan: &Plan) -> Vec<usize> {
 /// `impl_` states its premise as written. A node is checked the same way. A bare parameter of
 /// `impl_` never passes: its real bound is stripped there.
 pub(super) fn registration_ok(impl_: &ItemImpl, plan: &Plan, ix: usize, table: &Table) -> bool {
-    let own_side: HashSet<String> = side_predicate_strings(&impl_.generics, table, None)
-        .into_iter()
-        .collect();
+    let own_side = own_side_keys(impl_, table);
     let params = crate::names::type_param_idents(&impl_.generics);
     let mut memo: HashMap<usize, bool> = HashMap::new();
     fn go(
@@ -992,7 +990,7 @@ pub(super) fn registration_ok(impl_: &ItemImpl, plan: &Plan, ix: usize, table: &
                     let tr = &e.trait_ident;
                     let targs = &e.targs;
                     let bound: TraitBound = pq!(#tr #(if !targs.is_empty()) { <#(#targs),*> });
-                    own_side.contains(&format_side_bound(ty, &bound, None))
+                    own_side.contains(&side_bound_key(ty, &bound, &impl_.self_ty))
                 }
             }
             Kind::Node { children, .. } => {

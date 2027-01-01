@@ -118,12 +118,13 @@ pub(crate) enum Respell {
     Any,
     /// Only as the ranked engine's re-entry registration check (`reachable_side_bounds_ok`) spells
     /// it. That check substitutes type parameters only (`Reading::Registration`) and compares by
-    /// spelling. A premise it spells differently is not recognised, and a registration is skipped.
-    /// So a premise with a trait bound is shared only when both spellings agree under any
-    /// substitution: no lifetime but `'static`, no `for<..>`, no const parameter, no projection on
-    /// a parameter (`T::Out`), and no parameter in `Fn(..)` sugar, an associated-item constraint
-    /// or a const argument. A premise naming `Self` is never shared: the check reads `Self` as
-    /// written. A premise with lifetime bounds only (`T: 'a`) is never compared, so it is shared.
+    /// spelling, up to the names a `for<..>` binds, with `Self` read as the impl's self type. A
+    /// premise it spells differently is not recognised, and the registration fails. So a premise
+    /// with a trait bound is shared only when both spellings agree under any substitution: no
+    /// lifetime but `'static` and those the premise's own `for<..>` binds, no const parameter, no
+    /// projection on a parameter (`T::Out`), and no parameter in `Fn(..)` sugar, an
+    /// associated-item constraint or a const argument. A premise with lifetime bounds only
+    /// (`T: 'a`) is never compared, so it is shared.
     TypeParams,
 }
 
@@ -185,7 +186,7 @@ fn mapped_premises(
         .iter()
         .map(|im| {
             let mut own = Premises::default();
-            for p in own_premises(im, is_edge, respell == Respell::Any) {
+            for p in own_premises(im, is_edge) {
                 own.insert(p);
             }
             own
@@ -208,7 +209,7 @@ fn mapped_premises(
                 continue;
             };
             if is_edge(impls[*i], &q)
-                || (respell == Respell::TypeParams && !spelled_alike_by_ranked(&q, &params[*i]))
+                || (respell == Respell::TypeParams && !spelled_alike_by_ranked(&p, &q, &params[*i]))
             {
                 continue;
             }
@@ -586,11 +587,10 @@ fn is_relaxed(pred: &WherePredicate) -> bool {
 
 /// `im`'s premises, one bound each, with `Self` spelled as its self type: inline parameter bounds
 /// and `where` predicates, minus cyclic and relaxed bounds. A premise naming `Self` other than as
-/// a whole type (`Self::Out`), or at all unless `share_self`, is left out.
+/// a whole type (`Self::Out`) is left out.
 fn own_premises(
     im: &ItemImpl,
     is_edge: &dyn Fn(&ItemImpl, &WherePredicate) -> bool,
-    share_self: bool,
 ) -> Vec<WherePredicate> {
     let mut singles = inline_bound_predicates(im);
     for pred in im
@@ -604,7 +604,6 @@ fn own_premises(
     singles
         .into_iter()
         .filter(|p| !is_relaxed(p) && !is_edge(im, p))
-        .filter(|p| share_self || !Names::of_predicate(p).idents.contains("Self"))
         .filter_map(|p| resolve_self(p, &im.self_ty))
         .collect()
 }
@@ -612,25 +611,36 @@ fn own_premises(
 /// `pred` with every `Self` that is a whole type replaced by `self_ty`; `None` if any other `Self`
 /// remains.
 fn resolve_self(mut pred: WherePredicate, self_ty: &Type) -> Option<WherePredicate> {
-    struct R<'a>(&'a Type);
-    impl VisitMut for R<'_> {
-        fn visit_type_mut(&mut self, ty: &mut Type) {
-            if let Type::Path(TypePath { qself: None, path }) = ty {
-                if path.is_ident("Self") {
-                    *ty = parenthesize(self.0.clone());
-                    return;
-                }
-            }
-            syn::visit_mut::visit_type_mut(self, ty);
-        }
-    }
-    R(self_ty).visit_where_predicate_mut(&mut pred);
+    SelfAs(self_ty).visit_where_predicate_mut(&mut pred);
     (!Names::of_predicate(&pred).idents.contains("Self")).then_some(pred)
 }
 
-/// Whether the ranked engine's registration check spells `q` as `translate` does, under any
-/// substitution of type parameters. See `Respell::TypeParams`.
-fn spelled_alike_by_ranked(q: &WherePredicate, params: &Params) -> bool {
+/// Replaces every `Self` that is a whole type with the given self type, parenthesized where it
+/// could not stand as written. The ranked registration check reads `Self` so too, so that it spells
+/// a premise this pass resolves the same way.
+pub(crate) struct SelfAs<'a>(pub(crate) &'a Type);
+
+impl VisitMut for SelfAs<'_> {
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Type::Path(TypePath { qself: None, path }) = ty {
+            if path.is_ident("Self") {
+                *ty = parenthesize(self.0.clone());
+                return;
+            }
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
+}
+
+/// Whether the ranked engine's registration check spells `q`, premise `p` of the reached impl
+/// carried to an impl with parameters `params`, as `translate` does, under any substitution of
+/// type parameters. See `Respell::TypeParams`.
+///
+/// The check compares a `for<..>` premise up to the names it binds, so `translate` may rename them
+/// apart from the receiver's lifetimes. It maps no other lifetime. So every lifetime of `p` but
+/// `'static` must be bound by `p` itself, and the binder of the bound `p` travels along must add
+/// none to `q`.
+fn spelled_alike_by_ranked(p: &WherePredicate, q: &WherePredicate, params: &Params) -> bool {
     let WherePredicate::Type(pt) = q else {
         return true;
     };
@@ -641,9 +651,16 @@ fn spelled_alike_by_ranked(q: &WherePredicate, params: &Params) -> bool {
     {
         return true;
     }
-    let names = Names::of_predicate(q);
-    if pt.lifetimes.is_some()
-        || names.lifetimes.iter().any(|l| l != "'static")
+    let only_own_binders = |names: &Names| {
+        names
+            .lifetimes
+            .iter()
+            .all(|l| l == "'static" || names.bound.contains(l))
+    };
+    let (reached, names) = (Names::of_predicate(p), Names::of_predicate(q));
+    if !only_own_binders(&reached)
+        || !only_own_binders(&names)
+        || names.bound.len() != reached.bound.len()
         || names.idents.iter().any(|i| params.consts.contains(i))
     {
         return false;
@@ -1153,7 +1170,8 @@ mod tests {
 
     #[test]
     fn the_ranked_spelling_shares_what_its_check_reads_alike() {
-        // Only trait bounds the check spells alike are shared. Lifetime bounds always are.
+        // Only trait bounds the check spells alike are shared. Lifetime bounds always are. The
+        // check reads a `for<..>` up to its names, so its binder may be renamed apart from `'x`.
         let got = run(
             &[
                 parse_quote!(
@@ -1175,7 +1193,39 @@ mod tests {
             ],
             Respell::TypeParams,
         );
-        assert_eq!(got[0], vec!["T:'x", "T:Clone", "'s:'x"]);
+        assert_eq!(
+            got[0],
+            vec![
+                "T:'x",
+                "T:Clone",
+                "'s:'x",
+                "for<'x__decycle_hr>&'x__decycle_hrT:Debug"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_ranked_spelling_shares_no_lifetime_a_binder_of_the_bound_brings() {
+        // `'s` becomes the bound's `'a`, which the check does not map: `&'s U: Debug` is not
+        // shared as `for<'a> &'a T: Debug`. The premise's own binder is.
+        let got = run(
+            &[
+                parse_quote!(
+                    impl<T> Eval<T> for Expr where for<'a> Term<'a>: Size<T> {}
+                ),
+                parse_quote!(
+                    impl<'s, U> Size<U> for Term<'s>
+                    where
+                        Expr: Eval<U>,
+                        &'s U: Debug,
+                        for<'y> &'y U: Clone,
+                    {
+                    }
+                ),
+            ],
+            Respell::TypeParams,
+        );
+        assert_eq!(got[0], vec!["for<'y>&'yT:Clone"]);
     }
 
     #[test]
@@ -1241,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn self_is_shared_as_the_reached_self_type_on_request() {
+    fn self_is_shared_as_the_reached_self_type() {
         let impls: [ItemImpl; 2] = [
             parse_quote!(
                 impl<S, T> Eval<T> for Expr<S> where Term<S>: Size<T> {}
@@ -1256,11 +1306,10 @@ mod tests {
                 }
             ),
         ];
-        assert_eq!(
-            run(&impls, Respell::Any)[0],
-            vec!["Term<S>:Debug", "S:Copy"]
-        );
-        assert_eq!(run(&impls, Respell::TypeParams)[0], vec!["S:Copy"]);
+        // The ranked check reads `Self` as the impl's self type too.
+        for respell in [Respell::Any, Respell::TypeParams] {
+            assert_eq!(run(&impls, respell)[0], vec!["Term<S>:Debug", "S:Copy"]);
+        }
     }
 
     #[test]

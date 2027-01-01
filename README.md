@@ -351,11 +351,25 @@ message, which does not affect other cycles or threads:
 - a **generic method** reached from a **non-generic** caller, when no frame of that instantiation
   ran on this thread before the floor. The type argument is chosen inside the caller's body, so no
   frame can name it ("re-entry fn not registered"). A caller with the same generics works;
-- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`);
-- an impl whose siblings need a side bound that cannot be carried over to it: one naming `Self`, or
-  a trait bound naming a lifetime, a `for<..>` or a const parameter.
+- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`).
 
-In the last two cases, the cycle still has no depth limit through its other impls.
+In the last case, the cycle still has no depth limit through its other impls.
+
+**Side bounds of the impls a frame reaches.** A frame registers the re-entry fn of each impl its
+bounds reach, which it can only if its own impl states that impl's side bounds. decycle copies them
+over along the bounds, with the parameters renamed, `for<..>` bounds and bounds on `Self` included.
+It cannot copy a trait bound that names a lifetime or a const parameter of the other impl, a
+projection (`T::Out`), or an opt-out bound by path. Then that registration is left out. If a run
+past the floor could reach the impl before any frame registered its fn, decycle reports an error at
+the bound instead of a panic at run time, with the side bound to add:
+
+```text
+error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not
+       state `crate::m::Leaf: Loop`, which proving this bound needs, so it cannot register the
+       re-entry fn
+         = help: add `crate::m::Leaf: Loop` to this impl's `where` clause, or set
+           `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)
+```
 
 **At the floor (`support_infinite_cycle = false`).** Nothing is emitted for run time; this is the
 zero-cost mode. A call that recurses deeper than `recurse_level` panics with "decycle: cycle limit
@@ -564,7 +578,9 @@ related bounds into one flat set, which removes the loop at the type level.
 
     Other chains (through a generic impl, a type with arguments, an impl under `#[cfg]` or another
     trait) are left to rustc. A chain with more bare bounds than `recurse_level` reaches the floor
-    first and compiles.
+    first, so rustc does not overflow. But past the floor, its frames cannot state the bound the
+    chain opts out of, so they cannot register the floor's re-entry fn. That is an error too (see
+    "Side bounds of the impls a frame reaches"), unless `support_infinite_cycle = false`.
 - **Trait** (outside a module):
   - `#[decycle::decycle(decycle = path)]` announces the trait with
     [`#[announce]`](https://docs.rs/announce)

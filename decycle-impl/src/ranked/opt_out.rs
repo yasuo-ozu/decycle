@@ -31,8 +31,10 @@
 //! original trait enters `C`'s chain at the top rank, `recurse_level`. Each cycle edge descends
 //! one rank, and the floor (rank 0) has none. An opt-out edge is kept at every rank and re-enters
 //! its target at the top. A chain with more cycle edges than `recurse_level` reaches the floor
-//! first. Then the program compiles, so nothing is reported (a call that reaches the floor still
-//! fails at run time). The search runs over `(node, rank)` pairs to tell these apart.
+//! first. Then rustc does not overflow, so nothing is reported here. (With re-entry on, the frames
+//! on such a chain cannot state the opted-out premise, so `coverage` reports that they cannot
+//! register the floor's re-entry fn.) The search runs over `(node, rank)` pairs to tell these
+//! apart.
 //!
 //! The module's own attributes must be inert too: a module under an off `#[cfg]` compiles
 //! whatever it contains.

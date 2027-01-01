@@ -3,6 +3,31 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Ranked: a `for<..>` premise reaches the impls of a cycle that name their parameters
+  differently.** Take `impl<A> Parse<A> for Group where for<'x> &'x A: Debug` on a cycle with
+  `impl<B> Parse<B> for Stmt where Group: Parse<B>`. `Stmt`'s impl did not get the premise (as
+  `for<'x> &'x B: Debug`), so its frames could not register `Group`'s re-entry fn, and a run past
+  the floor panicked ("re-entry fn not registered"). It worked only when the parameters had the
+  same name. Now a `for<..>` premise follows the cycle's bounds like any other, with its binder
+  renamed apart from the receiving impl's lifetimes where needed. A bound on `Self`
+  (`Self: Send`) is carried too, as a bound on the reached impl's self type.
+- **Ranked: a run past the floor that would find no re-entry fn is a compile error.** A premise
+  that decycle cannot carry to another impl (one naming a lifetime or a const parameter of that
+  impl, a projection such as `T::Out`, or an opt-out bound by path) still leaves that impl's
+  registration out. Where a descent through the module's bounds can then reach the floor with no
+  frame registering the fn, decycle now reports the bound, with what to add:
+
+  ```text
+  error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state `crate::m::Leaf: Loop`, which proving this bound needs, so it cannot register the re-entry fn
+           = help: add `crate::m::Leaf: Loop` to this impl's `where` clause, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)
+  ```
+
+  Such a program used to compile, and panicked once a call went past the floor there.
+
 ## [0.9.2] — 2027-01-02
 
 ### Added

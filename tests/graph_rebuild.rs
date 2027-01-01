@@ -9,7 +9,7 @@ use decycle::analysis::safegraph::graph::Graph as _;
 use decycle::analysis::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
 use quote::ToTokens;
 use std::collections::HashSet;
-use syn::{parse_quote, ItemMod, Path};
+use syn::{parse_quote, ItemMod, Path, Type};
 
 fn traits(paths: &[Path]) -> HashSet<PathKey> {
     paths.iter().cloned().map(PathKey::from).collect()
@@ -36,7 +36,7 @@ fn rewritten(module: ItemMod, listed: &[Path]) -> String {
 }
 
 /// A node with no binder. One with a binder is `ObligationNode { binder: .., ..node(..) }`.
-fn node(in_module: bool, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
+fn node(in_module: bool, generics: syn::Generics, ty: Type, trait_path: Path) -> ObligationNode {
     ObligationNode {
         in_module,
         generics,
@@ -51,6 +51,13 @@ fn empty_path() -> Path {
         leading_colon: None,
         segments: Default::default(),
     }
+}
+
+fn empty_type() -> Type {
+    Type::Path(syn::TypePath {
+        qself: None,
+        path: empty_path(),
+    })
 }
 
 /// A graph with `nodes`, and an edge `a -> b` for each pair of positions in `edges`.
@@ -459,10 +466,10 @@ fn a_malformed_graph_is_an_error() {
             }
         }
     };
-    let node_true = |ty: Path| node(true, Default::default(), ty, parse_quote!(Tr));
+    let node_true = |ty: Type| node(true, Default::default(), ty, parse_quote!(Tr));
     let cases = [
         (
-            hand_built(vec![node_true(empty_path())], &[]),
+            hand_built(vec![node_true(empty_type())], &[]),
             "decycle: node 0 of the graph has an empty self type; every node needs a self type \
              and a trait",
         ),
@@ -485,12 +492,104 @@ fn a_malformed_graph_is_an_error() {
             "decycle: the graph has two nodes with `in_module = true` and the header \
              `impl Tr for Expr`",
         ),
+        (
+            hand_built(vec![node_true(parse_quote!([Expr; 2]))], &[]),
+            "decycle: node 0 of the graph has `in_module = true` and the self type `[Expr ; 2]`, \
+             which is not a path; an impl of the module is a node only when its self type is a \
+             path",
+        ),
     ];
     for (g, message) in cases {
         let out = expanded_with(&g, module());
         assert!(out.contains("compile_error"), "{out}");
         assert!(out.contains(message), "{out}");
     }
+}
+
+/// A bound on a type that is not a path, or on a qualified path, is written back as written, with
+/// each node type in it spelled bare, at any depth: in an array, a tuple, a reference, and the type
+/// before `as`. A path that names no node type (`crate::m::Wrap`, `crate::other::Value`) stays as
+/// written, and so does a premise.
+#[test]
+fn a_bound_on_a_type_that_is_not_a_path_spells_node_types_bare() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Parse<A> {}
+            impl<S, A> crate::m::Parse<A> for crate::m::Expr<S>
+            where
+                [Box<crate::m::Value<S>>; 2]: crate::m::Parse<A>,
+                (crate::m::Value<S>, &'static crate::m::Leaf): crate::m::Parse<A>,
+                <crate::m::Wrap<crate::m::Value<S>> as crate::m::Proj>::Y: crate::m::Parse<A>,
+                [crate::other::Value<S>; 2]: crate::m::Parse<A>,
+            {}
+            impl<S, A> crate::m::Parse<A> for crate::m::Value<S> {}
+            impl<A> crate::m::Parse<A> for crate::m::Leaf {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Parse<A> {}
+            impl<S, A> Parse<A> for Expr<S>
+            where
+                [crate::other::Value<S>; 2]: crate::m::Parse<A>,
+                [Box<Value<S>>; 2]: Parse<A>,
+                (Value<S>, &'static Leaf): Parse<A>,
+                <crate::m::Wrap<Value<S>> as crate::m::Proj>::Y: Parse<A>
+            {}
+            impl<S, A> Parse<A> for Value<S> {}
+            impl<A> Parse<A> for Leaf {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Parse)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A hand-built `in_module = false` node of any type is written as it is, node types spelled bare.
+#[test]
+fn a_hand_built_in_module_false_node_of_any_type_is_copied() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl crate::m::Tr for Expr {}
+            impl crate::m::Tr for crate::m::Stmt {}
+        }
+    };
+    let g = hand_built(
+        vec![
+            node(
+                true,
+                Default::default(),
+                parse_quote!(Expr),
+                parse_quote!(crate::m::Tr),
+            ),
+            node(
+                true,
+                Default::default(),
+                parse_quote!(crate::m::Stmt),
+                parse_quote!(crate::m::Tr),
+            ),
+            node(
+                false,
+                Default::default(),
+                parse_quote!(<Alias as Proj<crate::m::Stmt>>::Y),
+                parse_quote!(crate::m::Tr),
+            ),
+        ],
+        &[(0, 2), (2, 1)],
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr {}
+            impl Tr for Expr where <Alias as Proj<Stmt>>::Y: Tr {}
+            impl Tr for Stmt {}
+        }
+    };
+    assert_eq!(
+        expanded_with(&g, module),
+        expected.to_token_stream().to_string()
+    );
 }
 
 /// An `in_module = false` node that an `in_module = true` node has an edge to is copied as written,

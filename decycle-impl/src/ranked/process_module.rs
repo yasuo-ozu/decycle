@@ -489,9 +489,11 @@ pub fn process_module_at(
 /// impl's node has an edge to. For an `in_module = false` node, the bound is copied as the graph
 /// holds it, under its `for<..>` binder if it has one. For an `in_module = true` node, it is that
 /// impl's self type and trait, as written: `analyze_items` makes such an edge only for a bound
-/// spelled as them. Either way the trait and each node type are spelled bare: no argument is put
-/// in or taken out. The impl's own where clause is not read. A node with `in_module = false` is
-/// never matched to an impl, even when it has the header of one, and other items stay as written.
+/// spelled as them. Either way the trait and each node type are spelled bare, wherever the node
+/// type is in the bound (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`): no
+/// argument is put in or taken out. The impl's own where clause is not read. A node with
+/// `in_module = false` is never matched to an impl, even when it has the header of one, and other
+/// items stay as written.
 ///
 /// Limits:
 /// - each node's type must be nameable inside the module by its last segment, and two node types
@@ -505,10 +507,14 @@ pub fn process_module_at(
 ///   spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`), the engine
 ///   reads it as an opt-out, and this engine fails with `E0275`. Spell such a bound bare
 ///   (`impl<T: Tr> crate::m::Tr for Wrap<T>`);
-/// - a hand-built graph with a node with an empty self type or trait, or with two nodes with
-///   `in_module = true` and one whole header, is a compile error. An edge to an `in_module = true`
-///   node writes that impl's self type and trait as they are, so add one by hand only for a bound
-///   spelled as them;
+/// - the engine reads the cycle from the node types a bound names. A bound on a projection that
+///   names none (`<Alias as Proj>::Y: Tr`, with `Y = Stmt`) is no cycle bound to it, even when a
+///   custom `peel` gives `Stmt` for it, and the cycle fails with `E0275`. One whose own type names
+///   a node type (`<Wrap<Stmt> as Proj>::Y: Tr`) works;
+/// - a hand-built graph with a node with an empty self type or trait, a node with
+///   `in_module = true` whose self type is not a path, or two nodes with `in_module = true` and one
+///   whole header, is a compile error. An edge to an `in_module = true` node writes that impl's
+///   self type and trait as they are, so add one by hand only for a bound spelled as them;
 /// - there is no `module = path` form.
 pub fn process_module_with_graph(
     module: ItemMod,

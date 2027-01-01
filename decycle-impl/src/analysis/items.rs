@@ -125,12 +125,13 @@ impl fmt::Debug for PathKey {
 /// a where bound of such an impl asks for.
 ///
 /// A node with `in_module = true` is one impl of the module. Its `generics`, `ty` and `trait_path`
-/// are the impl's header as written: `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. The where
-/// clause of its `generics` holds the impl's premises.
+/// are the impl's header as written: `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. Its `ty`
+/// is always a path type. The where clause of its `generics` holds the impl's premises.
 ///
 /// A node with `in_module = false` is one obligation, `ty: trait_path`: a whole bound as written
-/// (`Vec<Box<Stmt<S>>>: Parse<A>`), or a part peeled from one with the bound's trait
-/// (`Stmt<S>: Parse<A>`). Its `generics` are those of the impl the bound is on, and its `binder` is
+/// (`Vec<Box<Stmt<S>>>: Parse<A>`, `[Box<Value<S>>; 2]: Parse<A>`), or a part peeled from one with
+/// the bound's trait (`Stmt<S>: Parse<A>`). Its `ty` can be any type, as the bound spells it. Its
+/// `generics` are those of the impl the bound is on, and its `binder` is
 /// the bound's `for<..>`, so the names in it can be read (`'r` in `for<'r> Sub<'r>: Tr<A>`). An
 /// obligation with no binder, the `ty` and `trait_path` of the one `in_module = true` node it leads
 /// to, and no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that
@@ -175,9 +176,11 @@ pub struct ObligationNode {
     /// premises. With `in_module = false`, the where clause is always `None`.
     pub generics: Generics,
     /// The self type, arguments kept. With `in_module = true`, the impl's, as written
-    /// (`crate::ast::Expr<S>`). With `in_module = false`, the bounded type as the bound spells it
-    /// (`Vec<Box<Stmt<S>>>`), or a part that `peel` returned below it (`Stmt<S>`, `Self`).
-    pub ty: Path,
+    /// (`crate::ast::Expr<S>`): always a path type, with no `<X as T>`. With `in_module = false`,
+    /// the bounded type as the bound spells it, whatever kind of type it is (`Vec<Box<Stmt<S>>>`,
+    /// `[Box<Value<S>>; 2]`, `(Stmt<S>, Leaf)`, `<X as T>::Y`), or a part that `peel` returned
+    /// below it (`Stmt<S>`, `Self`).
+    pub ty: Type,
     /// The trait, arguments kept. With `in_module = true`, the impl's, as written (`Parse<A>`).
     /// With `in_module = false`, the bound's, as written, associated-type constraints too
     /// (`Parse<A, Out = u8>`).
@@ -215,26 +218,29 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 ///
 /// Each impl of a listed trait for a path type is one node with `in_module = true`, in item order.
 /// A trait is listed when its path, as written, equals an entry of `traits` as a [`PathKey`]. An
-/// impl for a type that is not a path (`&T`, `(A, B)`), an impl for one of its own type parameters
-/// (`impl<T> Tr for T`), and a negative impl (`impl !Tr for A`) are no nodes.
+/// impl for a type that is not a path (`&T`, `(A, B)`, `<X as T>::Y`), an impl for one of its own
+/// type parameters (`impl<T> Tr for T`), and a negative impl (`impl !Tr for A`) are no nodes. So
+/// the `ty` of an `in_module = true` node is always a path type.
 ///
 /// # Bounds
 ///
 /// Each bound of a where predicate is looked at on its own: `B: Tr + Clone` is `B: Tr` and
-/// `B: Clone`. Its candidates are the bounded type, then the paths `peel` returns for it, then the
-/// paths `peel` returns for those, and so on. A candidate reaches an `in_module = true` node when
-/// its path and the bound's trait are the node's type and trait as [`PathKey`]s, and one header can
-/// be given arguments that make it the other. So `Stmt<S>: Parse<A>` reaches
-/// `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both `impl<T> Tr<Vec<T>> for A` and
-/// `impl<U> Tr<Option<U>> for A`. A `Self` inside the bounded type (`Box<Self>`) stands for the
-/// impl's type. A candidate that reaches is still peeled: `Wrap<Stmt>: Tr` can reach both `Wrap`
-/// and `Stmt`.
+/// `B: Clone`. Its candidates are the bounded type, then the types `peel` returns for it, then the
+/// types `peel` returns for those, and so on. A candidate reaches an `in_module = true` node when
+/// it is a path type, its path and the bound's trait are the node's type and trait as
+/// [`PathKey`]s, and one header can be given arguments that make it the other. So
+/// `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both
+/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. A `Self` inside the bounded type
+/// (`Box<Self>`) stands for the impl's type. A candidate that reaches is still peeled:
+/// `Wrap<Stmt>: Tr` can reach both `Wrap` and `Stmt`.
 ///
 /// A bound that reaches nothing is a premise: it goes in the where clause of the impl's node. These
-/// never reach anything: a `?Trait` bound, a bound on a type that is not a path (`&Stmt: Tr`), and
-/// a bound under two `for<..>` (see below). These candidates reach nothing, but are still peeled:
-/// `Self` as the whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection
-/// (`T::Out`).
+/// never reach anything: a `?Trait` bound, and a bound under two `for<..>` (see below). These
+/// candidates reach nothing, but are still peeled: a type that is not a path
+/// (`[Box<Value<S>>; 2]`, `(Stmt<S>, Leaf)`, `&Stmt`), a qualified path (`<X as T>::Y`), `Self` as
+/// the whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection (`T::Out`).
+/// So `[Box<Value<S>>; 2]: Parse<A>` reaches `impl<S, A> Parse<A> for Value<S>` through its part
+/// `Box<Value<S>>`, and `(Leaf, u8): Tr` is a premise unless `Leaf` or `u8` reaches a node.
 ///
 /// A bound can be under one `for<..>`, on the predicate (`for<'r> Sub<'r>: Tr<A>`) or on the bound
 /// (`Leaf: for<'r> Tr<&'r u8>`). It is looked at as any other, its lifetimes read as fixed names:
@@ -258,6 +264,9 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 ///   -> Box<Stmt<S>>: Parse<A>  (in_module = false)
 ///   -> Stmt<S>: Parse<A>  (in_module = true)
 /// ```
+///
+/// The type of an `in_module = false` node need not be a path: `[Box<Value<S>>; 2]: Parse<A>` is a
+/// node, with an edge to its part `Box<Value<S>>: Parse<A>`.
 ///
 /// An `in_module = false` node whose only edge goes to an `in_module = true` node with the same
 /// `ty` and `trait_path`, token for token, is trimmed: the edges into it go to that node. Above,
@@ -290,19 +299,22 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 ///
 /// # `peel`
 ///
-/// `peel` gets each candidate's path as the bound spells it (`Self` included), at most once per
-/// path within one impl. [`peel_generic_args`] gives the path types in the generic arguments, one
-/// level at a time: `Vec<Box<Stmt<S>>>` gives `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives
-/// `S`. A path with no segments is skipped, and so is a path `peel` gives again within one bound,
-/// so a `peel` that goes round in a circle still ends. One that keeps giving larger paths never
-/// ends.
+/// `peel` gets each candidate's type as the bound spells it (`Self`, `[Box<Value<S>>; 2]` and
+/// `<X as T>::Y` included), at most once per type within one impl. [`peel_generic_args`] gives the
+/// path types in the generic arguments, one level at a time: `Vec<Box<Stmt<S>>>` gives
+/// `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives `S`. For a type that is not a path, it gives
+/// the path types in the type itself: `[Box<Value<S>>; 2]` gives `Box<Value<S>>`, and
+/// `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`. A closure can give other types: one that knows
+/// that `<Wrap<Stmt> as Proj>::Y` is `Stmt` can give `Stmt`. A path type with no segments is
+/// skipped, and so is a type `peel` gives again within one bound, so a `peel` that goes round in a
+/// circle still ends. One that keeps giving larger types never ends.
 ///
 /// Paths are compared as written: no prefix is trimmed. So `self::Stmt` does not reach a node for
 /// `Stmt`, and listing `self::Tr` does not list `Tr`.
 pub fn analyze_items<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     traits: &HashSet<PathKey>,
-    mut peel: impl FnMut(&Path) -> Vec<Path>,
+    mut peel: impl FnMut(&Type) -> Vec<Type>,
 ) -> Graph {
     let impls: Vec<NodeImpl> = items
         .into_iter()
@@ -323,7 +335,7 @@ pub fn analyze_items<'a>(
     // the `in_module = false` nodes in the order they are made (with the position of the impl they
     // are on), and the edges, each once.
     let mut premises: Vec<Vec<WherePredicate>> = Vec::with_capacity(impls.len());
-    let mut bounds: Vec<(usize, Option<BoundLifetimes>, Path, Path)> = Vec::new();
+    let mut bounds: Vec<(usize, Option<BoundLifetimes>, Type, Path)> = Vec::new();
     let mut edges: Vec<(End, End)> = Vec::new();
     let mut seen = HashSet::new();
     for (i, im) in impls.iter().enumerate() {
@@ -417,7 +429,10 @@ pub fn analyze_items<'a>(
                 ctx.insert_node(ObligationNode {
                     in_module: true,
                     generics,
-                    ty: im.ty.as_ref().clone(),
+                    ty: Type::Path(TypePath {
+                        qself: None,
+                        path: im.ty.as_ref().clone(),
+                    }),
                     trait_path: im.trait_path.as_ref().clone(),
                     binder: None,
                 })
@@ -475,17 +490,18 @@ enum End {
 }
 
 /// Whether `a` and `b` are the same tokens.
-fn same_tokens(a: &Path, b: &Path) -> bool {
+fn same_tokens(a: &impl ToTokens, b: &impl ToTokens) -> bool {
     a.to_token_stream().to_string() == b.to_token_stream().to_string()
 }
 
-/// The path types nearest inside the generic arguments of `ty`: one level of peeling, for
-/// [`analyze_items`].
+/// The path types nearest inside `ty`: one level of peeling, for [`analyze_items`].
 ///
-/// The arguments of every segment are searched, through references, pointers, slices, arrays,
+/// For a path type, the generic arguments of every segment are searched. For any other type,
+/// the type itself is searched. The search goes through references, pointers, slices, arrays,
 /// tuples, parentheses, qualified paths, trait objects, function types and associated-type
 /// constraints. A path type that is found is not searched further: its own arguments are the next
-/// level. A qualified path (`<T as Tr>::Out`) is no path type here, but its parts are searched.
+/// level. A qualified path (`<T as Tr>::Out`) is no path type here, but its parts are searched:
+/// the type before `as`, and the arguments of the trait and of the rest of the path.
 ///
 /// | `ty`                         | `peel_generic_args(ty)` |
 /// |------------------------------|-------------------------|
@@ -494,14 +510,28 @@ fn same_tokens(a: &Path, b: &Path) -> bool {
 /// | `HashMap<K, (A, &B)>`        | `K`, `A`, `B`           |
 /// | `Wrap<[Stmt; 3]>`            | `Stmt`                  |
 /// | `Stmt`                       | nothing                 |
+/// | `[Box<Value<S>>; 2]`         | `Box<Value<S>>`         |
+/// | `(Stmt<S>, Leaf)`            | `Stmt<S>`, `Leaf`       |
+/// | `&Stmt`                      | `Stmt`                  |
+/// | `<X as Tr<Leaf>>::Y<Stmt>`   | `X`, `Leaf`, `Stmt`     |
 ///
 /// Peeling with it again and again gives every path type inside a type, at any depth.
-pub fn peel_generic_args(ty: &Path) -> Vec<Path> {
+pub fn peel_generic_args(ty: &Type) -> Vec<Type> {
     let mut found = NearestPaths(Vec::new());
-    for segment in &ty.segments {
-        found.visit_path_arguments(&segment.arguments);
+    match ty {
+        Type::Path(TypePath { qself: None, path }) => {
+            for segment in &path.segments {
+                found.visit_path_arguments(&segment.arguments);
+            }
+        }
+        ty => found.visit_type(ty),
     }
     found.0
+}
+
+/// Whether `ty` is a path type with no segments, which [`analyze_items`] skips.
+fn is_empty_path(ty: &Type) -> bool {
+    matches!(ty, Type::Path(TypePath { path, .. }) if path.segments.is_empty())
 }
 
 /// The header of an impl of a listed trait.
@@ -550,16 +580,16 @@ struct Source<'a> {
     im: &'a NodeImpl,
     params: Params,
     type_params: HashSet<Ident>,
-    peel: &'a mut dyn FnMut(&Path) -> Vec<Path>,
-    /// What `peel` returned for each path, by its tokens: it is called once per path.
-    peeled: HashMap<String, Vec<Path>>,
+    peel: &'a mut dyn FnMut(&Type) -> Vec<Type>,
+    /// What `peel` returned for each type, by its tokens: it is called once per type.
+    peeled: HashMap<String, Vec<Type>>,
 }
 
 /// A part of a bound that becomes an `in_module = false` node, unless it is trimmed: the bounded
-/// type, or a path below it.
+/// type, or a type below it.
 struct Part<N> {
     /// The part as the bound spells it.
-    ty: Path,
+    ty: Type,
     /// The positions, among the parts, of the parts `peel` returned for this one.
     inside: Vec<usize>,
     /// The `in_module = true` nodes this part reaches.
@@ -567,7 +597,7 @@ struct Part<N> {
 }
 
 impl<'a> Source<'a> {
-    fn of(im: &'a NodeImpl, peel: &'a mut dyn FnMut(&Path) -> Vec<Path>) -> Self {
+    fn of(im: &'a NodeImpl, peel: &'a mut dyn FnMut(&Type) -> Vec<Type>) -> Self {
         Source {
             im,
             params: Params::of_params(&im.generics.params),
@@ -605,37 +635,33 @@ impl<'a> Source<'a> {
         if !traits.contains(PathKey::from_ref(trait_path)) {
             return None;
         }
-        let Type::Path(TypePath {
-            qself: None,
-            path: root,
-        }) = strip_parens(&pred.bounded_ty)
-        else {
-            return None;
-        };
+        // Any type is a candidate, not only a path: `[Box<Value<S>>; 2]` reaches no node itself,
+        // but its parts can.
+        let root = strip_parens(&pred.bounded_ty);
 
         // Each candidate once, depth first from the bounded type, with the keys of those `peel`
         // returned for it.
         let mut ids: HashMap<String, usize> = HashMap::new();
-        let mut found: Vec<(Path, Vec<String>)> = Vec::new();
+        let mut found: Vec<(Type, Vec<String>)> = Vec::new();
         let mut stack = vec![root.clone()];
-        while let Some(path) = stack.pop() {
-            let key = path.to_token_stream().to_string();
+        while let Some(ty) = stack.pop() {
+            let key = ty.to_token_stream().to_string();
             if ids.contains_key(&key) {
                 continue;
             }
             ids.insert(key.clone(), found.len());
             let peel = &mut *self.peel;
             let inside = self.peeled.entry(key).or_insert_with(|| {
-                let mut inside = peel(&path);
-                inside.retain(|p| !p.segments.is_empty());
+                let mut inside = peel(&ty);
+                inside.retain(|t| !is_empty_path(t));
                 inside
             });
             let keys = inside
                 .iter()
-                .map(|p| p.to_token_stream().to_string())
+                .map(|t| t.to_token_stream().to_string())
                 .collect();
             stack.extend(inside.iter().rev().cloned());
-            found.push((path, keys));
+            found.push((ty, keys));
         }
         // Every key returned was put on the stack, so it has an id.
         let inside: Vec<Vec<usize>> = found
@@ -645,7 +671,7 @@ impl<'a> Source<'a> {
         let reaches: Vec<Vec<N>> = found
             .iter()
             .enumerate()
-            .map(|(i, (path, _))| self.reached(path, i == 0, trait_path, index))
+            .map(|(i, (ty, _))| self.reached(ty, i == 0, trait_path, index))
             .collect();
 
         // Keep the candidates that reach, and those on the way down to them.
@@ -688,16 +714,16 @@ impl<'a> Source<'a> {
         Some((binder, trait_path.clone(), parts))
     }
 
-    /// The `in_module = true` nodes the candidate `path` of a bound with trait `trait_path`
-    /// reaches. `whole` says it is the bounded type itself.
+    /// The `in_module = true` nodes the candidate `ty` of a bound with trait `trait_path` reaches.
+    /// `whole` says it is the bounded type itself.
     fn reached<N: Copy>(
         &self,
-        path: &Path,
+        ty: &Type,
         whole: bool,
         trait_path: &Path,
         index: &HashMap<(&PathKey, &PathKey), Vec<(N, &NodeImpl)>>,
     ) -> Vec<N> {
-        let Some(ty) = self.stands_for(path, whole) else {
+        let Some(ty) = self.stands_for(ty, whole) else {
             return Vec::new();
         };
         let key = (PathKey::from_ref(ty), PathKey::from_ref(trait_path));
@@ -710,11 +736,15 @@ impl<'a> Source<'a> {
             .collect()
     }
 
-    /// The type that the candidate `path` stands for, to match it against the `in_module = true`
+    /// The path that the candidate `ty` stands for, to match it against the `in_module = true`
     /// nodes. A bare `Self` below the bounded type stands for the impl's self type. `None` when it
-    /// reaches no node: `Self` as the whole bounded type (`whole`), a type parameter of the impl,
-    /// or a projection (`Self::Out`, `T::Out`).
-    fn stands_for<'p>(&'p self, path: &'p Path, whole: bool) -> Option<&'p Path> {
+    /// reaches no node: a type that is not a path (`[Stmt; 2]`, `(A, B)`, `&Stmt`), a qualified
+    /// path (`<X as T>::Y`), `Self` as the whole bounded type (`whole`), a type parameter of the
+    /// impl, or a projection (`Self::Out`, `T::Out`).
+    fn stands_for<'p>(&'p self, ty: &'p Type, whole: bool) -> Option<&'p Path> {
+        let Type::Path(TypePath { qself: None, path }) = ty else {
+            return None;
+        };
         if path.leading_colon.is_some() {
             return Some(path);
         }
@@ -781,12 +811,12 @@ fn without_constraints(path: &Path) -> Path {
 }
 
 /// The path types (no qself) it visits, without going into one it found: [`peel_generic_args`].
-struct NearestPaths(Vec<Path>);
+struct NearestPaths(Vec<Type>);
 
 impl<'ast> Visit<'ast> for NearestPaths {
     fn visit_type_path(&mut self, tp: &'ast TypePath) {
         if tp.qself.is_none() && !tp.path.segments.is_empty() {
-            self.0.push(tp.path.clone());
+            self.0.push(Type::Path(tp.clone()));
         } else {
             syn::visit::visit_type_path(self, tp);
         }

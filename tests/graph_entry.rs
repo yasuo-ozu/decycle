@@ -953,3 +953,243 @@ fn ranked_takes_a_cycle_through_a_peeled_part_under_for() {
 fn structural_takes_a_cycle_through_a_peeled_part_under_for() {
     check_borrowing!(borrowing_box_structural);
 }
+
+pub mod shaped {
+    /// A parser over input `A`, defined outside the generated modules, with impls for arrays,
+    /// tuples and `Box` here.
+    #[decycle::decycle]
+    pub trait Parse<A> {
+        fn parse(&self, input: &A) -> usize;
+    }
+
+    impl<A, T: crate::shaped::Parse<A>, const N: usize> crate::shaped::Parse<A> for [T; N] {
+        fn parse(&self, input: &A) -> usize {
+            self.iter().map(|t| t.parse(input)).sum()
+        }
+    }
+
+    impl<A, T: crate::shaped::Parse<A>> crate::shaped::Parse<A> for ::std::boxed::Box<T> {
+        fn parse(&self, input: &A) -> usize {
+            (**self).parse(input)
+        }
+    }
+
+    impl<A, X, Y> crate::shaped::Parse<A> for (X, Y)
+    where
+        X: crate::shaped::Parse<A>,
+        Y: crate::shaped::Parse<A>,
+    {
+        fn parse(&self, input: &A) -> usize {
+            self.0.parse(input) + self.1.parse(input)
+        }
+    }
+
+    /// Names a type by a projection: `<Wrap<Stmt> as Proj>::Y` is `Stmt`.
+    pub trait Proj {
+        type Y;
+    }
+}
+
+/// Needs `T: Parse<u8>` from outside the module, so the cycle must be proved.
+fn parse_shaped<T: crate::shaped::Parse<u8>>(t: &T) -> usize {
+    t.parse(&0)
+}
+
+/// A cycle through a bound on an array, `[Box<Value<S>>; 2]: Parse<A>`, with node types spelled by
+/// path inside it. The graph reaches `Value` through the parts `Box<Value<S>>` and `Value<S>`, and
+/// the rebuild writes the bound with `Value` spelled bare. It used to stay a premise, with the
+/// trait spelled by path, so the engines saw no cycle (`E0275`).
+macro_rules! array {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::shaped::Parse)]
+        pub mod $m {
+            #[decycle]
+            use crate::shaped::Parse;
+
+            pub enum Expr<S> {
+                Lit(S),
+                Pair([Box<Value<S>>; 2]),
+            }
+
+            pub struct Value<S>(pub Expr<S>);
+
+            impl<S, A> crate::shaped::Parse<A> for crate::$m::Expr<S>
+            where
+                [Box<crate::$m::Value<S>>; 2]: crate::shaped::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    match self {
+                        Expr::Lit(_) => 1,
+                        Expr::Pair(pair) => crate::shaped::Parse::parse(pair, input) + 1,
+                    }
+                }
+            }
+
+            impl<S, A> crate::shaped::Parse<A> for crate::$m::Value<S>
+            where
+                crate::$m::Expr<S>: crate::shaped::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    self.0.parse(input)
+                }
+            }
+        }
+    };
+}
+
+array!(array_ranked, ranked_with_graph);
+array!(array_structural, structural_with_graph);
+
+macro_rules! check_array {
+    ($m:ident) => {{
+        use $m::{Expr, Value};
+        // 20 levels: past the bridge's `recurse_level` of 2.
+        let mut e = Expr::Lit(0u8);
+        for _ in 0..20 {
+            e = Expr::Pair([Box::new(Value(e)), Box::new(Value(Expr::Lit(0)))]);
+        }
+        assert_eq!(parse_shaped(&e), 41, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_a_bound_on_an_array() {
+    check_array!(array_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_a_bound_on_an_array() {
+    check_array!(array_structural);
+}
+
+/// A cycle through a bound on a tuple, `(Stmt<S>, Leaf): Parse<A>`, with the tuple's impl outside
+/// the module. Both parts reach a node. It used to stay a premise (`E0275`).
+macro_rules! tuple {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::shaped::Parse)]
+        pub mod $m {
+            #[decycle]
+            use crate::shaped::Parse;
+
+            pub struct Expr<S>(pub Option<Box<(Stmt<S>, Leaf)>>);
+            pub struct Stmt<S>(pub S, pub Expr<S>);
+            pub struct Leaf;
+
+            impl<S, A> crate::shaped::Parse<A> for Expr<S>
+            where
+                (Stmt<S>, Leaf): crate::shaped::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    self.0
+                        .as_ref()
+                        .map_or(0, |pair| crate::shaped::Parse::parse(&**pair, input) + 1)
+                }
+            }
+
+            impl<S, A> crate::shaped::Parse<A> for Stmt<S>
+            where
+                Expr<S>: crate::shaped::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    self.1.parse(input)
+                }
+            }
+
+            impl<A> crate::shaped::Parse<A> for Leaf {
+                fn parse(&self, _input: &A) -> usize {
+                    10
+                }
+            }
+        }
+    };
+}
+
+tuple!(tuple_ranked, ranked_with_graph);
+tuple!(tuple_structural, structural_with_graph);
+
+macro_rules! check_tuple {
+    ($m:ident) => {{
+        use $m::{Expr, Leaf, Stmt};
+        let mut e = Expr(None);
+        for _ in 0..20 {
+            e = Expr(Some(Box::new((Stmt(0u8, e), Leaf))));
+        }
+        // Each level adds the `Leaf` and the `+ 1` of `Expr`.
+        assert_eq!(parse_shaped(&e), 20 * 11, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_a_bound_on_a_tuple() {
+    check_tuple!(tuple_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_a_bound_on_a_tuple() {
+    check_tuple!(tuple_structural);
+}
+
+/// A cycle through a bound on a qualified path, `<Wrap<Stmt> as Proj>::Y: Parse<A>` with
+/// `Y = Stmt`. `peel_generic_args` peels it to `Wrap<Stmt>`, and that to `Stmt`. It used to stay a
+/// premise (`E0275`; the ranked engine also gave `E0283`). A projection that names no node type
+/// (`<Alias as Proj>::Y`) is a limit of the engines: see `opt_out::projection_naming_no_member` in
+/// `tests/ui.rs`.
+macro_rules! projection {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::shaped::Parse)]
+        pub mod $m {
+            #[decycle]
+            use crate::shaped::Parse;
+
+            pub struct Wrap<T>(pub T);
+            pub struct Expr(pub Option<Box<Stmt>>);
+            pub struct Stmt(pub Option<Box<Expr>>);
+
+            impl crate::shaped::Proj for Wrap<Stmt> {
+                type Y = Stmt;
+            }
+
+            impl<A> crate::shaped::Parse<A> for Expr
+            where
+                <Wrap<Stmt> as crate::shaped::Proj>::Y: crate::shaped::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    self.0.as_ref().map_or(0, |s| s.parse(input) + 1)
+                }
+            }
+
+            impl<A> crate::shaped::Parse<A> for Stmt
+            where
+                Expr: crate::shaped::Parse<A>,
+            {
+                fn parse(&self, input: &A) -> usize {
+                    self.0.as_ref().map_or(0, |e| e.parse(input))
+                }
+            }
+        }
+    };
+}
+
+projection!(projection_ranked, ranked_with_graph);
+projection!(projection_structural, structural_with_graph);
+
+macro_rules! check_projection {
+    ($m:ident) => {{
+        use $m::{Expr, Stmt};
+        let mut e = Expr(None);
+        for _ in 0..20 {
+            e = Expr(Some(Box::new(Stmt(Some(Box::new(e))))));
+        }
+        assert_eq!(parse_shaped(&e), 20, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_a_bound_on_a_qualified_path() {
+    check_projection!(projection_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_a_bound_on_a_qualified_path() {
+    check_projection!(projection_structural);
+}

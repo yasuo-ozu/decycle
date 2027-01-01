@@ -17,9 +17,15 @@
 //! Edges carry no data. They go from an `in_module = true` node to its bounds, from a bound to its
 //! peeled parts, and from a part to each `in_module = true` node it reaches. An edge to a trimmed
 //! node goes to the `in_module = true` node in its place. So an edge can go between two
-//! `in_module = true` nodes, or from one to itself. `peel` says which parts a type has: given the
-//! path of a type, it returns the paths of the types inside it to look at next.
-//! [`peel_generic_args`] gives the path types in the generic arguments.
+//! `in_module = true` nodes, or from one to itself. `peel` says which parts a type has: given a
+//! type, it returns the types inside it to look at next. [`peel_generic_args`] gives the path types
+//! in the generic arguments of a path, and in any other type itself (`[Box<Stmt>; 2]` gives
+//! `Box<Stmt>`).
+//!
+//! A bound on any type takes part: on a path (`Vec<Box<Stmt>>: Tr`), an array, a tuple, a
+//! reference, or a qualified path (`<Wrap<Stmt> as Proj>::Y: Tr`). Only a path type can reach an
+//! `in_module = true` node, so the others reach one through their parts, and the `ty` of an
+//! `in_module = true` node is always a path type.
 //!
 //! An `in_module = false` node that is kept can have the whole header of an `in_module = true` node
 //! (see [`ObligationNode`]), so `in_module`, not the header, says whether a node is an impl.

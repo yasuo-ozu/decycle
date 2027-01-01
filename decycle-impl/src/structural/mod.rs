@@ -56,11 +56,14 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// its trait and self type spelled bare (node types in their arguments too), and its where clause
 /// replaced by the node's where clause and one bound for each node the impl's node has an edge to:
 /// an `in_module = false` node's bound as the graph holds it (its `for<..>` binder too), or an
-/// `in_module = true` node's self type and trait as written. `analyze_items` makes an edge to an
-/// `in_module = true` node only for a bound spelled as its self type and trait; a hand-built graph
-/// should too. The impl's own where clause is not read. A bound on a type parameter that spells a
-/// node's trait by path is copied as written, and the engine reads it as an opt-out; spell such a
-/// bound bare.
+/// `in_module = true` node's self type and trait as written. In each bound the trait and every
+/// node type are spelled bare, wherever the node type is (`[Box<Value<S>>; 2]`). `analyze_items`
+/// makes an edge to an `in_module = true` node only for a bound spelled as its self type and
+/// trait; a hand-built graph should too. The impl's own where clause is not read. A bound on a type
+/// parameter that spells a node's trait by path is copied as written, and the engine reads it as
+/// an opt-out; spell such a bound bare. A bound on a projection that names no node type
+/// (`<Alias as Proj>::Y: Tr`) is no cycle bound to the engine, even when a custom `peel` puts it in
+/// the graph, and the cycle fails with `E0275`.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,

@@ -7,7 +7,7 @@ use quote::ToTokens;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use syn::{parse_quote, Path};
+use syn::{parse_quote, Path, Type};
 
 /// The nodes in order, and the edges by node position.
 fn decompose(g: &Graph) -> (Vec<ObligationNode>, Vec<(usize, usize)>) {
@@ -165,7 +165,7 @@ fn path_key_views_a_path_in_place() {
 /// `peel_generic_args` gives the path types nearest inside the arguments, one level at a time.
 #[test]
 fn peel_generic_args_gives_the_nearest_path_types() {
-    let peel = |p: Path| -> Vec<String> { peel_generic_args(&p).iter().map(tokens).collect() };
+    let peel = |t: Type| -> Vec<String> { peel_generic_args(&t).iter().map(tokens).collect() };
     assert_eq!(
         peel(parse_quote!(Vec<Box<Stmt>>)),
         strings(&["Box < Stmt >"])
@@ -198,6 +198,39 @@ fn peel_generic_args_gives_the_nearest_path_types() {
     );
     assert!(peel(parse_quote!(Stmt)).is_empty());
     assert!(peel(parse_quote!(crate::m::Stmt)).is_empty());
+}
+
+/// For a type that is not a path, `peel_generic_args` searches the type itself, the same way it
+/// searches the arguments of a path.
+#[test]
+fn peel_generic_args_searches_a_type_that_is_not_a_path() {
+    let peel = |t: Type| -> Vec<String> { peel_generic_args(&t).iter().map(tokens).collect() };
+    assert_eq!(
+        peel(parse_quote!([Box<Value<S>>; 2])),
+        strings(&["Box < Value < S > >"])
+    );
+    assert_eq!(
+        peel(parse_quote!((Stmt<S>, Leaf))),
+        strings(&["Stmt < S >", "Leaf"])
+    );
+    assert_eq!(peel(parse_quote!(&Stmt)), strings(&["Stmt"]));
+    assert_eq!(peel(parse_quote!(&'a mut [Stmt])), strings(&["Stmt"]));
+    assert_eq!(peel(parse_quote!(*const (Stmt))), strings(&["Stmt"]));
+    assert_eq!(
+        peel(parse_quote!(dyn Fn(Stmt) -> Leaf)),
+        strings(&["Stmt", "Leaf"])
+    );
+    // A qualified path: the type before `as`, then the arguments of the trait and of the rest.
+    assert_eq!(
+        peel(parse_quote!(<Wrap<Stmt> as Proj>::Y)),
+        strings(&["Wrap < Stmt >"])
+    );
+    assert_eq!(
+        peel(parse_quote!(<X as Tr<Leaf>>::Y<Stmt>)),
+        strings(&["X", "Leaf", "Stmt"])
+    );
+    assert!(peel(parse_quote!(())).is_empty());
+    assert!(peel(parse_quote!(!)).is_empty());
 }
 
 /// Nothing is trimmed: listing `self::Tr` lists `self::Tr` only, and listing `Tr` lists `Tr` only.
@@ -714,6 +747,8 @@ fn a_predicate_is_split_into_in_module_false_node_and_premise() {
     assert_eq!(edges(&g), strings(&["0 -> 1"]));
 }
 
+/// A type that is not a path, a qualified path, `Self`, a type parameter and a projection reach
+/// nothing themselves, and here none of their parts does either: `Stmt` is a type parameter.
 #[test]
 fn bounds_that_reach_no_node_are_premises() {
     let m: syn::ItemMod = parse_quote! {
@@ -728,10 +763,10 @@ fn bounds_that_reach_no_node_are_premises() {
                 Vec<T::Out>: Tr,
                 Stmt: Tr,
                 for<'x> Leaf: for<'y> Tr,
-                (Leaf, u8): Tr,
-                &'a Leaf: Tr,
+                (Stmt, u8): Tr,
+                &'a Stmt: Tr,
                 Leaf: ?Sized,
-                <Leaf as Other>::Out: Tr,
+                <Stmt as Other>::Out: Tr,
                 Leaf: Unlisted,
             {}
             impl Tr for Leaf {}
@@ -750,10 +785,10 @@ fn bounds_that_reach_no_node_are_premises() {
             "Vec < T :: Out > : Tr",
             "Stmt : Tr",
             "for < 'x > Leaf : for < 'y > Tr",
-            "(Leaf , u8) : Tr",
-            "& 'a Leaf : Tr",
+            "(Stmt , u8) : Tr",
+            "& 'a Stmt : Tr",
             "Leaf : ? Sized",
-            "< Leaf as Other > :: Out : Tr",
+            "< Stmt as Other > :: Out : Tr",
             "Leaf : Unlisted",
         ])
     );
@@ -966,6 +1001,230 @@ fn a_nested_self_is_the_impls_type() {
     );
     // `Self: Tr` itself stays a premise.
     assert_eq!(premises(&g, 0), strings(&["Self : Tr"]));
+}
+
+/// A bound on an array reaches through its parts: `[Box<Value<S>>; 2]` reaches nothing itself, but
+/// it is peeled to `Box<Value<S>>`, and that to `Value<S>`. So it is an `in_module = false` node,
+/// not a premise. The part `Value<S>: Parse<A>` is spelled as the header it reaches, so it is
+/// trimmed.
+#[test]
+fn a_bound_on_an_array_reaches_through_its_parts() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<S, A> Parse<A> for Expr<S> where [Box<Value<S>>; 2]: Parse<A> {}
+            impl<S, A> Parse<A> for Value<S> where Expr<S>: Parse<A> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Parse)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr < S > : Parse < A >",
+            "in_module = true Value < S > : Parse < A >",
+            "in_module = false [Box < Value < S > > ; 2] : Parse < A >",
+            "in_module = false Box < Value < S > > : Parse < A >",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "1 -> 0", "2 -> 3", "3 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2, 3]]);
+    assert!(premises(&g, 0).is_empty());
+    let (all, _) = decompose(&g);
+    assert!(matches!(all[0].ty, Type::Path(_)));
+    assert!(matches!(all[2].ty, Type::Array(_)));
+}
+
+/// A bound on a tuple reaches every node its parts reach: `(Stmt<S>, Leaf)` reaches both `Stmt`
+/// and `Leaf`. A part that reaches nothing (`u8`) is no node.
+#[test]
+fn a_bound_on_a_tuple_reaches_through_its_parts() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<S, A> Parse<A> for Expr<S>
+            where
+                (Stmt<S>, Leaf): Parse<A>,
+                (u8, Stmt<S>): Parse<A>,
+            {}
+            impl<S, A> Parse<A> for Stmt<S> where Expr<S>: Parse<A> {}
+            impl<A> Parse<A> for Leaf {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Parse)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr < S > : Parse < A >",
+            "in_module = true Stmt < S > : Parse < A >",
+            "in_module = true Leaf : Parse < A >",
+            "in_module = false (Stmt < S > , Leaf) : Parse < A >",
+            "in_module = false (u8 , Stmt < S >) : Parse < A >",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 3", "0 -> 4", "1 -> 0", "3 -> 1", "3 -> 2", "4 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 3, 4]]);
+    assert!(premises(&g, 0).is_empty());
+}
+
+/// A bound on a reference, or on a slice behind one, reaches through what it points to. A `Self`
+/// inside it stands for the impl's type, as in any bounded type.
+#[test]
+fn a_bound_on_a_reference_reaches_through_its_parts() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<'a> Tr for Expr<'a> where &'a Stmt: Tr, &'a mut [Self]: Tr {}
+            impl Tr for Stmt {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr < 'a > : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = false & 'a Stmt : Tr",
+            "in_module = false & 'a mut [Self] : Tr",
+            "in_module = false Self : Tr",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "0 -> 3", "2 -> 1", "3 -> 4", "4 -> 0"])
+    );
+    assert!(premises(&g, 0).is_empty());
+}
+
+/// A bound on a qualified path reaches through its parts: `<Wrap<Stmt> as Proj>::Y` is peeled to
+/// the type before `as`, `Wrap<Stmt>`, and that to `Stmt`. `Wrap<Stmt>` reaches nothing, but it is
+/// on the way down to `Stmt`, so it is a node.
+#[test]
+fn a_bound_on_a_qualified_path_reaches_through_its_parts() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where <Wrap<Stmt> as Proj>::Y: Tr {}
+            impl Tr for Stmt where Expr: Tr {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = false < Wrap < Stmt > as Proj > :: Y : Tr",
+            "in_module = false Wrap < Stmt > : Tr",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "1 -> 0", "2 -> 3", "3 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2, 3]]);
+}
+
+/// `peel` gets each candidate's type, a qualified path too, so a `peel` that knows what a
+/// projection is can say so: here `<Alias as Proj>::Y` is `Stmt`. With `peel_generic_args` the
+/// bound gives `Alias`, which reaches nothing, so it is a premise.
+#[test]
+fn a_peel_can_give_the_type_a_qualified_path_stands_for() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where <Alias as Proj>::Y: Tr {}
+            impl Tr for Stmt where Expr: Tr {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(premises(&g, 0), strings(&["< Alias as Proj > :: Y : Tr"]));
+    assert_eq!(edges(&g), strings(&["1 -> 0"]));
+
+    let mut calls: Vec<String> = Vec::new();
+    let proj = |ty: &Type| -> Vec<Type> {
+        calls.push(tokens(ty));
+        if tokens(ty) == "< Alias as Proj > :: Y" {
+            vec![parse_quote!(Stmt)]
+        } else {
+            peel_generic_args(ty)
+        }
+    };
+    let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), proj);
+    assert_eq!(calls, strings(&["< Alias as Proj > :: Y", "Stmt", "Expr"]));
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = false < Alias as Proj > :: Y : Tr",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "1 -> 0", "2 -> 1"]));
+    assert!(premises(&g, 0).is_empty());
+}
+
+/// A bound on a type that is not a path, or on a qualified path, is a premise when no part of it
+/// reaches a node: `Leaf` has no impl of `Tr` here.
+#[test]
+fn a_bound_on_a_type_that_is_not_a_path_is_a_premise_when_no_part_reaches() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr
+            where
+                [Leaf; 2]: Tr,
+                (Leaf, u8): Tr,
+                &'static Leaf: Tr,
+                <Leaf as Other>::Out: Tr,
+                [Stmt; 2]: Clone,
+            {}
+            impl Tr for Stmt {}
+            impl Other for Leaf {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        premises(&g, 0),
+        strings(&[
+            "[Leaf ; 2] : Tr",
+            "(Leaf , u8) : Tr",
+            "& 'static Leaf : Tr",
+            "< Leaf as Other > :: Out : Tr",
+            "[Stmt ; 2] : Clone",
+        ])
+    );
+    assert!(edges(&g).is_empty());
+    assert_eq!(nodes(&g).len(), 2);
+}
+
+/// A bound on a type that is not a path can be under `for<..>`: each of its nodes, its parts too,
+/// holds the binder, and none is trimmed. Within one impl, the part `for<'r> Sub<'r>: Tr<A>` of
+/// both bounds is one node.
+#[test]
+fn a_bound_on_a_type_that_is_not_a_path_under_for_reaches() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<A> Tr<A> for List where for<'r> &'r Sub<'r>: Tr<A>, for<'r> (Sub<'r>, u8): Tr<A> {}
+            impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true List : Tr < A >",
+            "in_module = true Sub < 'r > : Tr < A >",
+            "in_module = false for < 'r > & 'r Sub < 'r > : Tr < A >",
+            "in_module = false for < 'r > Sub < 'r > : Tr < A >",
+            "in_module = false for < 'r > (Sub < 'r > , u8) : Tr < A >",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "0 -> 4", "1 -> 0", "2 -> 3", "3 -> 1", "4 -> 3"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2, 3, 4]]);
+    assert!(premises(&g, 0).is_empty());
 }
 
 /// Types and traits are matched by full path, as written: `self::Stmt` is not `Stmt`.
@@ -1181,7 +1440,7 @@ fn a_peel_that_peels_nothing_keeps_only_direct_bounds() {
             impl Tr for Stmt {}
         }
     };
-    let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), |_: &Path| {
+    let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), |_: &Type| {
         Vec::new()
     });
     assert_eq!(
@@ -1202,13 +1461,9 @@ fn a_peel_that_peels_some_wrappers() {
             impl Tr for Stmt {}
         }
     };
-    let only_box = |ty: &Path| {
-        let last = ty.segments.last().unwrap();
-        if last.ident == "Box" {
-            peel_generic_args(ty)
-        } else {
-            Vec::new()
-        }
+    let only_box = |ty: &Type| match ty {
+        Type::Path(tp) if tp.path.segments.last().unwrap().ident == "Box" => peel_generic_args(ty),
+        _ => Vec::new(),
     };
     let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), only_box);
     assert_eq!(
@@ -1236,8 +1491,8 @@ fn the_peel_closure_decides() {
             impl Tr for Stmt {}
         }
     };
-    let alias = |ty: &Path| -> Vec<Path> {
-        if ty.is_ident("Ast") {
+    let alias = |ty: &Type| -> Vec<Type> {
+        if tokens(ty) == "Ast" {
             vec![parse_quote!(Stmt)]
         } else {
             peel_generic_args(ty)
@@ -1270,15 +1525,18 @@ fn peel_is_called_once_per_path_within_an_impl() {
     };
     let mut calls: Vec<String> = Vec::new();
     // `Ring<A>` -> `Ring<B>` -> `Ring<A>`, and `Ring<B>` -> `Stmt`.
-    let ring = |ty: &Path| -> Vec<Path> {
+    let ring = |ty: &Type| -> Vec<Type> {
         calls.push(tokens(ty));
         match tokens(ty).as_str() {
             "Ring < A >" => vec![
                 parse_quote!(Ring<B>),
-                Path {
-                    leading_colon: None,
-                    segments: Default::default(),
-                },
+                Type::Path(syn::TypePath {
+                    qself: None,
+                    path: Path {
+                        leading_colon: None,
+                        segments: Default::default(),
+                    },
+                }),
             ],
             "Ring < B >" => vec![parse_quote!(Ring<A>), parse_quote!(Stmt)],
             _ => Vec::new(),

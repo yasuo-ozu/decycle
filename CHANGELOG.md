@@ -9,10 +9,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 
 - **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
   `api` feature). `analyze_items(items, &traits, peel)` takes impls, a set of trait paths, and a
-  `peel` closure, and returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is
-  re-exported to read it). Its nodes are `ObligationNode`s, each with `in_module` (`true` for an
-  impl of the module, `false` for a bound), `generics`, `ty`, `trait_path` and `binder` (the
-  `for<..>` of the bound a node with `in_module = false` comes from). Its edges carry no data.
+  `peel` closure (`impl FnMut(&syn::Type) -> Vec<syn::Type>`), and returns a `Graph` (a
+  `safegraph::VecGraph`; `analysis::safegraph` is re-exported to read it). Its nodes are
+  `ObligationNode`s, each with `in_module` (`true` for an impl of the module, `false` for a bound),
+  `generics`, `ty` (a `syn::Type`), `trait_path` and `binder` (the `for<..>` of the bound a node
+  with `in_module = false` comes from). Its edges carry no data.
   - A node with `in_module = true` for each impl of a listed trait, one per impl: the impl's header
     as written. The where clause of its `generics` holds only the predicates that are not part of
     the cycle (its premises). Two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>`
@@ -44,24 +45,33 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `process_module_with_graph` writes back on the predicate. None of them is trimmed: trimmed, it
     would be written back without its binder (`E0261`). A bound with a `for<..>` on both the
     predicate and the bound (`E0316` in rustc) is a premise.
-  - `peel` decides the parts: given the path of a type, it returns the paths of the types inside
-    it to look at next. `peel_generic_args` gives the path types in the generic arguments
-    (`Vec<Box<Stmt>>` gives `Box<Stmt>`), so every path type inside a type is looked at. A closure
-    can peel less (only `Box`, say) or name other types. It should return parts of its input: one
-    that keeps returning new, larger paths never ends.
-  - A part reaches an `in_module = true` node when its path equals the node's type, the traits are
-    equal, and the two headers match: one side's generic parameters can be given arguments that make
-    it the other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above. A `Self` inside a bound
-    (`Box<Self>: Tr`) stands for the impl's own type.
+  - `peel` decides the parts: given a type, it returns the types inside it to look at next.
+    `peel_generic_args(&syn::Type) -> Vec<syn::Type>` gives the path types in the generic arguments
+    of a path (`Vec<Box<Stmt>>` gives `Box<Stmt>`), and in any other type itself
+    (`[Box<Value<S>>; 2]` gives `Box<Value<S>>`, `(Stmt<S>, Leaf)` gives `Stmt<S>` and `Leaf`,
+    `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`), so every path type inside a type is looked at. A
+    closure can peel less (only `Box`, say) or name other types. It should return parts of its
+    input: one that keeps returning new, larger types never ends.
+  - A part reaches an `in_module = true` node when it is a path type, its path equals the node's
+    type, the traits are equal, and the two headers match: one side's generic parameters can be
+    given arguments that make it the other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above.
+    A `Self` inside a bound (`Box<Self>: Tr`) stands for the impl's own type.
+  - A bound on any type takes part, not only one on a path: on an array
+    (`[Box<Value<S>>; 2]: Parse<A>`), a tuple (`(Stmt<S>, Leaf): Parse<A>`), a reference
+    (`&Stmt: Tr`) or a qualified path (`<Wrap<Stmt> as Proj>::Y: Tr`). Such a type reaches no
+    `in_module = true` node itself, but it is peeled, and when a part reaches one, the bound is an
+    `in_module = false` node, not a premise. So a cycle through such a bound, with the trait spelled
+    by path as a derive writes it, no longer overflows (`E0275`). A custom `peel` gets these types
+    too: one that knows that `<Alias as Proj>::Y` is `Stmt` can give `Stmt`.
 
   Paths are compared as `PathKey`s: by segment names, without generic arguments. No prefix is
   trimmed, so `self::Stmt` and `Stmt` are two different types. `PathKey` is `#[repr(transparent)]`
   over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`. Spelling decides nothing else,
   so `crate::other::Stmt` is not `Stmt`, and a type that implements two listed traits has two
-  `in_module = true` nodes: a cycle needs the same pairs to come back. Bounds on `Self` itself, on a
-  type parameter or on a projection (`T::Out`), or on a type that is not a path (`(A, Stmt): Tr`)
-  are always premises, and an impl for one of its own type parameters (`impl<T> Tr for T`) is no
-  node.
+  `in_module = true` nodes: a cycle needs the same pairs to come back. `Self` itself, a type
+  parameter and a projection (`T::Out`) reach no node, though their parts are peeled. An impl for
+  one of its own type parameters (`impl<T> Tr for T`) or for a type that is not a path
+  (`impl Tr for &T`) is no node, so the `ty` of an `in_module = true` node is always a path type.
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
   every trait by its full path. The impl of each `in_module = true` node, found by its whole header
@@ -70,16 +80,21 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   each node the impl's node has an edge to: an `in_module = false` node's bound as written, or an
   `in_module = true` node's self type and trait as written (`analyze_items` makes such an edge only
   for a bound spelled as them, and a hand-built graph should too). Each bound has the trait and node
-  types spelled bare; nothing is put in or taken out. Only nodes with `in_module = true` are matched
-  to impls, since an `in_module = false` node can have the same header. The impl's own where clause
-  is not read. Then the plain engine runs. Limits: a node's type must be nameable in the module by
-  its last segment (two node types with one last segment are a compile error), and a node's trait
-  must be routed there by its last segment (`#[decycle] trait` or `#[decycle] use`; otherwise this
-  is a compile error that says so; two node traits with one last segment are a compile error too).
-  Premises are copied as written. A bound on a type parameter is copied as written too, so one that
-  spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an
-  opt-out, and the ranked engine fails with `E0275`; spell such a bound bare (`T: Tr`). A malformed
-  hand-built graph (a node with an empty type or trait, two `in_module = true` nodes with one
+  types spelled bare, wherever they are in it (`[Box<crate::m::Value<S>>; 2]` is written
+  `[Box<Value<S>>; 2]`); nothing is put in or taken out. Only nodes with `in_module = true` are
+  matched to impls, since an `in_module = false` node can have the same header. The impl's own where
+  clause is not read. Then the plain engine runs. Limits: a node's type must be nameable in the
+  module by its last segment (two node types with one last segment are a compile error), and a
+  node's trait must be routed there by its last segment (`#[decycle] trait` or `#[decycle] use`;
+  otherwise this is a compile error that says so; two node traits with one last segment are a
+  compile error too). Premises are copied as written. A bound on a type parameter is copied as
+  written too, so one that spells a node's trait by path
+  (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked engine
+  fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the node
+  types a bound names, so a bound on a projection that names none (`<Alias as Proj>::Y: Tr`, with
+  `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph (`E0275`);
+  `<Wrap<Stmt> as Proj>::Y: Tr` works. A malformed hand-built graph (a node with an empty type or
+  trait, an `in_module = true` node whose type is not a path, two `in_module = true` nodes with one
   header) is a compile error. There is no `module = path` form.
 
 ## [0.9.1] — 2026-12-27

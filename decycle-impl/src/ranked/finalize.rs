@@ -48,6 +48,8 @@ struct TraitReplacer {
     rank_type: Type,
     /// Set by `keep_premise_calls`.
     premises: Option<Premises>,
+    /// Whether the visitor is inside a method body.
+    in_body: bool,
 }
 
 /// What `TraitReplacer` needs to tell a qualified path on a premise from one on an edge: the heads
@@ -55,6 +57,70 @@ struct TraitReplacer {
 struct Premises {
     heads: HashSet<Ident>,
     params: HashSet<Ident>,
+    /// By trait: the items a body reaches through the public trait on a member (`public_items`).
+    public: HashMap<Ident, HashSet<Ident>>,
+}
+
+/// The items of `trait_` that a body reaches through the public trait when it names them on a
+/// cycle member by a qualified path: each associated type, and each method whose signature names
+/// one (`fn run(a: &A) -> Result<Self, Self::Error>`).
+///
+/// Through the ranked twin, such an associated type is opaque in a body. The member's bound is
+/// rank-lowered to `Stmt<S>: TrRanked<Rank, A>`, and at a generic `Rank` rustc cannot normalize
+/// `<Stmt<S> as TrRanked<Rank, A>>::Error`: it knows only the trait's bounds on it. Through the
+/// public trait it is the member's own type, as when the body names the trait by its path
+/// (`<Stmt<S> as crate::Tr<A>>::run`). The public impl enters the rank chain from the top, so the
+/// call needs nothing the impl does not state already: its premises reach the callee's along the
+/// bound. A method whose signature names no associated type stays on the ranked twin.
+fn public_items(trait_: &ItemTrait) -> HashSet<Ident> {
+    let assoc: HashSet<Ident> = trait_
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TraitItem::Type(t) => Some(t.ident.clone()),
+            _ => None,
+        })
+        .collect();
+    struct Names<'a> {
+        assoc: &'a HashSet<Ident>,
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Names<'_> {
+        fn visit_type_path(&mut self, tp: &'ast TypePath) {
+            let is_self = |ty: &Type| {
+                matches!(
+                    crate::names::strip_parens(ty),
+                    Type::Path(p) if p.qself.is_none() && p.path.is_ident("Self")
+                )
+            };
+            // `Self::Error`, or `<Self as Tr>::Error`.
+            let item = match &tp.qself {
+                None if tp.path.leading_colon.is_none()
+                    && tp.path.segments.len() > 1
+                    && tp.path.segments[0].ident == "Self" =>
+                {
+                    tp.path.segments.get(1)
+                }
+                Some(q) if is_self(&q.ty) => tp.path.segments.get(q.position),
+                _ => None,
+            };
+            self.found |= item.is_some_and(|seg| self.assoc.contains(&seg.ident));
+            syn::visit::visit_type_path(self, tp);
+        }
+    }
+    let names_assoc = |sig: &Signature| {
+        let mut v = Names {
+            assoc: &assoc,
+            found: false,
+        };
+        syn::visit::Visit::visit_signature(&mut v, sig);
+        v.found
+    };
+    trait_fns(trait_)
+        .filter(|tf| names_assoc(&tf.sig))
+        .map(|tf| tf.sig.ident.clone())
+        .chain(assoc.iter().cloned())
+        .collect()
 }
 
 impl TraitReplacer {
@@ -71,6 +137,7 @@ impl TraitReplacer {
             table,
             rank_type,
             premises: None,
+            in_body: false,
         }
     }
 
@@ -79,6 +146,12 @@ impl TraitReplacer {
     /// as `requalify_foreign_premises` leaves the premise `Leaf: Tr<A>`. The self type is read by
     /// `ranked_target`, the test that tells the bounds apart. Its ranked twin has no impl for a
     /// type outside the cycle (E0277).
+    ///
+    /// In a method body, a qualified path to an associated type on a cycle member, or to a method
+    /// whose signature names one (`public_items`), is left on the original trait too:
+    /// `<Stmt<S> as Tr<A>>::run(a, d)?` then sees `Stmt`'s own `Error`. The member must be named by
+    /// its head or be `Self`. A type parameter has only its rank-lowered bound in the impl, and a
+    /// wrapper no head names may have no public impl that the impl can prove.
     ///
     /// A type parameter of any item inside `impl_` counts as the impl's, so a method's `T` in
     /// `<T as Tr>::run` stays ranked, as its bound `T: Tr` is.
@@ -95,8 +168,31 @@ impl TraitReplacer {
         self.premises = Some(Premises {
             heads: cycle_self_heads(table),
             params: params.0,
+            public: table
+                .iter()
+                .map(|(ident, (trait_, _, _))| (ident.clone(), public_items(trait_)))
+                .collect(),
         });
         self
+    }
+
+    /// Whether the qualified path `<ty as trait_ident<..>>::item`, in a method body, reaches the
+    /// public trait (see `keep_premise_calls`).
+    fn reaches_public(&self, ty: &Type, trait_ident: &Ident, item: Option<&PathSegment>) -> bool {
+        let Some(premises) = self.premises.as_ref().filter(|_| self.in_body) else {
+            return false;
+        };
+        let Some(item) = item else {
+            return false;
+        };
+        premises
+            .public
+            .get(trait_ident)
+            .is_some_and(|items| items.contains(&item.ident))
+            && matches!(
+                ranked_target(ty, &premises.heads, &premises.params),
+                Some(Target::Member | Target::SelfType)
+            )
     }
 
     /// Whether `ty`, the self type of a qualified path, is a premise target (see
@@ -181,7 +277,8 @@ impl TraitReplacer {
     /// The same for qualified paths such as `<_ as Trait>::method` or `<T as Trait>::Assoc`,
     /// where the trait is the first segment (optionally after `self`).
     ///
-    /// With `keep_premise_calls`, a path whose self type is a premise target is respelled
+    /// With `keep_premise_calls`, a path whose self type is a premise target, or that a body
+    /// reaches through the public trait (`reaches_public`), is respelled
     /// `<Leaf as super::Trait>::method` instead. It returns `false` then, so the caller still
     /// visits the self type and the arguments.
     fn try_replace_qself_path(&self, qself: &mut Option<QSelf>, path: &mut Path) -> bool {
@@ -203,7 +300,10 @@ impl TraitReplacer {
         let Some(mut new_path) = self.ranked(&path.segments[offset]) else {
             return false;
         };
-        if self.is_premise_target(&qs.ty) {
+        let trait_seg = &path.segments[offset];
+        if self.is_premise_target(&qs.ty)
+            || self.reaches_public(&qs.ty, &trait_seg.ident, path.segments.get(qs.position))
+        {
             // `<Leaf as self::Tr>::run` -> `<Leaf as super::Tr>::run`: the public trait, seen
             // from `shadowing_module`.
             let span = path.segments[offset].ident.span();
@@ -255,6 +355,19 @@ impl syn::visit_mut::VisitMut for TraitReplacer {
         if !self.try_replace_qself_path(&mut type_path.qself, &mut type_path.path) {
             syn::visit_mut::visit_type_path_mut(self, type_path);
         }
+    }
+
+    /// Visits the body with `in_body` set, and the rest of the method without it. A signature must
+    /// match the ranked trait's, so it stays ranked.
+    fn visit_impl_item_fn_mut(&mut self, f: &mut ImplItemFn) {
+        for attr in &mut f.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        self.visit_visibility_mut(&mut f.vis);
+        self.visit_signature_mut(&mut f.sig);
+        let outer = std::mem::replace(&mut self.in_body, true);
+        self.visit_block_mut(&mut f.block);
+        self.in_body = outer;
     }
 
     /// Leaves an input-position `impl Trait` untouched. It becomes a method generic that

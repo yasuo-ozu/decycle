@@ -180,6 +180,23 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   may be on `Self`, and an error it leads to points at the call and asks for its qualified path. One
   call of the cycle's methods either calls `Self` or goes down a bound, never both. Cycles whose
   frames all register what they call emit the same code as before.
+- **Ranked: a body sees another member's associated types through a qualified path.** Take
+  `trait Tr<A> { type Error: Into<String>; fn run(a: &A, d: u32) -> Result<Self, Self::Error>; }`
+  and `impl<A, S> Tr<A> for Expr<S> where Stmt<S>: Tr<A>`, whose `Error` is the same type as
+  `Stmt`'s. The body's `<Stmt<S> as Tr<A>>::run(a, d - 1)?` failed with `E0277` ("`?` couldn't
+  convert the error"). The call went to the ranked twin, where `Stmt`'s `Error` is opaque: rustc
+  knows only the trait's bound on it. Calling through the trait's path
+  (`<Stmt<S> as crate::Tr<A>>::run`) was the workaround. Now, in a body, a qualified path on a
+  member or `Self` goes to the public trait when it names an associated type
+  (`<Stmt<S> as Tr<A>>::Error`) or a method whose signature names one, also across traits. There
+  the type is the member's own. Such a call enters the cycle again from the top, so it never
+  reaches the floor. Any other call still goes down the rank chain. As on the structural engine, a
+  conversion that rustc inferred from the trait's bound on the opaque type (`.map_err(Into::into)?`)
+  may now need its target named (`.map_err(String::from)?`), since the member's own `String` has
+  many `Into` targets (`E0283`). A method call
+  (`Stmt(..).run(a, d)`) and a call through the type (`Stmt::<S>::run(a, d)`) also still go to the
+  ranked twin: decycle cannot tell from the syntax which trait they call. Write the qualified path
+  there.
 
 ## [0.9.2] — 2027-01-02
 

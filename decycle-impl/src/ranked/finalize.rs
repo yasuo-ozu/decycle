@@ -805,8 +805,9 @@ fn emit_impl_items_delegate(
     impl_: &ItemImpl,
     trait_: &ItemTrait,
     path: TokenStream,
-    // `Some` for a bare-param impl's final delegating impl: prepend its own `Self: T`
-    // registrations to each method body.
+    // `Some` for the final delegating impl of a bare-param impl, or of an impl whose ranked
+    // frames cannot register their own `Self: T` (rule 1): prepend those registrations to each
+    // method body.
     bareparam: Option<(&ItemTrait, &Path)>,
 ) -> TokenStream {
     let mut output = TokenStream::new();
@@ -839,13 +840,14 @@ fn emit_impl_items_delegate(
                 // because closing a scope rolls back only displaced keys, not new ones.
                 let prologue = match bareparam {
                     Some((trait_, decycle)) => {
-                        // The bare-param impl's own `Self: T` re-entry registrations. Rule 1
-                        // skips them, because the rank-rewritten inductive frame cannot prove
-                        // `Wrap<T>: Ca`. Here, outside `shadowing_module`, `Self: Ca` is assumed
-                        // and the user's real `T: Cb` is in scope. With `T = Concrete`, the key
-                        // `Mk_Ca<Wrap<Concrete>>` equals the wrapper floor's lookup key, so the
-                        // floor and every later re-entry are covered. The fingerprint matches
-                        // the floor's by construction.
+                        // The impl's own `Self: T` re-entry registrations. Rule 1 skips them
+                        // for a bare-param impl, because the rank-rewritten inductive frame
+                        // cannot prove `Wrap<T>: Ca`, and for an impl that does not state a side
+                        // bound its chain needs. Here, outside `shadowing_module`, `Self: Ca` is
+                        // assumed (and a bare-param impl's real `T: Cb` is in scope). With
+                        // `T = Concrete`, the key `Mk_Ca<Wrap<Concrete>>` equals the floor's
+                        // lookup key, so the floor and every later re-entry are covered. The
+                        // fingerprint matches the floor's by construction.
                         let rt = quote!(#{name!("shadowing_module")}::#{name!("ranked_traits")});
                         let regs = build_self_registrations(trait_, impl_, &sig, &rt, decycle);
                         let scope_guard = name!("__dcl_reentry_scope");
@@ -1551,9 +1553,9 @@ fn impl_has_bare_param_cyclic_bound(impl_: &ItemImpl, replacing_table: &Table) -
 // `T: Default`. So a registration is safe only when every non-cyclic bound reachable through
 // the impl's cyclic-bound graph is among the registering impl's own bounds. The check is
 // syntactic and fails closed: the caller then skips the registration, rather than emit one that
-// does not compile. Another frame may register the same fn; where no frame on some descent
-// does, `coverage` reports the bound at compile time, since a run past the floor through it
-// would panic.
+// does not compile. Another frame may register the same fn. `coverage` adds the registrations
+// that frames further up can make, and where no frame on some descent does, it reports the bound
+// at compile time, since a run past the floor through it would panic.
 // ---------------------------------------------------------------------------------------------
 
 /// Rewrites projection targets to concrete types per the caller's `also_rank` normalize rules,
@@ -1778,8 +1780,10 @@ enum Reach {
     /// The walk closed, and the registering impl does not state these, in its own terms.
     Missing(Vec<TokenStream>),
     /// The walk could not be finished syntactically: no matching impl, or an impl type parameter
-    /// left unresolved.
-    Unknown,
+    /// left unresolved. With the obligation no impl matches for every value of the registering
+    /// impl's parameters, in the registering impl's terms (`B: Tr<V>` beside
+    /// `impl<T> Tr<(T, u8)> for B`).
+    Unknown(Option<Box<(Ident, Type, Vec<GenericArgument>)>>),
 }
 
 /// Whether every non-cyclic bound reachable through `target_ty: target_trait`'s cyclic-bound
@@ -1859,7 +1863,7 @@ fn reachable_side_bounds(
             );
         }
         let Some((_, _, impls)) = replacing_table.get(&trait_ident) else {
-            return Reach::Unknown;
+            return Reach::Unknown(None);
         };
         let mut matched_any = false;
         for cand in impls {
@@ -1878,7 +1882,7 @@ fn reachable_side_bounds(
                 .iter()
                 .any(|v| !subst.contains_key(&v.to_string()))
             {
-                return Reach::Unknown;
+                return Reach::Unknown(None);
             }
             matched_any = true;
             needed.extend(side_bounds(
@@ -1897,7 +1901,7 @@ fn reachable_side_bounds(
             }
         }
         if !matched_any {
-            return Reach::Unknown;
+            return Reach::Unknown(Some(Box::new((trait_ident, ty, targs))));
         }
     }
     let mut reported: HashSet<String> = HashSet::new();
@@ -2451,18 +2455,25 @@ fn rule2_targets(
 /// Also returns the fresh HRTB binder lifetimes the surviving targets need. The caller declares
 /// them on the register-once fn (E0261 otherwise). Each once: the types of a chain planned under
 /// `for<..>` share their bound's binder.
+///
+/// `extra` holds what `coverage` adds: the types further down the cycle this frame can register
+/// and some frame reaches unregistered otherwise.
 fn build_shared_registrations(
     impl_: &ItemImpl,
     replacing_table: &Table,
     decycle: &Path,
     settled: &wrapper::Settled,
+    extra: &[CyclicBound],
 ) -> (TokenStream, Vec<GenericParam>) {
     let rt = quote!(#{name!("ranked_traits")});
     let mut out = TokenStream::new();
     let mut binders: Vec<GenericParam> = Vec::new();
     // Each target is past its gate. A skipped bound does not declare its binder, so the fn gets
     // no stray param.
-    for cb in rule2_targets(impl_, replacing_table, settled) {
+    for cb in rule2_targets(impl_, replacing_table, settled)
+        .into_iter()
+        .chain(extra.iter().cloned())
+    {
         let Some((sibling_trait, _, _)) = replacing_table.get(&cb.trait_ident) else {
             continue;
         };
@@ -2511,13 +2522,17 @@ fn build_cross_edge_generic_registrations(
     current_sig: &Signature,
     decycle: &Path,
     settled: &wrapper::Settled,
+    extra: &[CyclicBound],
 ) -> TokenStream {
     let mut out = TokenStream::new();
     if !method_is_generic(current_sig) {
         return out; // nothing in scope names a callee's method generics
     }
     let rt = quote!(#{name!("ranked_traits")});
-    for cb in rule2_targets(impl_, replacing_table, settled) {
+    for cb in rule2_targets(impl_, replacing_table, settled)
+        .into_iter()
+        .chain(extra.iter().cloned())
+    {
         let Some((sibling_trait, _, _)) = replacing_table.get(&cb.trait_ident) else {
             continue;
         };
@@ -3360,16 +3375,19 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         }
     });
 
-    // Report each call through which a run past the floor would find no re-entry fn. Without
-    // `support_infinite_cycle` the floor panics by design.
-    if args.support_infinite_cycle {
-        coverage::check(
+    // Decide what each frame registers besides its own rules, and report each call through which
+    // a run past the floor would still find no re-entry fn. Without `support_infinite_cycle` the
+    // floor panics by design.
+    let coverage = if args.support_infinite_cycle {
+        coverage::analyze(
             &in_declaration_order(&traits, &replacing_table),
             &replacing_table,
             &settled,
             args.recurse_level,
-        );
-    }
+        )
+    } else {
+        coverage::Coverage::default()
+    };
 
     let initial_rank = initial_rank(args.recurse_level);
     // What the floor's methods do; its decoy twin's are `LeafBody::Decoy` either way.
@@ -3553,12 +3571,14 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                         let mut register_once_item = TokenStream::new();
                         if args.support_infinite_cycle {
                             let rule1_ok = rule1_registration_ok(trait_, impl_, &replacing_table);
+                            let extra = coverage.extra(&trait_.ident, impl_ix);
                             let (shared_regs, binder_lts) =
                                 build_shared_registrations(
                                     impl_,
                                     &replacing_table,
                                     &decycle_path,
                                     &settled,
+                                    extra,
                                 );
                             let register_once_fn =
                                 name!("__dcl_register_once_{}_{}", &trait_.ident, impl_ix);
@@ -3634,6 +3654,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                                             sig,
                                             &decycle_path,
                                             &settled,
+                                            extra,
                                         );
                                     // Open a registration scope first and hold it for the rest
                                     // of the body. Everything registered below is rolled back
@@ -3675,14 +3696,16 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
         // Final impls: implement original traits by delegating to ranked traits.
         // These are outside shadowing_module so original trait names are visible.
         #(for (trait_, rank_loc, impls) in in_order.iter().copied()) {
-            #(for impl_ in impls) {
+            #(for (impl_ix, impl_) in impls.iter().enumerate()) {
                 // Keep a bare-param cyclic bound (`impl<T: Cb>`) on the final header. The real
                 // `T: Cb` lets the bare-param registrations name `Self: Ca` where it holds.
                 #(let g = remove_cyclic_bounds(&impl_.generics, &replacing_table, true)) {
-                    // The bare-param prologue, only with `support_infinite_cycle` and only for
-                    // an impl that has a bare-param cyclic bound.
+                    // The `Self: T` prologue, only with `support_infinite_cycle`: for an impl
+                    // that has a bare-param cyclic bound, and for one whose ranked frames cannot
+                    // register their own re-entry fn (`coverage`).
                     #(let bareparam = (args.support_infinite_cycle
-                        && impl_has_bare_param_cyclic_bound(impl_, &replacing_table))
+                        && (impl_has_bare_param_cyclic_bound(impl_, &replacing_table)
+                            || coverage.registers_on_entry(&trait_.ident, impl_ix)))
                         .then_some((trait_, &decycle_path))) {
                     #(for attr in &impl_.attrs) { #attr }
                     // This impl only delegates, so a `mut` or binding on a forwarded param is

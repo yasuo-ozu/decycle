@@ -351,7 +351,10 @@ message, which does not affect other cycles or threads:
 - a **generic method** reached from a **non-generic** caller, when no frame of that instantiation
   ran on this thread before the floor. The type argument is chosen inside the caller's body, so no
   frame can name it ("re-entry fn not registered"). A caller with the same generics works;
-- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`).
+- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`), called
+  at a type that no bound in the module names (`Wrap<Wrap<Leaf>>`). A wrapper that a bound names,
+  such as `Wrap<Leaf>: Ca` or `(B, Leaf): Loop`, is registered by the frame of that bound, with
+  each type below it.
 
 In the last case, the cycle still has no depth limit through its other impls.
 
@@ -359,9 +362,15 @@ In the last case, the cycle still has no depth limit through its other impls.
 bounds reach, which it can only if its own impl states that impl's side bounds. decycle copies them
 over along the bounds, with the parameters renamed, `for<..>` bounds and bounds on `Self` included.
 It cannot copy a trait bound that names a lifetime or a const parameter of the other impl, a
-projection (`T::Out`), or an opt-out bound by path. Then that registration is left out. If a run
-past the floor could reach the impl before any frame registered its fn, decycle reports an error at
-the bound instead of a panic at run time, with the side bound to add:
+projection (`T::Out`), or an opt-out bound by path. A frame also cannot register an impl that
+covers the bound only at some types: with `impl<T> Tr<(T, u8)> for B`, `B: Tr<V>` holds only when
+`V` is a pair. Then that registration is left out, and another frame registers the fn where it can:
+one further up the cycle, at the types the descent reaches there, or, for an impl's own fn, its
+public impl when a call enters the cycle there. decycle follows each descent from a public entry at
+`recurse_level`: through the bounds, calls on `Self`, supertrait methods called on another member,
+and the wrappers the module implements. If a run past the floor could reach an impl before any frame
+registered its fn, decycle reports an error at the bound instead of a panic at run time, with the
+side bound to add:
 
 ```text
 error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not
@@ -370,6 +379,13 @@ error: decycle: past the floor, a call here finds no re-entry fn and panics: thi
          = help: add `crate::m::Leaf: Loop` to this impl's `where` clause, or set
            `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)
 ```
+
+A note names the impl at which such a run enters the cycle, and, where there is one, the
+`recurse_level` from which a frame that registers the fn always comes first. decycle reads a call
+on `Self` from the body: a call whose receiver or qualified type is plainly another member
+(`B.step(n)`, `A(x).f()`, `<B as Tr>::f(b)`) is not one, and a body with a single call of the
+cycle's methods either calls `Self` or goes down a bound, never both. Any other call of the trait's
+methods may be a call on `Self`, also through a macro whose expansion decycle cannot see.
 
 **At the floor (`support_infinite_cycle = false`).** Nothing is emitted for run time; this is the
 zero-cost mode. A call that recurses deeper than `recurse_level` panics with "decycle: cycle limit

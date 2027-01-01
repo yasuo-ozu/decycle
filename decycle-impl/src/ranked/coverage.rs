@@ -1,170 +1,1450 @@
-//! Reject a cycle whose run past the floor would find no re-entry fn.
+//! Make sure that a run past the floor finds its re-entry fn, or reject the cycle at compile time.
 //!
 //! A frame registers a re-entry fn only where the registration compiles: the registering impl must
-//! state every side bound the registered impl reaches (`reachable_side_bounds`). Where it does
-//! not, the registration is left out. That alone is harmless: another frame on the way down may
-//! register the same impl. But the floor of `X`, entered from a frame of `Y` one rank above it,
-//! finds only what frames registered before it. If some descent through the module's cyclic bounds
-//! reaches that frame of `Y` with no frame on the way registering `X`, then that run panics when it
-//! is the first on its thread to get there ("re-entry fn not registered"). This pass finds each
-//! such bound and reports it at compile time instead, with what the registering impl is missing.
+//! state every side bound the registered impl reaches, and an impl must match the registered type
+//! for every value of the registering impl's parameters (`reachable_side_bounds`). Where it cannot,
+//! the registration is left out. That alone is harmless: another frame on the way down may register
+//! the same fn, at the same instantiation. But the floor, entered from a frame one rank above it,
+//! finds only what frames registered before it. If some descent from a public entry at
+//! `recurse_level` reaches the floor with no frame on the way registering the key it looks up, that
+//! run panics when it is the first on its thread to get there ("re-entry fn not registered").
 //!
-//! The descent is read from the bounds the impls state, one rank per bound, from a public entry at
-//! `recurse_level`. A call to a supertrait's method on `Self` stays at the frame's rank. A call no
-//! stated bound shows (a call on `Self` that the rank-lowered `Self` bound carries, or through a
-//! wrapper the module implements) is not followed. A bound that no descent of that length reaches
-//! with the registration missing, or one whose target is an impl with a bare-param cyclic bound
-//! (which registers itself on entry), is not reported.
+//! `analyze` follows every such descent, and does two things with it:
+//!
+//! * It adds registrations (`Coverage`). A frame registers the types further down the cycle that
+//!   some frame reaches unregistered, where it can (`extra`). And the final impl of an impl whose
+//!   ranked frames cannot register their own `Self: T` registers it on entry.
+//! * It reports each call through which some descent still finds no re-entry fn, with what the
+//!   frame making the call is missing.
+//!
+//! What a frame calls one rank down:
+//!
+//! * each cyclic `where`-bound, and the supertraits of its trait on the same type when the body
+//!   may call their methods;
+//! * through a bound on a type whose impl has a bare-param cyclic bound (a wrapper), each type that
+//!   impl's bounds reach, one rank further down per bound, as `wrapper::Planner` plans the chain;
+//! * its own `Self`, through the rank-lowered `Self` bound, and `Self`'s ranked supertraits, when
+//!   its body may call them (`SelfCalls`).
+//!
+//! A descent is read backwards from the frame that reaches the floor, with the types unified both
+//! ways: a caller's bound may name the callee more generally than its impl's header does, or less.
+//! The key each frame registers is compared with the floor's at the instantiation the descent
+//! fixes. So a frame that registers the same impl at another instantiation does not count.
+//!
+//! Not followed: a call through a bare-param bound from a public entry at an instantiation no
+//! module bound names (`impl<T: Cb> Ca for Wrap<T>` entered as `Wrap<Wrap<Leaf>>`), and the
+//! method-level shapes. These are the documented limits of the registry (a closure, a generic
+//! method reached from a non-generic caller, a bare-param impl).
 
 use super::*;
+use std::collections::BTreeMap;
 
-/// One impl of the table, by trait and position.
-type Node = usize;
+/// What `analyze` adds to the registrations the finalize pass emits.
+#[derive(Default)]
+pub(super) struct Coverage {
+    /// By `(trait, index among its trait's impls)`: what the impl's frames register besides rule 2.
+    extra: HashMap<(String, usize), Vec<CyclicBound>>,
+    /// The impls whose final delegating impl registers their own `Self: T` on entry, because their
+    /// ranked frames cannot (rule 1's gate fails).
+    entry: HashSet<(String, usize)>,
+}
 
-/// Report every cyclic bound through which a run past the floor finds no re-entry fn. Only with
-/// `support_infinite_cycle`: without it, the floor panics by design.
-pub(super) fn check(
+impl Coverage {
+    /// What the frames of the `ix`-th impl of `trait_` register besides rule 2.
+    pub(super) fn extra(&self, trait_: &Ident, ix: usize) -> &[CyclicBound] {
+        self.extra
+            .get(&(trait_.to_string(), ix))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the final impl of the `ix`-th impl of `trait_` registers its own `Self: T`.
+    pub(super) fn registers_on_entry(&self, trait_: &Ident, ix: usize) -> bool {
+        self.entry.contains(&(trait_.to_string(), ix))
+    }
+}
+
+/// A chain through wrappers deeper than this is not followed further. Real chains need a few.
+const CHAIN_CAP: usize = 256;
+
+/// A descent search that visits more states than this gives up, and the call is reported.
+const STATES_CAP: usize = 100_000;
+
+/// How many levels above `recurse_level` an error looks for one at which the call is safe.
+const HINT_LEVELS: usize = 8;
+
+/// Decide the registrations `Coverage` adds, and report every call through which a run past the
+/// floor finds no re-entry fn. Only with `support_infinite_cycle`: without it, the floor panics by
+/// design.
+pub(super) fn analyze(
     in_order: &[&(ItemTrait, usize, Vec<ItemImpl>)],
-    replacing_table: &Table,
+    table: &Table,
     settled: &wrapper::Settled,
     recurse_level: usize,
-) {
-    let nodes: Vec<(&ItemTrait, &ItemImpl)> = in_order
+) -> Coverage {
+    let heads = cycle_self_heads(table);
+    let mut nodes: Vec<Node> = in_order
         .iter()
-        .flat_map(|(trait_, _, impls)| impls.iter().map(move |im| (trait_, im)))
+        .flat_map(|(trait_, _, impls)| {
+            impls
+                .iter()
+                .enumerate()
+                .map(move |(index, im)| (trait_, index, im))
+        })
+        .map(|(trait_, index, im)| {
+            Node::new(trait_, index, im, table, settled, &heads, recurse_level)
+        })
         .collect();
-    let index: HashMap<(String, usize), Node> = in_order
-        .iter()
-        .flat_map(|(trait_, _, impls)| (0..impls.len()).map(move |k| (trait_.ident.to_string(), k)))
-        .enumerate()
-        .map(|(n, key)| (key, n))
-        .collect();
-    // The impls of `tr` whose header matches `ty: tr<targs>`, as the registration check matches.
-    let resolve = |tr: &Ident, ty: &Type, targs: &[GenericArgument]| -> Vec<Node> {
-        let Some((_, _, impls)) = replacing_table.get(tr) else {
-            return Vec::new();
-        };
-        impls
-            .iter()
-            .enumerate()
-            .filter(|(_, cand)| {
-                crate::unify::unify_obligation(
-                    &crate::names::type_param_idents(&cand.generics),
-                    &cand.self_ty,
-                    &impl_trait_args(cand),
-                    ty,
-                    targs,
-                )
-                .is_some()
-            })
-            .filter_map(|(k, _)| index.get(&(tr.to_string(), k)).copied())
-            .collect()
-    };
-    let heads = cycle_self_heads(replacing_table);
+    let mut coverage = Coverage::default();
+    for node in &mut nodes {
+        if !node.bare && !node.rule1 {
+            // Its final impl registers its own `Self: T` on entry (the bare-param prologue).
+            coverage.entry.insert(node.key());
+            node.entry_regs.push(node.header.clone());
+        }
+    }
+    let callers = callers(&nodes);
 
-    // What each frame calls one rank down (`bounds`) and at its own rank (`supers`), and what it
-    // registers.
-    let mut bounds: Vec<Vec<(CyclicBound, Vec<Node>)>> = Vec::with_capacity(nodes.len());
-    let mut supers: Vec<Vec<Node>> = Vec::with_capacity(nodes.len());
-    let mut registers: Vec<HashSet<Node>> = Vec::with_capacity(nodes.len());
-    for (n, (trait_, im)) in nodes.iter().enumerate() {
-        let mut out = Vec::new();
-        let params = crate::names::type_param_idents(&im.generics);
-        for cb in cyclic_where_bounds(im, replacing_table) {
-            if ranked_target(&cb.target, &heads, &params) == Some(Target::Wrapper) {
-                continue; // a wrapper the module implements: its own plan registers the chain
-            }
-            let to = resolve(&cb.trait_ident, &cb.target, &cb.targs);
-            out.push((cb, to));
+    // The calls whose floor key the calling frame does not register itself.
+    let open: Vec<(usize, usize)> = nodes
+        .iter()
+        .enumerate()
+        .flat_map(|(y, node)| (0..node.calls.len()).map(move |c| (y, c)))
+        .filter(|&(y, c)| {
+            let (node, call) = (&nodes[y], &nodes[y].calls[c]);
+            call.dist <= recurse_level
+                && nodes
+                    .iter()
+                    .any(|x| may_unify(&call.key, node.nvars, &x.header, x.nvars))
+                && !node.regs.contains(&call.key)
+                && !(call.dist == recurse_level && node.entry_regs.contains(&call.key))
+        })
+        .collect();
+
+    // Those that some descent reaches with no frame registering their key. Let each frame
+    // register what they need further down the cycle, where it can.
+    let open: Vec<(usize, usize)> = open
+        .into_iter()
+        .filter(|&(y, c)| {
+            matches!(
+                search(&nodes, &callers, y, c, recurse_level),
+                Verdict::Uncovered(_)
+            )
+        })
+        .collect();
+    let open_keys: Vec<(Term, usize)> = open
+        .iter()
+        .map(|&(y, c)| (nodes[y].calls[c].key.clone(), nodes[y].nvars))
+        .collect();
+    for node in &mut nodes {
+        let extra = further_down(node, table, &open_keys);
+        for cb in &extra {
+            node.regs.push(
+                node.reader()
+                    .obligation(&cb.trait_ident, &cb.target, &cb.targs),
+            );
         }
-        let mut same_rank = Vec::new();
-        let mut reg: HashSet<Node> = HashSet::new();
-        for sup in supertrait_targets(trait_, im, replacing_table) {
-            let to = resolve(&sup.trait_ident, &im.self_ty, &sup.targs);
+        if !extra.is_empty() {
+            coverage.extra.insert(node.key(), extra);
+        }
+    }
+
+    let aliases = Aliases::of(&heads);
+    let mut reported: HashSet<(usize, usize)> = HashSet::new();
+    for (y, c) in open {
+        if nodes[y].regs.contains(&nodes[y].calls[c].key) {
+            continue; // registered by what `further_down` added
+        }
+        let Verdict::Uncovered(witness) = search(&nodes, &callers, y, c, recurse_level) else {
+            continue;
+        };
+        // A wrapper's frames run only below a frame that names the wrapper, and its `Self` is a
+        // type of that frame's chain. So the error goes to the bound that names it: the first call
+        // up the descent from a frame that is no wrapper.
+        let (ry, rc) = match &witness {
+            Some(w) if nodes[y].bare && nodes[y].calls[c].via_self => w
+                .calls
+                .iter()
+                .copied()
+                .find(|&(n, _)| !nodes[n].bare)
+                .unwrap_or((y, c)),
+            _ => (y, c),
+        };
+        if !reported.insert((ry, nodes[ry].calls[rc].origin)) {
+            continue;
+        }
+        let hint = (recurse_level + 1..=recurse_level + HINT_LEVELS).find(|&level| {
+            (level..=level + HINT_LEVELS)
+                .all(|l| matches!(search(&nodes, &callers, y, c, l), Verdict::Covered))
+        });
+        let entry = witness.map(|w| &nodes[w.entry]);
+        report(
+            &nodes[ry],
+            &nodes[ry].calls[rc],
+            entry,
+            hint,
+            table,
+            &aliases,
+        );
+    }
+    coverage
+}
+
+/// One impl taken over, as the descent search reads it. Its type and const parameters are the
+/// variables `0..nvars` of every `Term` it holds.
+struct Node<'a> {
+    trait_: &'a ItemTrait,
+    index: usize,
+    im: &'a ItemImpl,
+    vars: HashMap<String, usize>,
+    nvars: usize,
+    /// `Tr: Self<args>`, the key of this impl's own floor.
+    header: Term,
+    /// It has a cyclic bound on a bare type parameter: a wrapper.
+    bare: bool,
+    /// Its ranked frames register its own `Self: T` (rule 1).
+    rule1: bool,
+    /// What each of its ranked frames registers.
+    regs: Vec<Term>,
+    /// What its final impl registers on a public entry.
+    entry_regs: Vec<Term>,
+    /// What its frames call one rank down or more.
+    calls: Vec<Call>,
+    /// Where the calls come from, for the error: `Call::origin` indexes it.
+    origins: Vec<Origin>,
+    self_calls: SelfCalls,
+}
+
+/// A call a frame makes: the key of the floor it reaches when the frame stands `dist` ranks above
+/// the floor.
+struct Call {
+    key: Term,
+    dist: usize,
+    /// Through the rank-lowered `Self` bound.
+    via_self: bool,
+    origin: usize,
+    /// The obligation, as the impl spells it.
+    obligation: (Ident, Type, Vec<GenericArgument>),
+}
+
+/// What a call comes from.
+enum Origin {
+    /// A cyclic bound of the impl.
+    Bound(Box<CyclicBound>),
+    /// A call on `Self`.
+    SelfCall,
+}
+
+impl<'a> Node<'a> {
+    fn new(
+        trait_: &'a ItemTrait,
+        index: usize,
+        im: &'a ItemImpl,
+        table: &Table,
+        settled: &wrapper::Settled,
+        heads: &HashSet<Ident>,
+        recurse_level: usize,
+    ) -> Self {
+        let vars: HashMap<String, usize> = im
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                GenericParam::Type(t) => Some(t.ident.to_string()),
+                GenericParam::Const(c) => Some(c.ident.to_string()),
+                GenericParam::Lifetime(_) => None,
+            })
+            .enumerate()
+            .map(|(i, name)| (name, i))
+            .collect();
+        let mut node = Node {
+            trait_,
+            index,
+            im,
+            nvars: vars.len(),
+            vars,
+            header: Term::App(String::new(), Vec::new()),
+            bare: impl_has_bare_param_cyclic_bound(im, table),
+            rule1: rule1_registration_ok(trait_, im, table),
+            regs: Vec::new(),
+            entry_regs: Vec::new(),
+            calls: Vec::new(),
+            origins: Vec::new(),
+            self_calls: SelfCalls::of(trait_, im, table, heads),
+        };
+        let own_targs = impl_trait_args(im);
+        node.header = node
+            .reader()
+            .obligation(&trait_.ident, &im.self_ty, &own_targs);
+        if node.bare {
+            // The bare-param prologue of its final impl.
+            node.entry_regs.push(node.header.clone());
+        }
+        let mut regs = Vec::new();
+        if node.rule1 {
+            regs.push(node.header.clone());
+        }
+        for sup in supertrait_targets(trait_, im, table) {
             if sup.ok {
-                reg.extend(to.iter().copied());
+                regs.push(
+                    node.reader()
+                        .obligation(&sup.trait_ident, &im.self_ty, &sup.targs),
+                );
             }
-            same_rank.extend(to);
         }
-        if rule1_registration_ok(trait_, im, replacing_table) {
-            reg.insert(n);
+        for cb in rule2_targets(im, table, settled) {
+            regs.push(
+                node.reader()
+                    .obligation(&cb.trait_ident, &cb.target, &cb.targs),
+            );
         }
-        for cb in rule2_targets(im, replacing_table, settled) {
-            reg.extend(resolve(&cb.trait_ident, &cb.target, &cb.targs));
+        node.regs = regs;
+
+        let mut calls = Vec::new();
+        let body = Body::of(im);
+        for cb in cyclic_where_bounds(im, table) {
+            let origin = node.origins.len();
+            for ChainEntry {
+                trait_ident: tr,
+                ty,
+                targs,
+                dist,
+                root_super,
+            } in chain(im, &cb, table, heads, recurse_level)
+            {
+                // A supertrait method, called on the bound's type only by name.
+                if root_super && !body.may_call(&tr, table) {
+                    continue;
+                }
+                let key = node.reader().obligation(&tr, &ty, &targs);
+                // A part whose type is not taken apart (a projection: `<H as Delims>::Open`) has
+                // no ranked impl: a call through it fails to compile (E0277) rather than meet a
+                // floor.
+                if dist > 1
+                    && matches!(&key, Term::App(_, args) if matches!(args[0], Term::Opaque(..)))
+                {
+                    continue;
+                }
+                calls.push(Call {
+                    key,
+                    dist,
+                    via_self: false,
+                    origin,
+                    obligation: (tr, ty, targs),
+                });
+            }
+            node.origins.push(Origin::Bound(Box::new(cb)));
         }
-        bounds.push(out);
-        supers.push(same_rank);
-        registers.push(reg);
+        if node.self_calls != SelfCalls::None {
+            let origin = node.origins.len();
+            node.origins.push(Origin::SelfCall);
+            let mut targets = vec![(trait_.ident.clone(), own_targs.clone())];
+            targets.extend(all_ranked_supers(trait_, &own_targs, table));
+            for (tr, targs) in targets {
+                calls.push(Call {
+                    key: node.reader().obligation(&tr, &im.self_ty, &targs),
+                    dist: 1,
+                    via_self: true,
+                    origin,
+                    obligation: (tr, im.self_ty.as_ref().clone(), targs),
+                });
+            }
+        }
+        node.calls = calls;
+        node
     }
-    // Who calls each frame, one rank up and at its own rank.
-    let mut callers: Vec<Vec<Node>> = vec![Vec::new(); nodes.len()];
-    let mut same_rank_callers: Vec<Vec<Node>> = vec![Vec::new(); nodes.len()];
-    for u in 0..nodes.len() {
-        for v in bounds[u].iter().flat_map(|(_, to)| to) {
-            callers[*v].push(u);
+
+    fn key(&self) -> (String, usize) {
+        (self.trait_.ident.to_string(), self.index)
+    }
+
+    fn reader(&self) -> Reader<'_> {
+        Reader { vars: &self.vars }
+    }
+}
+
+/// The ranked supertraits of `trait_` at the instantiation `targs`, transitively.
+fn all_ranked_supers(
+    trait_: &ItemTrait,
+    targs: &[GenericArgument],
+    table: &Table,
+) -> Vec<(Ident, Vec<GenericArgument>)> {
+    let mut out: Vec<(Ident, Vec<GenericArgument>)> = Vec::new();
+    let mut todo = wrapper::ranked_supers(trait_, targs, table);
+    while let Some((sup, sargs)) = todo.pop() {
+        if out.iter().any(|(s, _)| s == &sup) {
+            continue;
         }
-        for v in &supers[u] {
-            same_rank_callers[*v].push(u);
+        if let Some((sup_trait, _, _)) = table.get(&sup) {
+            todo.extend(wrapper::ranked_supers(sup_trait, &sargs, table));
+        }
+        out.push((sup, sargs));
+    }
+    out
+}
+
+/// The floors a frame of `im` reaches through its cyclic bound `cb`: the bound's own, at one rank
+/// down, and the supertraits of its trait on the same type. Through a type whose impl has a
+/// bare-param cyclic bound (a wrapper: `impl<X: Loop, Y: Loop> Loop for (X, Y)`), also each type
+/// that impl's bounds on its parameters reach, one rank further down per bound. The frames of such
+/// an impl register nothing of their own. A type whose impl has no bare-param bound is a frame of
+/// its own, whose calls its own `Node` holds.
+///
+/// A bare parameter of `im`, or `Self`, is not followed: the caller chooses it.
+///
+/// Each type comes with the rank distance from `im`'s frame, and whether it is a supertrait of the
+/// bound's own trait on the bound's own type, which `im`'s body calls only by name.
+fn chain(
+    im: &ItemImpl,
+    cb: &CyclicBound,
+    table: &Table,
+    heads: &HashSet<Ident>,
+    max_dist: usize,
+) -> Vec<ChainEntry> {
+    let own = crate::names::type_param_idents(&im.generics);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo = vec![(
+        cb.trait_ident.clone(),
+        cb.target.clone(),
+        cb.targs.clone(),
+        1,
+        false,
+    )];
+    while let Some((tr, ty, targs, dist, root_super)) = todo.pop() {
+        if dist > max_dist || seen.len() >= CHAIN_CAP {
+            continue;
+        }
+        if !seen.insert(format!(
+            "{}|{}|{}|{}",
+            tr,
+            quote!(#ty),
+            quote!(#(#targs),*),
+            dist
+        )) {
+            continue;
+        }
+        if matches!(
+            ranked_target(&ty, heads, &own),
+            Some(Target::Param | Target::SelfType)
+        ) {
+            continue;
+        }
+        let Some((trait_, _, impls)) = table.get(&tr) else {
+            continue;
+        };
+        for (sup, sargs) in wrapper::ranked_supers(trait_, &targs, table) {
+            todo.push((sup, ty.clone(), sargs, dist, dist == 1));
+        }
+        for cand in impls {
+            if !impl_has_bare_param_cyclic_bound(cand, table) {
+                continue;
+            }
+            let vars = crate::names::type_param_idents(&cand.generics);
+            let Some(subst) = crate::unify::unify_obligation(
+                &vars,
+                &cand.self_ty,
+                &impl_trait_args(cand),
+                &ty,
+                &targs,
+            ) else {
+                continue;
+            };
+            if vars.iter().any(|v| !subst.contains_key(&v.to_string())) {
+                continue;
+            }
+            for (target, rtr, rargs, _) in wrapper::cyclic_requirements(cand, table, heads) {
+                if !wrapper::mentions(&target, &vars) && !wrapper::mentions_self(&target) {
+                    continue; // the same at every instantiation: the impl's own `Node` has it
+                }
+                let target = crate::unify::substitute(
+                    &subst_bare_self_in_type(&target, &cand.self_ty),
+                    &subst,
+                );
+                todo.push((
+                    rtr,
+                    target,
+                    apply_targs_subst(&rargs, &subst),
+                    dist + 1,
+                    false,
+                ));
+            }
+        }
+        out.push(ChainEntry {
+            trait_ident: tr,
+            ty,
+            targs,
+            dist,
+            root_super,
+        });
+    }
+    out
+}
+
+/// One type `chain` reaches.
+struct ChainEntry {
+    trait_ident: Ident,
+    ty: Type,
+    targs: Vec<GenericArgument>,
+    dist: usize,
+    /// A supertrait of the bound's trait, on the bound's type.
+    root_super: bool,
+}
+
+/// What `node`'s frames can register further down the cycle that one of the `open` calls (each
+/// key with its impl's variable count) may need: each obligation its own chain reaches through the
+/// cyclic bounds and supertraits, one-way matched as the registration check matches it. Each must
+/// pass the registration check, and name no lifetime the register-once fn cannot declare.
+///
+/// Not for a bare-param impl, and not through one: its real bound on the parameter is stripped from
+/// the register-once fn, so a registration that needs it at one of `node`'s parameters fails
+/// (E0277). Rule 1 skips such an impl for the same reason.
+fn further_down(node: &Node, table: &Table, open: &[(Term, usize)]) -> Vec<CyclicBound> {
+    if node.bare {
+        return Vec::new();
+    }
+    let declared: HashSet<String> = node
+        .im
+        .generics
+        .lifetimes()
+        .map(|l| l.lifetime.to_string())
+        .collect();
+    let mut out = Vec::new();
+    for (tr, ty, targs) in reachable_obligations(node, table) {
+        let key = node.reader().obligation(&tr, &ty, &targs);
+        if node.regs.contains(&key) || !open.iter().any(|(o, n)| may_unify(&key, node.nvars, o, *n))
+        {
+            continue;
+        }
+        let mut binder: Vec<GenericParam> = Vec::new();
+        let mut nameable = true;
+        for l in lifetimes_in(&ty, &targs) {
+            let name = l.to_string();
+            if name.starts_with("'__dcl_hr_") {
+                if !binder.iter().any(|b| quote!(#b).to_string() == name) {
+                    binder.push(GenericParam::Lifetime(LifetimeParam::new(l)));
+                }
+            } else if !(declared.contains(&name) || l.ident == "static" || l.ident == "_") {
+                nameable = false;
+            }
+        }
+        if nameable && reachable_side_bounds_ok(node.im, &ty, &tr, &targs, table) {
+            out.push(CyclicBound {
+                binder,
+                target: ty,
+                trait_ident: tr,
+                targs,
+            });
         }
     }
-    // Whether some descent of `steps` bounds from a public entry reaches `y`, with no frame on the
-    // way, `y`'s included, registering `x`. Walks back from `y` one rank at a time: each layer is
-    // the frames that may stand at that rank.
-    let reached_unregistered = |y: Node, x: Node, steps: usize| -> bool {
-        let unregistered = |u: &Node| !registers[*u].contains(&x);
-        let close = |mut layer: std::collections::BTreeSet<Node>| {
-            let mut todo: Vec<Node> = layer.iter().copied().collect();
-            while let Some(v) = todo.pop() {
-                for &u in same_rank_callers[v].iter().filter(|u| unregistered(u)) {
-                    if layer.insert(u) {
-                        todo.push(u);
+    out
+}
+
+/// Every obligation that `node`'s own reaches through the cyclic bounds and the ranked supertraits
+/// of impls with no bare-param cyclic bound, in `node`'s terms, first reached first. One that a
+/// bare-param impl matches is left out.
+fn reachable_obligations(node: &Node, table: &Table) -> Vec<(Ident, Type, Vec<GenericArgument>)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let mut todo = std::collections::VecDeque::from([(
+        node.trait_.ident.clone(),
+        node.im.self_ty.as_ref().clone(),
+        impl_trait_args(node.im),
+    )]);
+    while let Some((tr, ty, targs)) = todo.pop_front() {
+        if seen.len() >= REACHABLE_OBLIGATIONS_CAP
+            || !seen.insert(format!("{}|{}|{}", tr, quote!(#ty), quote!(#(#targs),*)))
+        {
+            continue;
+        }
+        let Some((trait_, _, impls)) = table.get(&tr) else {
+            continue;
+        };
+        let mut next = Vec::new();
+        let mut wrapper = false;
+        for cand in impls {
+            let vars = crate::names::type_param_idents(&cand.generics);
+            let Some(subst) = crate::unify::unify_obligation(
+                &vars,
+                &cand.self_ty,
+                &impl_trait_args(cand),
+                &ty,
+                &targs,
+            ) else {
+                continue;
+            };
+            wrapper |= impl_has_bare_param_cyclic_bound(cand, table);
+            if vars.iter().any(|v| !subst.contains_key(&v.to_string())) {
+                continue;
+            }
+            for cb in cyclic_where_bounds(cand, table) {
+                next.push((
+                    cb.trait_ident,
+                    crate::unify::substitute(&cb.target, &subst),
+                    apply_targs_subst(&cb.targs, &subst),
+                ));
+            }
+        }
+        if wrapper {
+            continue;
+        }
+        for (sup, sargs) in wrapper::ranked_supers(trait_, &targs, table) {
+            todo.push_back((sup, ty.clone(), sargs));
+        }
+        todo.extend(next);
+        out.push((tr, ty, targs));
+    }
+    out
+}
+
+/// The lifetimes `ty` and `targs` name, `'static` and `'_` included.
+fn lifetimes_in(ty: &Type, targs: &[GenericArgument]) -> Vec<Lifetime> {
+    struct V(Vec<Lifetime>);
+    impl<'ast> syn::visit::Visit<'ast> for V {
+        fn visit_lifetime(&mut self, l: &'ast Lifetime) {
+            self.0.push(l.clone());
+        }
+    }
+    let mut v = V(Vec::new());
+    syn::visit::Visit::visit_type(&mut v, ty);
+    for a in targs {
+        syn::visit::Visit::visit_generic_argument(&mut v, a);
+    }
+    v.0
+}
+
+/// For each node, the calls of every node that may reach its floor: `(caller, call index)`.
+fn callers(nodes: &[Node]) -> Vec<Vec<(usize, usize)>> {
+    let mut out = vec![Vec::new(); nodes.len()];
+    for (w, node) in nodes.iter().enumerate() {
+        for (c, call) in node.calls.iter().enumerate() {
+            for (x, target) in nodes.iter().enumerate() {
+                if may_unify(&call.key, node.nvars, &target.header, target.nvars) {
+                    out[x].push((w, c));
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The descent search.
+// ---------------------------------------------------------------------------------------------
+
+/// What `search` found for one call.
+enum Verdict {
+    /// Every descent that reaches the floor through the call passes a frame registering its key.
+    Covered,
+    /// Some descent does not: this one, when the search can tell.
+    Uncovered(Option<Witness>),
+}
+
+/// A descent that reaches a floor with no frame registering its key.
+struct Witness {
+    /// The node of its public entry.
+    entry: usize,
+    /// Its calls, from the one that reaches the floor up: `(node, index of the call)`.
+    calls: Vec<(usize, usize)>,
+}
+
+/// A state of the search, by depth and key.
+type At = (usize, String);
+
+/// One frame of a descent read backwards: a frame of `node`, with its parameters, the key of the
+/// floor below, and the keys registered on the way that the frames further up may still make the
+/// floor's.
+#[derive(Clone)]
+struct State {
+    node: usize,
+    params: Vec<Term>,
+    floor: Term,
+    pending: Vec<Term>,
+    /// The frame reached the floor's side through its `Self` call.
+    via_self: bool,
+}
+
+/// Whether every descent that reaches the floor through call `c` of node `y`, from a public entry
+/// at `recurse_level`, passes a frame that registers the floor's key.
+///
+/// Reads each descent backwards, one layer per rank: the frames that may stand at that rank, each
+/// with the instantiation the frames below fix. A frame reaches its callee through one call site,
+/// and a site goes through one bound. So an impl whose body has a single call of the cycle's methods
+/// (`SelfCalls::OnlyOwn`) calls itself only on a descent that does nothing else below it.
+fn search(
+    nodes: &[Node],
+    callers: &[Vec<(usize, usize)>],
+    y: usize,
+    c: usize,
+    recurse_level: usize,
+) -> Verdict {
+    let node = &nodes[y];
+    let call = &node.calls[c];
+    let start = State {
+        node: y,
+        params: (0..node.nvars).map(Term::Var).collect(),
+        floor: call.key.clone(),
+        pending: node.regs.clone(),
+        via_self: call.via_self,
+    };
+    // Ordered, so that the descent an error names does not depend on hashing.
+    let mut layers: BTreeMap<usize, BTreeMap<String, State>> = BTreeMap::new();
+    // For each state reached, by depth and key: the state below it, and the call that led down.
+    let mut below: HashMap<At, (At, (usize, usize))> = HashMap::new();
+    let Some((key, state)) = settle(start) else {
+        return Verdict::Covered;
+    };
+    layers.entry(call.dist).or_default().insert(key, state);
+    let mut visited = 0usize;
+    while let Some((depth, layer)) = layers.pop_first() {
+        for (key, state) in layer {
+            visited += 1;
+            if visited > STATES_CAP {
+                return Verdict::Uncovered(None);
+            }
+            let here = &nodes[state.node];
+            if depth == recurse_level {
+                // A public entry: its final impl's registrations count too. A bare-param impl
+                // entered at an instantiation no module bound names is the registry's documented
+                // limit, so a descent from one is not followed.
+                if here.bare {
+                    continue;
+                }
+                let entry_regs = here
+                    .entry_regs
+                    .iter()
+                    .map(|k| instantiate(k, &state.params));
+                if !entry_regs
+                    .chain(state.pending.iter().cloned())
+                    .any(|k| k == state.floor)
+                {
+                    // The descent, read back down from its entry.
+                    let mut at = (depth, key);
+                    let mut calls = Vec::new();
+                    while let Some((next, link)) = below.get(&at) {
+                        calls.push(*link);
+                        at = next.clone();
+                    }
+                    calls.push((y, c));
+                    calls.reverse();
+                    return Verdict::Uncovered(Some(Witness {
+                        entry: state.node,
+                        calls,
+                    }));
+                }
+                continue;
+            }
+            for &(w, ci) in &callers[state.node] {
+                let caller = &nodes[w];
+                let up = &caller.calls[ci];
+                if up.via_self
+                    && w == state.node
+                    && caller.self_calls == SelfCalls::OnlyOwn
+                    && !state.via_self
+                {
+                    continue; // its one call site is the one that went down elsewhere
+                }
+                let at = depth + up.dist;
+                if at > recurse_level {
+                    continue;
+                }
+                if let Some(next) = step(&state, here, caller, w, up) {
+                    if let Some((next_key, next)) = settle(next) {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            layers.entry(at).or_default().entry(next_key.clone())
+                        {
+                            below.insert((at, next_key), ((depth, key.clone()), (w, ci)));
+                            slot.insert(next);
+                        }
                     }
                 }
             }
-            layer
-        };
-        let mut layer = close([y].into_iter().collect());
-        let mut seen: HashSet<Vec<Node>> = HashSet::new();
-        for _ in 0..steps {
-            if !seen.insert(layer.iter().copied().collect()) {
-                return true; // the layers repeat, so they never run out
-            }
-            layer = close(
-                layer
-                    .iter()
-                    .flat_map(|v| &callers[*v])
-                    .copied()
-                    .filter(unregistered)
-                    .collect(),
-            );
-            if layer.is_empty() {
-                return false;
+        }
+    }
+    Verdict::Covered
+}
+
+/// The frame of `caller` (node `w`) whose call `up` reached the frame `state` stands for, or
+/// `None` when the call cannot reach it.
+fn step(state: &State, here: &Node, caller: &Node, w: usize, up: &Call) -> Option<State> {
+    let base = vars_of(state);
+    let mut u = Unifier::default();
+    u.fresh(base + caller.nvars);
+    if !u.unify(
+        &shift(&up.key, base),
+        &instantiate(&here.header, &state.params),
+    ) {
+        return None;
+    }
+    let params = (0..caller.nvars)
+        .map(|i| u.resolve(&Term::Var(base + i)))
+        .collect();
+    let pending = state
+        .pending
+        .iter()
+        .map(|k| u.resolve(k))
+        .chain(caller.regs.iter().map(|k| u.resolve(&shift(k, base))))
+        .collect();
+    Some(State {
+        node: w,
+        params,
+        floor: u.resolve(&state.floor),
+        pending,
+        via_self: up.via_self,
+    })
+}
+
+/// `state` in canonical form, with its key, or `None` when a key registered on the way is the
+/// floor's. Keys that can no longer become the floor's are dropped.
+fn settle(mut state: State) -> Option<(String, State)> {
+    if state.pending.contains(&state.floor) {
+        return None;
+    }
+    let n = vars_of(&state);
+    let floor = state.floor.clone();
+    state.pending.retain(|k| {
+        let mut u = Unifier::default();
+        u.fresh(n);
+        u.unify(k, &floor)
+    });
+    let mut seen = HashSet::new();
+    state.pending.retain(|k| seen.insert(k.clone()));
+    // Number the variables by first appearance.
+    let mut order: HashMap<usize, usize> = HashMap::new();
+    for t in state
+        .params
+        .iter()
+        .chain(std::iter::once(&state.floor))
+        .chain(&state.pending)
+    {
+        t.each_var(&mut |v| {
+            let next = order.len();
+            order.entry(v).or_insert(next);
+        });
+    }
+    let rename = |t: &Term| t.map_vars(&|v| Term::Var(order[&v]));
+    state.params = state.params.iter().map(rename).collect();
+    state.floor = rename(&state.floor);
+    state.pending = state.pending.iter().map(rename).collect();
+    let key = format!(
+        "{}|{}|{:?}|{:?}|{:?}",
+        state.node, state.via_self, state.params, state.floor, state.pending
+    );
+    Some((key, state))
+}
+
+/// One more than the highest variable `state` names.
+fn vars_of(state: &State) -> usize {
+    let mut n = 0;
+    for t in state
+        .params
+        .iter()
+        .chain(std::iter::once(&state.floor))
+        .chain(&state.pending)
+    {
+        t.each_var(&mut |v| n = n.max(v + 1));
+    }
+    n
+}
+
+/// `t`, in its node's variables, with each variable `i` replaced by `params[i]`.
+fn instantiate(t: &Term, params: &[Term]) -> Term {
+    t.map_vars(&|v| params[v].clone())
+}
+
+/// `t` with each variable moved up by `base`.
+fn shift(t: &Term, base: usize) -> Term {
+    t.map_vars(&|v| Term::Var(v + base))
+}
+
+/// Whether `a` (variables `0..an`) and `b` (its own variables, renamed apart from `a`'s) may be
+/// the same.
+fn may_unify(a: &Term, an: usize, b: &Term, bn: usize) -> bool {
+    let mut u = Unifier::default();
+    u.fresh(an + bn);
+    u.unify(a, &shift(b, an))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Types as terms.
+// ---------------------------------------------------------------------------------------------
+
+/// A type, or an obligation `Tr: Self<args>`, as the descent search reads it. Lifetimes are left
+/// out: the registry erases them.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Term {
+    /// A parameter of some frame on the descent.
+    Var(usize),
+    /// A head and its arguments: `Vec<1>` and `[u8]`, `&` and `[T]`, `(2)` and `[A, B]`, or `Tr:`
+    /// and `[Self, args..]` for an obligation.
+    App(String, Vec<Term>),
+    /// A type that is not taken apart (`T::Out`, `dyn Fn(T)`): it may be any type, so it unifies
+    /// with anything and binds nothing. It is equal only to itself, spelled the same.
+    Opaque(String, Vec<Term>),
+}
+
+impl Term {
+    fn each_var(&self, f: &mut dyn FnMut(usize)) {
+        match self {
+            Term::Var(v) => f(*v),
+            Term::App(_, args) | Term::Opaque(_, args) => {
+                for a in args {
+                    a.each_var(f);
+                }
             }
         }
-        true
-    };
-    let aliases = Aliases::of(&heads);
-    for (y, out) in bounds.iter().enumerate() {
-        let (_, im) = nodes[y];
-        for (cb, to) in out {
-            let open = to.iter().any(|&x| {
-                !registers[y].contains(&x)
-                    && !impl_has_bare_param_cyclic_bound(nodes[x].1, replacing_table)
-                    && reached_unregistered(y, x, recurse_level.saturating_sub(1))
-            });
-            if open {
-                report(im, cb, replacing_table, &aliases);
+    }
+
+    fn map_vars(&self, f: &dyn Fn(usize) -> Term) -> Term {
+        match self {
+            Term::Var(v) => f(*v),
+            Term::App(h, args) => {
+                Term::App(h.clone(), args.iter().map(|a| a.map_vars(f)).collect())
+            }
+            Term::Opaque(h, args) => {
+                Term::Opaque(h.clone(), args.iter().map(|a| a.map_vars(f)).collect())
             }
         }
     }
 }
 
-/// The error for the bound `cb` of `im`, through which a run past the floor finds no re-entry fn.
-fn report(im: &ItemImpl, cb: &CyclicBound, replacing_table: &Table, aliases: &Aliases) {
-    let reach = reachable_side_bounds(im, &cb.target, &cb.trait_ident, &cb.targs, replacing_table);
+/// First-order unification with an occurs check, over `Term`'s variables.
+#[derive(Default)]
+struct Unifier {
+    bound: Vec<Option<Term>>,
+}
+
+impl Unifier {
+    /// Make variables `0..n` known.
+    fn fresh(&mut self, n: usize) {
+        if self.bound.len() < n {
+            self.bound.resize(n, None);
+        }
+    }
+
+    /// `t` with its bound variables followed, at the top only.
+    fn walk(&self, t: &Term) -> Term {
+        let mut t = t.clone();
+        while let Term::Var(v) = t {
+            match self.bound.get(v).and_then(Option::as_ref) {
+                Some(next) => t = next.clone(),
+                None => break,
+            }
+        }
+        t
+    }
+
+    /// `t` with every bound variable replaced.
+    fn resolve(&self, t: &Term) -> Term {
+        match self.walk(t) {
+            Term::Var(v) => Term::Var(v),
+            Term::App(h, args) => Term::App(h, args.iter().map(|a| self.resolve(a)).collect()),
+            Term::Opaque(h, args) => {
+                Term::Opaque(h, args.iter().map(|a| self.resolve(a)).collect())
+            }
+        }
+    }
+
+    fn occurs(&self, v: usize, t: &Term) -> bool {
+        match self.walk(t) {
+            Term::Var(w) => v == w,
+            Term::App(_, args) | Term::Opaque(_, args) => args.iter().any(|a| self.occurs(v, a)),
+        }
+    }
+
+    fn unify(&mut self, a: &Term, b: &Term) -> bool {
+        match (self.walk(a), self.walk(b)) {
+            (Term::Var(x), Term::Var(y)) if x == y => true,
+            (Term::Var(x), t) | (t, Term::Var(x)) => {
+                if self.occurs(x, &t) {
+                    return false;
+                }
+                self.fresh(x + 1);
+                self.bound[x] = Some(t);
+                true
+            }
+            (Term::Opaque(..), _) | (_, Term::Opaque(..)) => true,
+            (Term::App(h1, a1), Term::App(h2, a2)) => {
+                h1 == h2
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(&a2).all(|(x, y)| self.unify(x, y))
+            }
+        }
+    }
+}
+
+/// Reads types in the terms of one impl, whose type and const parameters `vars` numbers.
+struct Reader<'a> {
+    vars: &'a HashMap<String, usize>,
+}
+
+impl Reader<'_> {
+    /// `ty: tr<targs>` as the term `tr: [ty, targs..]`.
+    fn obligation(&self, tr: &Ident, ty: &Type, targs: &[GenericArgument]) -> Term {
+        let mut args = vec![self.ty(ty)];
+        args.extend(targs.iter().filter_map(|a| self.arg(a)));
+        Term::App(format!("{}:", crate::helper::unraw(tr)), args)
+    }
+
+    fn ty(&self, ty: &Type) -> Term {
+        match ty {
+            Type::Paren(p) => self.ty(&p.elem),
+            Type::Group(g) => self.ty(&g.elem),
+            Type::Path(TypePath { qself: None, path }) => {
+                if path.leading_colon.is_none() && path.segments.len() == 1 {
+                    let seg = &path.segments[0];
+                    if let (PathArguments::None, Some(&v)) =
+                        (&seg.arguments, self.vars.get(&seg.ident.to_string()))
+                    {
+                        return Term::Var(v);
+                    }
+                }
+                // `T::Out`: a projection through a parameter.
+                if path.segments.len() > 1
+                    && path.leading_colon.is_none()
+                    && self.vars.contains_key(&path.segments[0].ident.to_string())
+                {
+                    return self.opaque(quote!(#ty));
+                }
+                let mut head = String::new();
+                if path.leading_colon.is_some() {
+                    head.push_str("::");
+                }
+                let mut args = Vec::new();
+                for (i, seg) in path.segments.iter().enumerate() {
+                    if i > 0 {
+                        head.push_str("::");
+                    }
+                    head.push_str(&crate::helper::unraw(&seg.ident));
+                    match &seg.arguments {
+                        PathArguments::None => {}
+                        PathArguments::AngleBracketed(ab) => {
+                            let before = args.len();
+                            args.extend(ab.args.iter().filter_map(|a| self.arg(a)));
+                            head.push_str(&format!("<{}>", args.len() - before));
+                        }
+                        PathArguments::Parenthesized(p) => {
+                            args.extend(p.inputs.iter().map(|t| self.ty(t)));
+                            head.push_str(&format!("({})", p.inputs.len()));
+                            if let ReturnType::Type(_, out) = &p.output {
+                                args.push(self.ty(out));
+                                head.push_str("->");
+                            }
+                        }
+                    }
+                }
+                Term::App(head, args)
+            }
+            Type::Reference(r) => Term::App(
+                if r.mutability.is_some() { "&mut" } else { "&" }.to_string(),
+                vec![self.ty(&r.elem)],
+            ),
+            Type::Ptr(p) => Term::App(
+                if p.mutability.is_some() {
+                    "*mut"
+                } else {
+                    "*const"
+                }
+                .to_string(),
+                vec![self.ty(&p.elem)],
+            ),
+            Type::Slice(s) => Term::App("[]".to_string(), vec![self.ty(&s.elem)]),
+            Type::Array(a) => {
+                Term::App("[;]".to_string(), vec![self.ty(&a.elem), self.expr(&a.len)])
+            }
+            Type::Tuple(t) => Term::App(
+                format!("({})", t.elems.len()),
+                t.elems.iter().map(|e| self.ty(e)).collect(),
+            ),
+            Type::Never(_) => Term::App("!".to_string(), Vec::new()),
+            _ => self.opaque(quote!(#ty)),
+        }
+    }
+
+    /// A type or const argument. A lifetime gives `None`; an associated-type constraint is opaque.
+    fn arg(&self, a: &GenericArgument) -> Option<Term> {
+        match a {
+            GenericArgument::Lifetime(_) => None,
+            GenericArgument::Type(t) => Some(self.ty(t)),
+            GenericArgument::Const(e) => Some(self.expr(e)),
+            other => Some(self.opaque(quote!(#other))),
+        }
+    }
+
+    fn expr(&self, e: &Expr) -> Term {
+        if let Expr::Path(ExprPath {
+            qself: None, path, ..
+        }) = e
+        {
+            if let Some(&v) = path.get_ident().and_then(|i| self.vars.get(&i.to_string())) {
+                return Term::Var(v);
+            }
+        }
+        // `{ N }` is `N`.
+        if let Expr::Block(ExprBlock { block, .. }) = e {
+            if let [Stmt::Expr(inner, None)] = block.stmts.as_slice() {
+                return self.expr(inner);
+            }
+        }
+        match self.opaque(quote!(#e)) {
+            Term::Opaque(s, vars) if vars.is_empty() => Term::App(format!("const {s}"), Vec::new()),
+            t => t,
+        }
+    }
+
+    /// `tokens` not taken apart, with the parameters it names.
+    fn opaque(&self, tokens: TokenStream) -> Term {
+        fn names(tokens: TokenStream, vars: &HashMap<String, usize>, out: &mut Vec<Term>) {
+            for tt in tokens {
+                match tt {
+                    proc_macro2::TokenTree::Ident(i) => {
+                        if let Some(&v) = vars.get(&i.to_string()) {
+                            out.push(Term::Var(v));
+                        }
+                    }
+                    proc_macro2::TokenTree::Group(g) => names(g.stream(), vars, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut args = Vec::new();
+        names(tokens.clone(), self.vars, &mut args);
+        Term::Opaque(tokens.to_string(), args)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calls on `Self`.
+// ---------------------------------------------------------------------------------------------
+
+/// The names an impl's method bodies use, to tell whether they may call a trait's methods.
+struct Body {
+    idents: HashSet<String>,
+    /// A macro whose expansion is not known.
+    opaque: bool,
+}
+
+impl Body {
+    fn of(im: &ItemImpl) -> Self {
+        struct Macros(bool);
+        impl<'ast> syn::visit::Visit<'ast> for Macros {
+            fn visit_macro(&mut self, m: &'ast Macro) {
+                let plain = m
+                    .path
+                    .get_ident()
+                    .is_some_and(|i| PLAIN_MACROS.contains(&i.to_string().as_str()));
+                self.0 |= !plain;
+            }
+        }
+        let mut idents = HashSet::new();
+        let mut macros = Macros(false);
+        for item in &im.items {
+            if let ImplItem::Fn(f) = item {
+                idents.extend(idents_in(quote!(#{&f.block})));
+                syn::visit::Visit::visit_block(&mut macros, &f.block);
+            }
+        }
+        Body {
+            idents,
+            opaque: macros.0,
+        }
+    }
+
+    /// Whether the body may call a method of `tr`.
+    fn may_call(&self, tr: &Ident, table: &Table) -> bool {
+        self.opaque
+            || table.get(tr).map_or(true, |(t, _, _)| {
+                trait_fns(t).any(|f| self.idents.contains(&f.sig.ident.to_string()))
+            })
+    }
+}
+
+/// Whether an impl's body may call its own trait's methods (or its ranked supertraits') on `Self`,
+/// through the rank-lowered `Self` bound. Read from the call sites: a call whose receiver or
+/// qualified self type is plainly another type of the cycle (`B.step(n)`, `A(x).f()`,
+/// `<B as Tr>::f(b)`, `B::f(b)`) is not one. Any other call of such a method may be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelfCalls {
+    /// No call may be.
+    None,
+    /// One call may be, and it is the body's only call of a cycle method: it either calls `Self`
+    /// or goes down another bound, never both.
+    OnlyOwn,
+    /// Any other body: several calls, or a macro whose expansion is not known.
+    Any,
+}
+
+/// Macros whose expansion calls no method their tokens do not name.
+const PLAIN_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "line",
+    "matches",
+    "module_path",
+    "panic",
+    "print",
+    "println",
+    "stringify",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+impl SelfCalls {
+    fn of(trait_: &ItemTrait, im: &ItemImpl, table: &Table, heads: &HashSet<Ident>) -> Self {
+        let methods = |t: &ItemTrait| {
+            trait_fns(t)
+                .map(|f| f.sig.ident.to_string())
+                .collect::<Vec<_>>()
+        };
+        let all: HashSet<String> = table.values().flat_map(|(t, _, _)| methods(t)).collect();
+        let mut own: HashSet<String> = methods(trait_).into_iter().collect();
+        for (sup, _) in all_ranked_supers(trait_, &impl_trait_args(im), table) {
+            if let Some((sup_trait, _, _)) = table.get(&sup) {
+                own.extend(methods(sup_trait));
+            }
+        }
+        let own_head = crate::names::local_type_head_ident(&im.self_ty);
+        let others: HashSet<Ident> = heads
+            .iter()
+            .filter(|h| Some(*h) != own_head.as_ref())
+            .cloned()
+            .collect();
+        let mut sites = Sites {
+            all: &all,
+            own: &own,
+            others: &others,
+            own_head: own_head.as_ref(),
+            total: 0,
+            maybe_self: 0,
+            unknown: false,
+        };
+        for item in &im.items {
+            if let ImplItem::Fn(f) = item {
+                syn::visit::Visit::visit_block(&mut sites, &f.block);
+            }
+        }
+        if sites.unknown {
+            SelfCalls::Any
+        } else if sites.maybe_self == 0 {
+            SelfCalls::None
+        } else if sites.total >= 2 {
+            SelfCalls::Any
+        } else {
+            SelfCalls::OnlyOwn
+        }
+    }
+}
+
+/// Counts an impl body's call sites of the cycle's methods.
+struct Sites<'a> {
+    /// The methods of every trait of the cycle.
+    all: &'a HashSet<String>,
+    /// The methods of the impl's trait and its ranked supertraits.
+    own: &'a HashSet<String>,
+    /// The heads of the cycle's other types.
+    others: &'a HashSet<Ident>,
+    own_head: Option<&'a Ident>,
+    total: usize,
+    maybe_self: usize,
+    /// A macro whose expansion is not known.
+    unknown: bool,
+}
+
+impl Sites<'_> {
+    /// A value plainly of another type of the cycle: `B`, `B(..)`, `B { .. }`, `&B`.
+    fn other_value(&self, e: &Expr) -> bool {
+        let names_other = |p: &Path| p.get_ident().is_some_and(|i| self.others.contains(i));
+        match e {
+            Expr::Paren(p) => self.other_value(&p.expr),
+            Expr::Group(g) => self.other_value(&g.expr),
+            Expr::Reference(r) => self.other_value(&r.expr),
+            Expr::Path(p) => p.qself.is_none() && names_other(&p.path),
+            Expr::Call(c) => {
+                matches!(&*c.func, Expr::Path(p) if p.qself.is_none() && names_other(&p.path))
+            }
+            Expr::Struct(s) => s.qself.is_none() && names_other(&s.path),
+            _ => false,
+        }
+    }
+
+    /// A call by path plainly on another type: `<B as Tr>::f` with `B` not `Self`, or `B::f`.
+    fn other_path(&self, p: &ExprPath) -> bool {
+        if let Some(q) = &p.qself {
+            return !self.may_be_self(&q.ty);
+        }
+        let segs = &p.path.segments;
+        segs.len() == 2 && p.path.leading_colon.is_none() && self.others.contains(&segs[0].ident)
+    }
+
+    /// `Self`, or a path whose last segment may name the impl's self type.
+    fn may_be_self(&self, ty: &Type) -> bool {
+        match crate::names::strip_parens(ty) {
+            Type::Path(TypePath { qself: None, path }) => {
+                let Some(last) = path.segments.last() else {
+                    return true;
+                };
+                last.ident == "Self"
+                    || self.own_head.is_some_and(|h| {
+                        let (h, l) = (crate::helper::unraw(h), crate::helper::unraw(&last.ident));
+                        h == l || h.starts_with(&format!("__DecycleNat_{l}_"))
+                    })
+            }
+            Type::Path(_) | Type::Macro(_) | Type::Infer(_) | Type::Verbatim(_) => true,
+            _ => false,
+        }
+    }
+
+    fn tokens(&mut self, tokens: TokenStream) {
+        for tt in tokens {
+            match tt {
+                proc_macro2::TokenTree::Ident(i) => {
+                    let name = i.to_string();
+                    if self.all.contains(&name) {
+                        self.total += 1;
+                        if self.own.contains(&name) {
+                            self.maybe_self += 1;
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => self.tokens(g.stream()),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for Sites<'_> {
+    fn visit_expr_method_call(&mut self, m: &'ast ExprMethodCall) {
+        let name = m.method.to_string();
+        if self.all.contains(&name) {
+            self.total += 1;
+            if self.own.contains(&name) && !self.other_value(&m.receiver) {
+                self.maybe_self += 1;
+            }
+        }
+        syn::visit::visit_expr_method_call(self, m);
+    }
+
+    fn visit_expr_path(&mut self, p: &'ast ExprPath) {
+        if let Some(last) = p.path.segments.last() {
+            let name = last.ident.to_string();
+            if self.all.contains(&name) && (p.qself.is_some() || p.path.segments.len() > 1) {
+                self.total += 1;
+                if self.own.contains(&name) && !self.other_path(p) {
+                    self.maybe_self += 1;
+                }
+            }
+        }
+        syn::visit::visit_expr_path(self, p);
+    }
+
+    fn visit_macro(&mut self, m: &'ast Macro) {
+        let plain = m
+            .path
+            .get_ident()
+            .is_some_and(|i| PLAIN_MACROS.contains(&i.to_string().as_str()));
+        if !plain {
+            self.unknown = true;
+        }
+        self.tokens(m.tokens.clone());
+    }
+
+    // A nested item does not see the impl's bounds.
+    fn visit_item(&mut self, _: &'ast Item) {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// The error.
+// ---------------------------------------------------------------------------------------------
+
+/// The error for `call` of `node`, through which a run past the floor finds no re-entry fn. `entry`
+/// is where a descent that finds none enters, and `hint` a `recurse_level` from which none does.
+fn report(
+    node: &Node,
+    call: &Call,
+    entry: Option<&Node>,
+    hint: Option<usize>,
+    table: &Table,
+    aliases: &Aliases,
+) {
+    let (tr, ty, targs) = &call.obligation;
+    let wanted = {
+        let targs = (!targs.is_empty()).then(|| quote!(<#(#targs),*>));
+        aliases.shown(&quote!(#ty: #tr #targs))
+    };
+    let (span, lead, needs): (TokenStream, String, &str) = match &node.origins[call.origin] {
+        Origin::Bound(cb) => {
+            let same = quote!(#{&cb.target}).to_string() == quote!(#ty).to_string()
+                && cb.trait_ident == *tr;
+            if same {
+                (
+                    quote!(#{&cb.target}),
+                    "a call here finds no re-entry fn and panics".to_string(),
+                    "proving this bound",
+                )
+            } else {
+                (
+                    quote!(#{&cb.target}),
+                    format!(
+                        "a call through this bound finds no re-entry fn for `{wanted}` and panics"
+                    ),
+                    "proving it",
+                )
+            }
+        }
+        Origin::SelfCall => (
+            quote!(#{&node.im.self_ty}),
+            format!("a call on `Self` here finds no re-entry fn for `{wanted}` and panics"),
+            "proving it",
+        ),
+    };
     let depth = "set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)";
+    let entry_note = entry.map(|e| {
+        let targs = impl_trait_args(e.im);
+        let targs = (!targs.is_empty()).then(|| quote!(<#(#targs),*>));
+        let tr = &e.trait_.ident;
+        let ty = &e.im.self_ty;
+        format!(
+            "a run that enters the cycle at `{}` gets there with no frame registering it",
+            aliases.shown(&quote!(#ty: #tr #targs))
+        )
+    });
+    let hint_note = hint.map(|level| {
+        format!("from `recurse_level = {level}` on, a frame that registers it comes first")
+    });
+    let mut reach = reachable_side_bounds(node.im, ty, tr, targs, table);
+    if let (Reach::Stated, Origin::Bound(cb)) = (&reach, &node.origins[call.origin]) {
+        // A chain through a wrapper: what a type further down needs. A part outside the cycle
+        // (bridged, or a premise) has no floor.
+        if let Some(further) = chain(node.im, cb, table, &cycle_self_heads(table), usize::MAX)
+            .into_iter()
+            .filter(|e| {
+                !covering_headers(node, &e.trait_ident, &e.ty, &e.targs, table, aliases).is_empty()
+            })
+            .map(|e| reachable_side_bounds(node.im, &e.ty, &e.trait_ident, &e.targs, table))
+            .find(|r| !matches!(r, Reach::Stated))
+        {
+            reach = further;
+        }
+    }
     match reach {
-        Reach::Stated => {}
         Reach::Missing(missing) => {
             let missing = missing
                 .iter()
@@ -172,18 +1452,122 @@ fn report(im: &ItemImpl, cb: &CyclicBound, replacing_table: &Table, aliases: &Al
                 .collect::<Vec<_>>()
                 .join(", ");
             emit_error!(
-                &cb.target,
-                "decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state {}, which proving this bound needs, so it cannot register the re-entry fn",
-                missing;
-                help = "add {} to this impl's `where` clause, or {}", missing, depth
+                span,
+                "decycle: past the floor, {}: this impl does not state {}, which {} needs, so it cannot register the re-entry fn",
+                lead, missing, needs;
+                help = "add {} to this impl's `where` clause, or {}", missing, depth;
+                note =? entry_note;
+                note =? hint_note
             );
         }
-        Reach::Unknown => emit_error!(
-            &cb.target,
-            "decycle: past the floor, a call here finds no re-entry fn and panics: decycle cannot tell whether this impl states what proving this bound needs, so it does not register the re-entry fn";
-            help = "{}", depth
+        Reach::Unknown(Some(unmatched)) => {
+            let (utr, uty, utargs) = *unmatched;
+            let unmatched = {
+                let utargs = (!utargs.is_empty()).then(|| quote!(<#(#utargs),*>));
+                aliases.shown(&quote!(#uty: #utr #utargs))
+            };
+            // The registering impl's parameters the unmatched bound names: `V` in `B: Tr<V>`.
+            let named = idents_in(quote!(#uty #(#utargs)*));
+            let params: Vec<String> = node
+                .im
+                .generics
+                .type_params()
+                .filter(|p| named.contains(&p.ident.to_string()))
+                .map(|p| format!("`{}`", p.ident))
+                .collect();
+            let every = if params.is_empty() {
+                "for every value of this impl's parameters".to_string()
+            } else {
+                format!("for every {}", params.join(", "))
+            };
+            let covers = covering_headers(node, &utr, &uty, &utargs, table, aliases);
+            let covers_note = (!covers.is_empty()).then(|| {
+                format!(
+                    "the impls that may match it cover only {}",
+                    covers.join(", ")
+                )
+            });
+            emit_error!(
+                span,
+                "decycle: past the floor, {}: this impl cannot register the re-entry fn, since no impl matches `{}` {}, and no frame above it is sure to register it first",
+                lead, unmatched, every;
+                help = "narrow the bound to what an impl covers, or {}", depth;
+                note =? covers_note;
+                note =? entry_note;
+                note =? hint_note
+            )
+        }
+        Reach::Unknown(None) => emit_error!(
+            span,
+            "decycle: past the floor, {}: decycle cannot tell whether this impl states what {} needs, so it does not register the re-entry fn",
+            lead, needs;
+            help = "{}", depth;
+            note =? entry_note;
+            note =? hint_note
+        ),
+        Reach::Stated => emit_error!(
+            span,
+            "decycle: past the floor, {}: this impl does not register the re-entry fn, and no frame above it is sure to register it first",
+            lead;
+            help = "{}", depth;
+            note =? entry_note;
+            note =? hint_note
         ),
     }
+}
+
+/// Every ident in `tokens`.
+fn idents_in(tokens: TokenStream) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for tt in tokens {
+        match tt {
+            proc_macro2::TokenTree::Ident(i) => {
+                out.insert(i.to_string());
+            }
+            proc_macro2::TokenTree::Group(g) => out.extend(idents_in(g.stream())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The headers of the impls of `tr` that `ty: tr<targs>`, in `node`'s terms, may be an instance
+/// of, each as `Self: Tr<args>`.
+fn covering_headers(
+    node: &Node,
+    tr: &Ident,
+    ty: &Type,
+    targs: &[GenericArgument],
+    table: &Table,
+    aliases: &Aliases,
+) -> Vec<String> {
+    let Some((_, _, impls)) = table.get(tr) else {
+        return Vec::new();
+    };
+    let wanted = node.reader().obligation(tr, ty, targs);
+    impls
+        .iter()
+        .filter_map(|cand| {
+            let vars: HashMap<String, usize> = cand
+                .generics
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    GenericParam::Type(t) => Some(t.ident.to_string()),
+                    GenericParam::Const(c) => Some(c.ident.to_string()),
+                    GenericParam::Lifetime(_) => None,
+                })
+                .enumerate()
+                .map(|(i, n)| (n, i))
+                .collect();
+            let cargs = impl_trait_args(cand);
+            let header = Reader { vars: &vars }.obligation(tr, &cand.self_ty, &cargs);
+            let self_ty = &cand.self_ty;
+            let cargs = (!cargs.is_empty()).then(|| quote!(<#(#cargs),*>));
+            may_unify(&header, vars.len(), &wanted, node.nvars)
+                .then(|| format!("`{}`", aliases.shown(&quote!(#self_ty: #tr #cargs))))
+        })
+        .collect()
 }
 
 /// The aliases a module's member types get (`__DecycleNat_<name>_<module>`), to read them back as

@@ -92,7 +92,7 @@ fn is_bare_param(ty: &Type, params: &HashSet<Ident>) -> bool {
 }
 
 /// Whether `ty` mentions one of `idents` as a single-segment path.
-fn mentions(ty: &Type, idents: &HashSet<Ident>) -> bool {
+pub(super) fn mentions(ty: &Type, idents: &HashSet<Ident>) -> bool {
     struct V<'a>(&'a HashSet<Ident>, bool);
     impl<'ast> syn::visit::Visit<'ast> for V<'_> {
         fn visit_path(&mut self, p: &'ast Path) {
@@ -110,13 +110,13 @@ fn mentions(ty: &Type, idents: &HashSet<Ident>) -> bool {
     v.1
 }
 
-fn mentions_self(ty: &Type) -> bool {
+pub(super) fn mentions_self(ty: &Type) -> bool {
     mentions(ty, &HashSet::from([Ident::new("Self", Span::call_site())]))
 }
 
 /// The bare routed-trait bounds of `im` that its ranked copies rank-lower (those
 /// `remove_cyclic_bounds` strips), inline bounds included: `(target, trait, args, has_binder)`.
-fn cyclic_requirements(
+pub(super) fn cyclic_requirements(
     im: &ItemImpl,
     table: &Table,
     heads: &HashSet<Ident>,
@@ -251,7 +251,7 @@ fn floor_keeps_cyclic_bound(im: &ItemImpl, table: &Table) -> bool {
 
 /// The ranked supertraits of `trait_`, with their arguments at the instantiation `targs`: what a
 /// ranked impl of `trait_` at `targs` also demands.
-fn ranked_supers(
+pub(super) fn ranked_supers(
     trait_: &ItemTrait,
     targs: &[GenericArgument],
     table: &Table,

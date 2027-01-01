@@ -135,6 +135,38 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   it (`&'r Item`, `Item`, `&'r Open`, `&'r Close`) have frames of `impl for &'x X`, which register
   nothing, so a run past the floor panicked. Now the frame naming a wrapper under a binder registers
   the types below it, as it did without a binder.
+- **Ranked: a cycle through a bound more general than the impl it reaches runs past the floor.**
+  Take `impl<V> Tr<V> for X where A: Tr<V>`, `impl<V> Tr<V> for A where B: Tr<V>` and
+  `impl<T> Tr<(T, u8)> for B where X: Tr<(T, u8)>`. `B` implements `Tr<V>` only when `V` is a pair,
+  so neither `X`'s frames nor `A`'s can register the re-entry fn of the member they call. A run past
+  the floor panicked ("re-entry fn not registered"), at the default `recurse_level` too. Now a frame
+  also registers what its bounds reach further down the cycle, where the frame that calls it
+  cannot: here `B`'s frames register `A`'s fn, at `(T, u8)`. Where no frame above the floor can, the
+  build fails instead: here at `recurse_level = 1` and `2`, with a note that from
+  `recurse_level = 3` on a frame that registers it always comes first. With two members
+  (`impl<V> Tr<Vec<V>> for A`) it runs at the default level, and fails to build at
+  `recurse_level = 1`, where it used to panic.
+- **Ranked: the check for a floor that no frame registers follows every call.** The check added
+  above ("a run past the floor that would find no re-entry fn is a compile error") followed only
+  the cyclic bounds as written. It missed a call on `Self` (through the rank-lowered `Self`
+  bound), the types below a wrapper the module implements, a supertrait's method called on another
+  member (`a.base()` through `A: Eval` with `trait Eval: Base`), and a frame that registered the
+  impl at another instantiation than the floor's. Such programs compiled, and panicked past the
+  floor. Now each of these is followed, with the types the descent fixes, and the build fails with
+  such an error where no frame registers the fn first. Two changes make more of them run instead:
+  - an impl whose ranked frames cannot register their own fn (a side bound its chain needs cannot
+    be copied to it) registers it in its public impl, on entry. So a descent of calls on `Self`
+    from there finds it;
+  - a frame registers the types further down the cycle that its chain reaches and another frame
+    needs, as in the entry above. With `impl Eval for Expr where Term: Size<Leaf>` and
+    `impl<T> Size<T> for Term where Expr: Eval, T::Out: Clone`, `Expr` cannot register
+    `Term<Leaf>` (`T::Out: Clone` is not copied to it), and a frame of `Term<T>` registers only
+    `Term<T>`. Now the frames of `Term<T>` also register `Term<Leaf>`.
+
+  decycle reads a call on `Self` from the body: a call whose receiver or qualified type is plainly
+  another member (`B.step(n)`, `<B as Tr>::f(b)`) is not one, and one call of the cycle's methods
+  either calls `Self` or goes down a bound, never both. Cycles whose frames all register what they
+  call emit the same code as before.
 
 ## [0.9.2] — 2027-01-02
 

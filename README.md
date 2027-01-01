@@ -397,7 +397,9 @@ that calls `Leaf` itself fails with `E0283`.
 
 If the module implements the wrapper itself (`impl<X: Loop, Y: Loop> Loop for (X, Y)`), the engine
 keeps the whole bound, and adds what that impl needs of the other parts as premises
-(`crate::other::Leaf: Loop`). Then `(B, crate::other::Leaf).step(n)` works at any depth. For this,
+(`crate::other::Leaf: Loop`). The members inside are bounded only as far as that impl needs them:
+with `impl<X, Y> Loop for (X, Y)`, `(B, u8): Loop` asks nothing of `B`, so the impl naming the pair
+does not get `B`'s side bounds. Then `(B, crate::other::Leaf).step(n)` works at any depth. For this,
 each part outside the cycle gets a ranked impl, which must not overlap another impl. So name each
 part by its path, once. A part named through a `use .. as` rename, a type alias or a relative path,
 a part named in two ways, or a part whose path ends like a type the module implements

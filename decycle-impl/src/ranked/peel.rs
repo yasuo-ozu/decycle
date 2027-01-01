@@ -26,6 +26,12 @@
 //! is known and added as premises (`crate::other::Leaf: Tr` for the pair above). They follow from
 //! the bound through that impl, and the frame needs them to register bridges. `wrapper` decides
 //! whether the chain can be ranked; if not, it drops the bound again.
+//!
+//! A member inside such a wrapper is an edge only as far as the wrapper's impl demands it. With
+//! `impl<X, Y> Tr for (X, Y)`, `(B, u8): Tr` needs nothing of `B`: it stays whole with no edge to
+//! `B`, and `B`'s premises do not reach the impl naming the pair. With `impl<X: Tr, Y> Tr for
+//! (X, Y)`, the edge is `B: Tr`. A demand on a part that is itself a wrapper is peeled the same
+//! way. When the impl's demands cannot be read, every member inside the wrapper is an edge.
 
 use std::collections::HashSet;
 use syn::punctuated::Punctuated;
@@ -35,23 +41,34 @@ use syn::{
 };
 use template_quote::quote;
 
-/// What the impl of a wrapper kept whole demands of its non-member parts.
-pub(crate) type WholePremises<'a> = dyn Fn(&Type, &TypeParamBound) -> Vec<(Type, TraitBound)> + 'a;
+use crate::ranked::finalize::wrapper::WholeDemands;
+
+/// What the impl of a wrapper kept whole demands of its parts.
+pub(crate) type WholeDemandsOf<'a> = dyn Fn(&Type, &TypeParamBound) -> WholeDemands + 'a;
+
+/// How many wrappers deep a kept wrapper's demands are followed. Past that, every member inside
+/// is an edge.
+const WRAPPER_DEPTH: usize = 8;
 
 /// Rewrite every peelable cyclic bound of `item_impl` in place.
 ///
 /// `keep_whole(ty, bound)` says whether an impl taken over implements the shape of `ty` (a wrapper
 /// around a member, in bare spelling) for `bound`. The outermost such wrapper is kept whole next
-/// to the members. `whole_premises(ty, bound)` gives what that impl demands of the non-member
-/// parts, which become premises beside it.
+/// to the members. `whole_demands(ty, bound)` gives what that impl demands of the wrapper's parts:
+/// of the non-member parts, premises beside it; of the member parts, the edges to the members.
 pub(crate) fn peel_cyclic_bounds(
     item_impl: &mut ItemImpl,
     all_traits: &HashSet<Ident>,
     cycle_self_heads: &HashSet<Ident>,
     is_local_target: &dyn Fn(&Type) -> bool,
     keep_whole: &dyn Fn(&Type, &TypeParamBound) -> bool,
-    whole_premises: &WholePremises<'_>,
+    whole_demands: &WholeDemandsOf<'_>,
 ) {
+    let cx = Cx {
+        heads: cycle_self_heads,
+        keep_whole,
+        whole_demands,
+    };
     let params = crate::names::type_param_idents(&item_impl.generics);
     // A type parameter that shadows a member's name would read as the member below.
     let shadows_member = params.iter().any(|p| cycle_self_heads.contains(p));
@@ -121,27 +138,33 @@ pub(crate) fn peel_cyclic_bounds(
         // The predicate's `for<'a>` binder comes along: a peeled target may use a bound lifetime
         // (`for<'a> Wrapper<Sub<'a>>: Tr` ⇒ `for<'a> Sub<'a>: Tr`), else undeclared (E0261).
         let binder = &pt.lifetimes;
-        // Each member is an edge. The rest of the wrapper gets no bound.
-        for target in targets {
-            push(syn::parse_quote!(#binder #target: #(#cyclic)+*), &mut out);
+        // Each member is an edge, unless it is inside a wrapper kept whole, whose impl says which
+        // of its members are. The rest of the wrapper gets no bound.
+        let mut edges = Edges::default();
+        // The wrappers kept whole, each after the premises its impl demands of the other parts.
+        let mut whole: Vec<WherePredicate> = Vec::new();
+        for b in &cyclic {
+            if shadows_member {
+                targets.iter().for_each(|t| edges.add(t, b));
+                continue;
+            }
+            let (wrappers, loose) = cx.split(&pt.bounded_ty, b);
+            loose.iter().for_each(|t| edges.add(t, b));
+            for w in wrappers {
+                let demands = whole_demands(&w, b);
+                cx.demanded_edges(&w, b, demands.members, 0, &mut edges);
+                for (part, tb) in demands.premises {
+                    whole.push(syn::parse_quote!(#binder #part: #tb));
+                }
+                whole.push(syn::parse_quote!(#binder #w: #b));
+            }
+        }
+        for (target, bounds) in edges.0 {
+            push(syn::parse_quote!(#binder #target: #(#bounds)+*), &mut out);
         }
         // Keep the outermost wrapper an impl taken over implements, for each bound.
-        if !shadows_member {
-            for b in &cyclic {
-                let mut kept = Vec::new();
-                kept_wrappers(
-                    &pt.bounded_ty,
-                    cycle_self_heads,
-                    &|ty| keep_whole(ty, b),
-                    &mut kept,
-                );
-                for w in kept {
-                    for (part, tb) in whole_premises(&w, b) {
-                        push(syn::parse_quote!(#binder #part: #tb), &mut out);
-                    }
-                    push(syn::parse_quote!(#binder #w: #b), &mut out);
-                }
-            }
+        for p in whole {
+            push(p, &mut out);
         }
         // An unrelated bound (`T: Tr + Clone`) stays on the original type. Peeling it would move
         // a constraint onto a different type.
@@ -151,6 +174,88 @@ pub(crate) fn peel_cyclic_bounds(
         }
     }
     where_clause.predicates = out;
+}
+
+/// The member edges of one predicate: each target in first-appearance order, with its bounds.
+#[derive(Default)]
+struct Edges(Vec<(Type, Vec<TypeParamBound>)>);
+
+impl Edges {
+    fn add(&mut self, target: &Type, bound: &TypeParamBound) {
+        let (t, b) = (quote!(#target).to_string(), quote!(#bound).to_string());
+        match self
+            .0
+            .iter_mut()
+            .find(|(have, _)| quote!(#have).to_string() == t)
+        {
+            Some((_, bounds)) => {
+                if !bounds.iter().any(|have| quote!(#have).to_string() == b) {
+                    bounds.push(bound.clone());
+                }
+            }
+            None => self.0.push((target.clone(), vec![bound.clone()])),
+        }
+    }
+}
+
+/// What the peel reads a wrapper against.
+struct Cx<'a> {
+    heads: &'a HashSet<Ident>,
+    keep_whole: &'a dyn Fn(&Type, &TypeParamBound) -> bool,
+    whole_demands: &'a WholeDemandsOf<'a>,
+}
+
+impl Cx<'_> {
+    /// The wrappers inside `ty` kept whole under `bound` (`kept_wrappers`), and the members
+    /// outside them, in bare spelling.
+    fn split(&self, ty: &Type, bound: &TypeParamBound) -> (Vec<Type>, Vec<Type>) {
+        let mut kept = Vec::new();
+        kept_wrappers(ty, self.heads, &|w| (self.keep_whole)(w, bound), &mut kept);
+        let mut loose = cycle_types_within(ty, self.heads);
+        for inside in kept.iter().flat_map(|w| cycle_types_within(w, self.heads)) {
+            let inside = quote!(#inside).to_string();
+            if let Some(k) = loose.iter().position(|t| quote!(#t).to_string() == inside) {
+                loose.remove(k);
+            }
+        }
+        (kept, loose)
+    }
+
+    /// Add the edges of `w`, kept whole under `bound`, to the members inside it: those its impl
+    /// demands (`members`), or all of them when that is not known.
+    fn demanded_edges(
+        &self,
+        w: &Type,
+        bound: &TypeParamBound,
+        members: Option<Vec<(Type, TraitBound)>>,
+        depth: usize,
+        edges: &mut Edges,
+    ) {
+        let Some(members) = members.filter(|_| depth < WRAPPER_DEPTH) else {
+            for t in cycle_types_within(w, self.heads) {
+                edges.add(&t, bound);
+            }
+            return;
+        };
+        for (part, tb) in members {
+            let b = TypeParamBound::Trait(tb);
+            // A member's head: the edge itself.
+            if crate::names::local_type_head_ident(&part).is_some_and(|h| self.heads.contains(&h)) {
+                let mut part = part;
+                if let Type::Path(TypePath { qself: None, path }) = &mut part {
+                    crate::names::strip_leading_self(path);
+                }
+                edges.add(&part, &b);
+                continue;
+            }
+            let (wrappers, loose) = self.split(&part, &b);
+            loose.iter().for_each(|t| edges.add(t, &b));
+            for inner in wrappers {
+                let demands = (self.whole_demands)(&inner, &b);
+                self.demanded_edges(&inner, &b, demands.members, depth + 1, edges);
+            }
+        }
+    }
 }
 
 /// The outermost wrappers inside `ty` (itself included) that contain a member, are not one, and

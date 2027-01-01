@@ -122,19 +122,25 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   impl it is written into, are compile errors. A node's trait must be routed by its last segment
   (`#[decycle] trait` or `#[decycle] use`), and that name must be the trait: the module's own trait
   for a path to the module's own item, or a `#[decycle] use` of the same path
-  (`#[decycle] use ::syan::Parse;` for `::syan::Parse<A>`). Otherwise it is a compile error that
-  says so; two node traits with one last segment are a compile error too. Premises are copied as
-  written. A bound on a type parameter is copied as written too, so one that spells a node's trait
-  by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked
-  engine fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the
-  node types a bound names, so a bound on a projection that names none (`<Alias as Proj>::Y: Tr`,
-  with `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph
-  (`E0275`); `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header (one per `#[cfg]`, say) are
-  one node each, and take the nodes of that header in order; two or more such nodes and another
-  number of such impls are a compile error. A malformed hand-built graph (a node with an empty type
-  or trait, an `in_module = true` node whose type is not a path) is a compile error too. Each such
-  error comes with the module as given, its `#[decycle]` markers taken, so code that uses the
-  module's items gets no follow-on `E0432`. There is no `module = path` form.
+  (`#[decycle] use ::syan::Parse;` for `::syan::Parse<A>`). A `#[decycle] use` under another name,
+  such as a trampoline announced with `macro_name`
+  (`#[decycle] use ::syan::__tramp_Parse as Parse;`), is taken for any trait of that name, spelled
+  by its own path or by a re-export, since which trait it leads to cannot be seen from the module,
+  unless the module declares a trait of that name itself. Otherwise it is a compile error that says
+  so, which does not suggest a `#[decycle] use` of the trait's own path (the ranked engine finds no
+  macro there when the trampoline has another name); two node traits with one last segment are a
+  compile error too. Premises are copied as written. A bound on a type parameter is copied as
+  written too, so one that spells a node's trait by path
+  (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked engine
+  fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the node
+  types a bound names, so a bound on a projection that names none (`<Alias as Proj>::Y: Tr`, with
+  `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph (`E0275`);
+  `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header (one per `#[cfg]`, say) are one node
+  each, and take the nodes of that header in order; two or more such nodes and another number of
+  such impls are a compile error. A malformed hand-built graph (a node with an empty type or trait,
+  an `in_module = true` node whose type is not a path) is a compile error too. Each such error comes
+  with the module as given, its `#[decycle]` markers taken, so code that uses the module's items
+  gets no follow-on `E0432`. There is no `module = path` form.
 
 ### Fixed
 

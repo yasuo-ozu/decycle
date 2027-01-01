@@ -54,7 +54,12 @@ use template_quote::{quote, ToTokens};
 /// (`#[decycle] trait` or `#[decycle] use`), and must be that trait: the module's own
 /// `#[decycle] trait` when the path names the module's own item (bare, `self::Tr`, or
 /// `crate::ast::Tr` in `mod ast`), or a `#[decycle] use` of the same path (`::syan::Parse` for
-/// `#[decycle] use ::syan::Parse;`). Otherwise it is an error.
+/// `#[decycle] use ::syan::Parse;`). A `#[decycle] use` under another name, such as a trampoline
+/// announced with `macro_name` (`#[decycle] use ::syan::__tramp_Parse as Parse;`), is taken for
+/// any trait with that last segment, spelled by its own path or by a re-export: which trait the
+/// trampoline leads to cannot be seen from the module. That holds unless the module declares a
+/// trait of that name itself (`#[decycle]` or not), which the name then means. Otherwise it is an
+/// error.
 ///
 /// For an edge to an `in_module = false` node, the bound is the node as the graph holds it. For an
 /// edge to an `in_module = true` node, it is that impl's self type and trait. Each bound is
@@ -295,16 +300,29 @@ fn located_at(pred: &WherePredicate, here: Span) -> WherePredicate {
         .expect("a where predicate parses again after its tokens are moved")
 }
 
-/// What names mean in the module, as far as the rebuild needs: its name, the types it declares,
-/// and the traits it routes.
+/// What names mean in the module, as far as the rebuild needs: its name, the types and traits it
+/// declares, and the traits it routes.
 struct Scope {
     ident: Ident,
     /// The idents of the module's own structs, enums, unions and type aliases.
     types: HashSet<Ident>,
-    /// Each name a routed trait has here: `None` for the module's own `#[decycle] trait`, or the
-    /// path a `#[decycle] use` binds it to (`crate::outer::Tr` for
-    /// `#[decycle] use crate::outer::Tr;`).
-    routes: HashMap<Ident, Option<Path>>,
+    /// The idents of the module's own traits, `#[decycle]` or not.
+    traits: HashSet<Ident>,
+    /// How each name a routed trait has here is routed.
+    routes: HashMap<Ident, Route>,
+}
+
+/// How a trait is routed by a name in the module.
+enum Route {
+    /// The module's own `#[decycle] trait`.
+    Own,
+    /// A `#[decycle] use` under the name of what it uses, with the path it binds the name to
+    /// (`crate::outer::Tr` for `#[decycle] use crate::outer::Tr;`).
+    Use(Path),
+    /// A `#[decycle] use` under another name (`#[decycle] use crate::outer::__tramp_Tr as Tr;`): a
+    /// trampoline announced with `macro_name`, or an alias. Which trait it leads to cannot be seen
+    /// from the module, through re-exports.
+    Rename,
 }
 
 impl Scope {
@@ -318,6 +336,7 @@ impl Scope {
         let mut scope = Scope {
             ident: module.ident.clone(),
             types: HashSet::new(),
+            traits: HashSet::new(),
             routes: HashMap::new(),
         };
         for item in module.content.iter().flat_map(|(_, items)| items) {
@@ -328,12 +347,20 @@ impl Scope {
                 | Item::Type(syn::ItemType { ident, .. }) => {
                     scope.types.insert(ident.clone());
                 }
-                Item::Trait(t) if marked(&t.attrs) => {
-                    scope.routes.insert(t.ident.clone(), None);
+                Item::Trait(t) => {
+                    scope.traits.insert(t.ident.clone());
+                    if marked(&t.attrs) {
+                        scope.routes.insert(t.ident.clone(), Route::Own);
+                    }
                 }
                 Item::Use(u) if marked(&u.attrs) => {
                     for (local, path) in use_bindings(u) {
-                        scope.routes.insert(local, Some(path));
+                        let route = if local == *last_ident(&path) {
+                            Route::Use(path)
+                        } else {
+                            Route::Rename
+                        };
+                        scope.routes.insert(local, route);
                     }
                 }
                 _ => {}
@@ -367,48 +394,54 @@ impl Scope {
     }
 
     /// Whether the node trait `path` is routed here by its last segment, and that name is it: the
-    /// module's own `#[decycle] trait` when `path` names the module's own item, or a
-    /// `#[decycle] use` of the same path.
+    /// module's own `#[decycle] trait` when `path` names the module's own item, a `#[decycle] use`
+    /// of the same path, or a `#[decycle] use` under another name (a trampoline) in a module that
+    /// declares no trait of that name.
     fn check_trait(&self, path: &Path) -> syn::Result<()> {
         let name = last_ident(path);
-        let mut bare = path.clone();
-        if let Some(last) = bare.segments.last_mut() {
-            last.arguments = PathArguments::None;
-        }
-        let route = match self.routes.get(name) {
-            Some(route) => route,
-            None => {
-                return Err(syn::Error::new(
-                    path.span(),
-                    format!(
-                        "decycle: the trait `{}` of the graph is not routed in this module by its \
-                         last segment; add `#[decycle] use {};` (or mark the module's trait \
-                         `#[decycle]`)",
-                        PathKey::from_ref(path),
-                        written(&bare)
-                    ),
-                ))
+        let Some(route) = self.routes.get(name) else {
+            let mut bare = path.clone();
+            if let Some(last) = bare.segments.last_mut() {
+                last.arguments = PathArguments::None;
             }
+            return Err(syn::Error::new(
+                path.span(),
+                format!(
+                    "decycle: the trait `{}` of the graph is not routed in this module by its last \
+                     segment; add `#[decycle] use {};` (or mark the module's trait `#[decycle]`)",
+                    PathKey::from_ref(path),
+                    written(&bare)
+                ),
+            ));
         };
-        let is_it = self.names_own(path, |_| true)
-            || route
-                .as_ref()
-                .is_some_and(|used| PathKey::from_ref(used) == PathKey::from_ref(path));
-        if is_it {
+        if self.names_own(path, |_| true) {
             return Ok(());
         }
-        let here = match route {
-            Some(used) => format!("`{}`", PathKey::from_ref(used)),
-            None => "the module's own trait".to_string(),
+        let advice = match route {
+            Route::Use(used) if PathKey::from_ref(used) == PathKey::from_ref(path) => return Ok(()),
+            // Where a trampoline leads cannot be seen from here, so it is trusted, unless the
+            // module declares a trait of this name: the name means that trait.
+            Route::Rename if !self.traits.contains(name) => return Ok(()),
+            Route::Use(used) => {
+                let used = PathKey::from_ref(used);
+                format!(
+                    "`{used}`; if the impls mean that trait, spell it `{used}`, or else route the \
+                     trampoline of `{}` as `{name}` instead \
+                     (`#[decycle] use path::to::trampoline as {name};`)",
+                    PathKey::from_ref(path)
+                )
+            }
+            Route::Own | Route::Rename => format!(
+                "the module's own trait; if the impls mean that trait, spell it `{name}`, or else \
+                 give the module's trait another name"
+            ),
         };
         Err(syn::Error::new(
             path.span(),
             format!(
                 "decycle: the trait `{}` of the graph would be spelled `{name}` in this module, \
-                 but `{name}` here is {here}; route the trait by its own path: \
-                 `#[decycle] use {};`",
-                PathKey::from_ref(path),
-                written(&bare)
+                 but `{name}` here is {advice}",
+                PathKey::from_ref(path)
             ),
         ))
     }

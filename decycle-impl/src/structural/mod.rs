@@ -61,14 +61,18 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// wherever the node type is (`[Box<Value<S>>; 2]`). A node type is the module's own when it is
 /// written bare or `self::X`, or through a module of this module's name to a type the module
 /// declares (`crate::ast::Expr` in `mod ast`); any other path (`crate::other::Leaf`) is left as
-/// written, and its impl is emitted as written. `analyze_items` makes an edge to an
-/// `in_module = true` node only for a bound spelled as its self type and trait; a hand-built graph
-/// should too. The impl's own where clause is not read. A bound on a type parameter that spells a
-/// node's trait by path is copied as written, and the engine reads it as an opt-out; spell such a
-/// bound bare. A bound on a projection that names no node type (`<Alias as Proj>::Y: Tr`) is no
-/// cycle bound to the engine, even when a custom `peel` puts it in the graph, and the cycle fails
-/// with `E0275`. A compile error of the rewrite comes with the module as given, its `#[decycle]`
-/// markers taken.
+/// written, and its impl is emitted as written. A node's trait must be routed by its last segment
+/// and be that trait: the module's own `#[decycle] trait` for a path to the module's own item, a
+/// `#[decycle] use` of the same path, or a `#[decycle] use` under another name, such as a
+/// trampoline announced with `macro_name` (`#[decycle] use path::to::__tramp_Tr as Tr;`), which is
+/// taken for any trait named `Tr` unless the module declares a trait `Tr` itself. `analyze_items`
+/// makes an edge to an `in_module = true` node only for a bound spelled as its self type and trait;
+/// a hand-built graph should too. The impl's own where clause is not read. A bound on a type
+/// parameter that spells a node's trait by path is copied as written, and the engine reads it as an
+/// opt-out; spell such a bound bare. A bound on a projection that names no node type
+/// (`<Alias as Proj>::Y: Tr`) is no cycle bound to the engine, even when a custom `peel` puts it in
+/// the graph, and the cycle fails with `E0275`. A compile error of the rewrite comes with the
+/// module as given, its `#[decycle]` markers taken.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,

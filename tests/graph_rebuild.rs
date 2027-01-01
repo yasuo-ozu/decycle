@@ -315,10 +315,19 @@ fn a_bare_spelling_that_names_a_type_parameter_is_an_error() {
 
 /// A node trait is spelled by its last segment, so that name must be routed here and be that trait:
 /// the module's own `#[decycle] trait` for a path to the module's own item, or a `#[decycle] use`
-/// of the same path. Otherwise the impl would move to another trait: an error.
+/// of the same path. Otherwise the impl would move to another trait: an error. The message does not
+/// suggest a `#[decycle] use` of the trait's own path, where the ranked engine finds no macro when
+/// the trait's trampoline has another name.
 #[test]
 fn a_trait_whose_name_here_is_another_trait_is_an_error() {
-    let cases: [(ItemMod, &str); 2] = [
+    let other_use = "decycle: the trait `crate::a::Tr` of the graph would be spelled `Tr` in this \
+                     module, but `Tr` here is `crate::b::Tr`; if the impls mean that trait, spell \
+                     it `crate::b::Tr`, or else route the trampoline of `crate::a::Tr` as `Tr` \
+                     instead (`#[decycle] use path::to::trampoline as Tr;`)";
+    let own_trait = "decycle: the trait `crate::a::Tr` of the graph would be spelled `Tr` in this \
+                     module, but `Tr` here is the module's own trait; if the impls mean that \
+                     trait, spell it `Tr`, or else give the module's trait another name";
+    let cases: [(ItemMod, &str); 4] = [
         (
             parse_quote! {
                 mod m {
@@ -326,9 +335,17 @@ fn a_trait_whose_name_here_is_another_trait_is_an_error() {
                     impl crate::a::Tr for Expr {}
                 }
             },
-            "decycle: the trait `crate::a::Tr` of the graph would be spelled `Tr` in this module, \
-             but `Tr` here is `crate::b::Tr`; route the trait by its own path: \
-             `#[decycle] use crate::a::Tr;`",
+            other_use,
+        ),
+        // `as` under the same name is the plain `use`.
+        (
+            parse_quote! {
+                mod m {
+                    #[decycle] use crate::b::Tr as Tr;
+                    impl crate::a::Tr for Expr {}
+                }
+            },
+            other_use,
         ),
         (
             parse_quote! {
@@ -337,9 +354,19 @@ fn a_trait_whose_name_here_is_another_trait_is_an_error() {
                     impl crate::a::Tr for Expr {}
                 }
             },
-            "decycle: the trait `crate::a::Tr` of the graph would be spelled `Tr` in this module, \
-             but `Tr` here is the module's own trait; route the trait by its own path: \
-             `#[decycle] use crate::a::Tr;`",
+            own_trait,
+        ),
+        // A trampoline routed as `Tr` does not change what `Tr` names in a module that declares a
+        // trait `Tr`, marked or not.
+        (
+            parse_quote! {
+                mod m {
+                    pub trait Tr {}
+                    #[decycle] use crate::a::__tramp_Tr as Tr;
+                    impl crate::a::Tr for Expr {}
+                }
+            },
+            own_trait,
         ),
     ];
     for (m, message) in cases {
@@ -364,6 +391,43 @@ fn a_trait_whose_name_here_is_another_trait_is_an_error() {
     };
     let out = rewritten(used, &[parse_quote!(crate::a::Tr)]);
     assert!(!out.contains("compile_error"), "{out}");
+}
+
+/// A `#[decycle] use` that renames (`__tramp_Tr as Tr`, a trampoline announced with `macro_name`)
+/// is taken for any node trait named `Tr`, spelled by the trait's own path or by a re-export: where
+/// the trampoline leads cannot be seen from the module. It used to be an error (`Tr` here is
+/// `crate::a::__tramp_Tr`), which suggested `#[decycle] use crate::a::Tr;`, where the ranked engine
+/// finds no macro.
+#[test]
+fn a_trampoline_routed_under_the_traits_name_is_taken() {
+    let spellings: [Path; 2] = [parse_quote!(crate::a::Tr), parse_quote!(crate::api::Tr)];
+    for spelled in spellings {
+        let m: ItemMod = parse_quote! {
+            mod m {
+                use crate::a::Tr;
+                #[decycle] use crate::a::__tramp_Tr as Tr;
+                pub struct Expr;
+                pub struct Stmt;
+                impl<A> #spelled<A> for Expr where Stmt: #spelled<A> {}
+                impl<A> #spelled<A> for Stmt {}
+            }
+        };
+        let expected: ItemMod = parse_quote! {
+            mod m {
+                use crate::a::Tr;
+                #[allow(unused_imports)]
+                use crate::a::__tramp_Tr as Tr;
+                pub struct Expr;
+                pub struct Stmt;
+                impl<A> Tr<A> for Expr where Stmt: Tr<A> {}
+                impl<A> Tr<A> for Stmt {}
+            }
+        };
+        assert_eq!(
+            rewritten(m, &[spelled]),
+            expected.to_token_stream().to_string()
+        );
+    }
 }
 
 /// `Stmt` and `self::Stmt` are two types to the graph, but would both be spelled `Stmt`: an error,

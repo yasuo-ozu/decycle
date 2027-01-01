@@ -1657,6 +1657,121 @@ fn bounds_are_located_in_the_impl_they_are_written_into() {
     assert_eq!(crate::boxed::Tr::depth(&Expr(Stmt, Box::new(Leaf))), 3);
 }
 
+pub mod tramp_defs {
+    /// A trait announced with a trampoline of another name, as a derive crate announces its traits.
+    #[decycle::announce::announce(announce = ::decycle::announce, macro_name = __tramp_Tr)]
+    pub trait Tr<A> {
+        fn depth(&self, a: &A) -> usize;
+    }
+
+    impl<A, T: crate::tramp_api::Tr<A>> crate::tramp_api::Tr<A> for ::std::boxed::Box<T> {
+        fn depth(&self, a: &A) -> usize {
+            (**self).depth(a)
+        }
+    }
+}
+
+/// The trait's re-export, the path a derive spells it by (as syan's derives spell
+/// `::syan::parse::parse::Parse`).
+pub mod tramp_api {
+    pub use crate::tramp_defs::Tr;
+}
+
+/// The trait and its trampoline under one path, one in each namespace.
+pub mod tramp_route {
+    pub use crate::tramp_defs::__tramp_Tr as Tr;
+    pub use crate::tramp_defs::Tr;
+}
+
+/// A cycle through `Box` in a trait announced with `macro_name = __tramp_Tr`, with the impls'
+/// trait spelled `crate::$via::Tr`. `$route` routes the trait in the module. By default, the
+/// trampoline is routed under the trait's name, as `tests/announced_traits.rs` (`via_macro_name`)
+/// does.
+macro_rules! via_trampoline {
+    ($m:ident, $bridge:ident, $via:ident) => {
+        via_trampoline!($m, $bridge, $via, {
+            use crate::tramp_defs::Tr;
+            #[decycle]
+            use crate::tramp_defs::__tramp_Tr as Tr;
+        });
+    };
+    ($m:ident, $bridge:ident, $via:ident, { $($route:tt)* }) => {
+        #[expand_bridge::$bridge(crate::$via::Tr)]
+        pub mod $m {
+            $($route)*
+
+            pub struct Pair(pub Box<Value>);
+            pub enum Value {
+                Lit,
+                Nested(Box<Pair>),
+            }
+
+            impl<A> crate::$via::Tr<A> for Pair
+            where
+                Box<Value>: crate::$via::Tr<A>,
+            {
+                fn depth(&self, a: &A) -> usize {
+                    self.0.depth(a) + 1
+                }
+            }
+
+            impl<A> crate::$via::Tr<A> for Value
+            where
+                Box<Pair>: crate::$via::Tr<A>,
+            {
+                fn depth(&self, a: &A) -> usize {
+                    match self {
+                        Value::Lit => 0,
+                        Value::Nested(p) => p.depth(a),
+                    }
+                }
+            }
+        }
+    };
+}
+
+// The impls spelled by the trait's own path, and by its re-export. The rebuild used to reject both:
+// the path `Tr` is routed by (`crate::tramp_defs::__tramp_Tr`) is not the trait's.
+via_trampoline!(tramp_own_ranked, ranked_with_graph, tramp_defs);
+via_trampoline!(tramp_own_structural, structural_with_graph, tramp_defs);
+via_trampoline!(tramp_api_ranked, ranked_with_graph, tramp_api);
+via_trampoline!(tramp_api_structural, structural_with_graph, tramp_api);
+// Routed by one path that names both the trait and its trampoline, the impls spelled by it.
+via_trampoline!(route_ranked, ranked_with_graph, tramp_route, {
+    #[decycle]
+    use crate::tramp_route::Tr;
+});
+via_trampoline!(route_structural, structural_with_graph, tramp_route, {
+    #[decycle]
+    use crate::tramp_route::Tr;
+});
+
+macro_rules! check_via_trampoline {
+    ($m:ident) => {{
+        use crate::tramp_defs::Tr;
+        use $m::{Pair, Value};
+        let mut v = Value::Lit;
+        for _ in 0..30 {
+            v = Value::Nested(Box::new(Pair(Box::new(v))));
+        }
+        assert_eq!(v.depth(&()), 30, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_trait_routed_by_its_trampoline() {
+    check_via_trampoline!(tramp_own_ranked);
+    check_via_trampoline!(tramp_api_ranked);
+    check_via_trampoline!(route_ranked);
+}
+
+#[test]
+fn structural_takes_a_trait_routed_by_its_trampoline() {
+    check_via_trampoline!(tramp_own_structural);
+    check_via_trampoline!(tramp_api_structural);
+    check_via_trampoline!(route_structural);
+}
+
 /// `recurse_level = 0` is a compile error from both ranked entry points, as from the attribute.
 /// They used to take it: the module compiled, and a call that reached the floor panicked at run
 /// time. The module comes out as given, its markers taken, so code that uses its items gets no

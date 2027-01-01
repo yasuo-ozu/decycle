@@ -525,8 +525,12 @@ pub fn process_module_at(
 ///   into;
 /// - each node's trait must be routed in the module by its last segment, with `#[decycle] trait`
 ///   or `#[decycle] use`, and that name must be the trait: the module's own trait for a path to the
-///   module's own item, or a `#[decycle] use` of the same path. Otherwise the result is a compile
-///   error that says so. Two node traits with one last segment are a compile error too;
+///   module's own item, or a `#[decycle] use` of the same path. A `#[decycle] use` under another
+///   name, such as a trampoline announced with `macro_name`
+///   (`#[decycle] use ::syan::__tramp_Parse as Parse;`), is taken for any trait of that name,
+///   spelled by its own path or by a re-export, unless the module declares a trait of that name
+///   itself. Otherwise the result is a compile error that says so. Two node traits with one last
+///   segment are a compile error too;
 /// - premises are copied as written. A premise that names a routed trait bare, on a type the
 ///   engine takes part in the cycle, is read by the engine as a cycle bound;
 /// - a bound on a type parameter is copied as written too, inline or in the where clause. When it

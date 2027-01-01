@@ -246,3 +246,57 @@ fn a_generic_member_inside_a_named_wrapper_gives_the_other_part_a_premise() {
     fresh(|| assert!(generic_ranked_l1::List::<()>::run(&0u8, 40).is_some()));
     fresh(|| assert!(generic_ranked::Item::<()>::run(&0u8, 41).is_some()));
 }
+
+// The same, where `Item`'s impl also needs `Open: Tr<A>`. `List` reaches `Item` through the pair's
+// bound on its first part, so it gets that premise too, besides `Sep: Tr<A>`.
+macro_rules! generic_with_premise {
+    ($name:ident [$($args:tt)*]) => {
+        #[decycle::decycle($($args)*)]
+        pub mod $name {
+            use crate::other::{Open, Pair, Sep};
+            use core::marker::PhantomData;
+            #[decycle]
+            pub trait Tr<A>: Sized { fn run(a: &A, depth: u32) -> Option<Self>; }
+            pub struct List<S>(pub PhantomData<S>);
+            pub struct Item<S>(pub PhantomData<S>);
+            impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P> {
+                fn run(a: &A, depth: u32) -> Option<Self> {
+                    Some(Pair(T::run(a, depth)?, P::run(a, 0)?))
+                }
+            }
+            impl<A, S> Tr<A> for List<S> where Pair<Item<S>, Sep>: Tr<A> {
+                fn run(a: &A, depth: u32) -> Option<Self> {
+                    <Pair<Item<S>, Sep> as Tr<A>>::run(a, depth)?;
+                    Some(List(PhantomData))
+                }
+            }
+            impl<A, S> Tr<A> for Item<S> where List<S>: Tr<A>, Open: Tr<A> {
+                fn run(a: &A, depth: u32) -> Option<Self> {
+                    if depth == 0 {
+                        <Open as Tr<A>>::run(a, 0)?;
+                    } else {
+                        <List<S> as Tr<A>>::run(a, depth - 1)?;
+                    }
+                    Some(Item(PhantomData))
+                }
+            }
+        }
+        impl $name::Tr<u8> for other::Sep {
+            fn run(_: &u8, _: u32) -> Option<Self> { Some(other::Sep) }
+        }
+        impl $name::Tr<u8> for other::Open {
+            fn run(_: &u8, _: u32) -> Option<Self> { Some(other::Open) }
+        }
+    };
+}
+generic_with_premise!(generic_with_premise_ranked[]);
+generic_with_premise!(generic_with_premise_ranked_l1[recurse_level = 1]);
+
+#[test]
+fn a_named_wrapper_passes_on_its_members_premises_too() {
+    use generic_with_premise_ranked::Tr as _;
+    use generic_with_premise_ranked_l1::Tr as _;
+    fresh(|| assert!(generic_with_premise_ranked::List::<()>::run(&0u8, 40).is_some()));
+    fresh(|| assert!(generic_with_premise_ranked_l1::List::<()>::run(&0u8, 40).is_some()));
+    fresh(|| assert!(generic_with_premise_ranked::Item::<()>::run(&0u8, 41).is_some()));
+}

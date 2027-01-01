@@ -277,34 +277,147 @@ fn a_pair_whose_impl_bounds_a_member_itself_passes_on_its_premises() {
 }
 
 // The module's `Keep` impl bounds its argument, so `Expr` reaches `Term` through it and needs
-// `T: Clone`. Without that premise this module does not compile (`E0277`). Structural only: the
-// ranked engine stops at `Keep`'s own impl, whose bound on `X` names no particular impl.
-under! { keep_bounds_its_argument_structural [structural] {
-    #[decycle]
-    pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
-    pub struct Keep<X>(pub X);
-    pub struct Term;
-    pub struct Expr;
-    impl<T, X: Size<T>> Size<T> for Keep<X> {
-        fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
-    }
-    impl<T> Size<T> for Expr where Keep<Term>: Size<T> {
-        fn size(&self, t: &T, n: u32) -> u32 {
-            if n == 0 { 0 } else { Keep(Term).size(t, n - 1) + 1 }
-        }
-    }
-    impl<T> Size<T> for Term where Expr: Size<T>, T: Clone {
-        fn size(&self, t: &T, n: u32) -> u32 {
-            if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
-        }
-    }
-} }
+// `T: Clone`. Without that premise this module does not compile (`E0277`). The ranked engine
+// follows `Keep`'s bound on `X` to `Term`, as the structural engine reads `Keep`'s impl.
+macro_rules! keep_bounds_its_argument {
+    ($name:ident [$($args:tt)*]) => {
+        under! { $name [$($args)*] {
+            #[decycle]
+            pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
+            pub struct Keep<X>(pub X);
+            pub struct Term;
+            pub struct Expr;
+            impl<T, X: Size<T>> Size<T> for Keep<X> {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
+            }
+            impl<T> Size<T> for Expr where Keep<Term>: Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Keep(Term).size(t, n - 1) + 1 }
+                }
+            }
+            impl<T> Size<T> for Term where Expr: Size<T>, T: Clone {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
+                }
+            }
+        } }
+    };
+}
+keep_bounds_its_argument!(keep_ranked[]);
+keep_bounds_its_argument!(keep_ranked_l1[recurse_level = 1]);
+keep_bounds_its_argument!(keep_structural[structural]);
 
 #[test]
 fn a_wrapper_whose_impl_bounds_its_argument_passes_on_the_premise() {
-    use keep_bounds_its_argument_structural::*;
-    assert_eq!(Expr.size(&0u8, 100), 100);
-    assert_eq!(Term.size(&0u8, 100), 100);
+    use keep_ranked::Size as _;
+    use keep_ranked_l1::Size as _;
+    use keep_structural::Size as _;
+    fresh(|| assert_eq!(keep_ranked::Expr.size(&0u8, 100), 100));
+    fresh(|| assert_eq!(keep_ranked_l1::Expr.size(&0u8, 100), 100));
+    fresh(|| assert_eq!(keep_ranked::Term.size(&0u8, 100), 100));
+    fresh(|| assert_eq!(keep_ranked_l1::Term.size(&0u8, 100), 100));
+    assert_eq!(keep_structural::Expr.size(&0u8, 100), 100);
+    assert_eq!(keep_structural::Term.size(&0u8, 100), 100);
+}
+
+// The ranked engine follows a reached impl's parameter bounds in turn: through `Keep` twice, into
+// a tuple whose impl bounds the member's element, and through another trait. Each `Term` names its
+// parameter `U`, so the premise is mapped, not copied by name.
+macro_rules! keep_followed {
+    ($name:ident [$($args:tt)*] {$($ty:tt)*}, $value:expr) => {
+        under! { $name [$($args)*] {
+            #[decycle]
+            pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
+            #[decycle]
+            pub trait Other<T> { fn other(&self, t: &T, n: u32) -> u32; }
+            pub struct Keep<X>(pub X);
+            pub struct Via<X>(pub X);
+            pub struct Term;
+            pub struct Expr;
+            impl<T, X: Size<T>> Size<T> for Keep<X> {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
+            }
+            impl<T, X: Other<T>> Size<T> for Via<X> {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.other(t, n) }
+            }
+            impl<T, X: Size<T>, Y> Size<T> for (X, Y) {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
+            }
+            impl<T> Size<T> for Expr where $($ty)*: Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { $value.size(t, n - 1) + 1 }
+                }
+            }
+            impl<U> Size<U> for Term where Expr: Size<U>, U: Clone {
+                fn size(&self, t: &U, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
+                }
+            }
+            impl<U> Other<U> for Term where Expr: Size<U>, U: Clone {
+                fn other(&self, t: &U, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
+                }
+            }
+        } }
+        #[test]
+        fn $name() {
+            use $name::Size as _;
+            fresh(|| assert_eq!($name::Expr.size(&0u8, 100), 100));
+            fresh(|| assert_eq!($name::Term.size(&0u8, 100), 100));
+        }
+    };
+}
+keep_followed!(keep_keep_ranked[] { Keep<Keep<Term>> }, Keep(Keep(Term)));
+keep_followed!(keep_keep_ranked_l1[recurse_level = 1] { Keep<Keep<Term>> }, Keep(Keep(Term)));
+keep_followed!(keep_tuple_ranked[] { Keep<(Term, u8)> }, Keep((Term, 0u8)));
+keep_followed!(keep_tuple_ranked_l1[recurse_level = 1] { Keep<(Term, u8)> }, Keep((Term, 0u8)));
+keep_followed!(via_other_ranked[] { Via<Term> }, Via(Term));
+keep_followed!(via_other_ranked_l1[recurse_level = 1] { Via<Term> }, Via(Term));
+
+// `Keep` around a pair whose impl bounds its first element only: `Expr` reaches `Term` through
+// both, and not `Leaf`, so it must not gain `Leaf`'s `T: Clone`.
+macro_rules! keep_pair_first {
+    ($name:ident [$($args:tt)*]) => {
+        under! { $name [$($args)*] {
+            #[decycle]
+            pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
+            pub struct Keep<X>(pub X);
+            pub struct Term;
+            pub struct Leaf;
+            pub struct Expr;
+            impl<T, X: Size<T>> Size<T> for Keep<X> {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
+            }
+            impl<T, X: Size<T>, Y> Size<T> for (X, Y) {
+                fn size(&self, t: &T, n: u32) -> u32 { self.0.size(t, n) }
+            }
+            impl<T> Size<T> for Expr where Keep<(Term, Leaf)>: Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Keep((Term, Leaf)).size(t, n - 1) + 1 }
+                }
+            }
+            impl<T> Size<T> for Term where Expr: Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Expr.size(t, n - 1) + 1 }
+                }
+            }
+            impl<T> Size<T> for Leaf where Expr: Size<T>, T: Clone {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 { 0 } else { Expr.size(&t.clone(), n - 1) + 1 }
+                }
+            }
+        } }
+    };
+}
+keep_pair_first!(keep_pair_first_ranked[]);
+keep_pair_first!(keep_pair_first_ranked_l1[recurse_level = 1]);
+
+#[test]
+fn a_wrapper_around_a_pair_passes_on_the_premises_of_the_member_the_pair_bounds_only() {
+    use keep_pair_first_ranked::Size as _;
+    use keep_pair_first_ranked_l1::Size as _;
+    pair_deep!(keep_pair_first_ranked);
+    pair_deep!(keep_pair_first_ranked_l1);
 }
 
 // The same with a tuple whose impl bounds the member's element only, under both engines.

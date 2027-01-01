@@ -255,9 +255,21 @@ fn targets_participant(
     ranked_target(&pt.bounded_ty, heads, params).is_some()
 }
 
+/// How many bounds deep `ranked_cycle_edges` follows the bounds a reached impl puts on its own
+/// parameters.
+const PARAMETER_DEPTH: usize = 8;
+
 /// The cyclic bounds of `im`: each edge naming a routed trait on an adopted head, with the impls
 /// that may discharge it. `Self` is `im`'s self type. A bound on one of `im`'s type parameters
 /// names no particular impl, so it is not included.
+///
+/// A bound on one of the reached impl's own type parameters is followed, in `im`'s terms. With
+/// `impl<T, X: Size<T>> Size<T> for Keep<X>`, the bound `Keep<Term>: Size<T>` also reaches `Term`
+/// (`Term: Size<T>`), so `Term`'s premises reach `im` as they do in plain Rust. Each such bound is
+/// only an edge here, for sharing premises along: it is never added to `im` (a bound on a member
+/// on the public trait would be the cycle again). A bound that names `im`'s own parameter, `Self`,
+/// or no type the module implements is not followed. The walk stops after `PARAMETER_DEPTH`
+/// bounds, as the premises stop after `2n + 2` (`premise_flow`).
 fn ranked_cycle_edges(
     im: &ItemImpl,
     impls: &[&ItemImpl],
@@ -267,6 +279,7 @@ fn ranked_cycle_edges(
 ) -> Vec<crate::premise_flow::CycleEdge> {
     let type_params = crate::names::type_param_idents(&im.generics);
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for pred in im
         .generics
         .where_clause
@@ -288,6 +301,8 @@ fn ranked_cycle_edges(
         if ranked_target(&target, adopted_heads, &type_params) != Some(Target::Member) {
             continue;
         }
+        let mut resolved = pt.clone();
+        resolved.bounded_ty = target.clone();
         for bound in &pt.bounds {
             let TypeParamBound::Trait(tb) = bound else {
                 continue;
@@ -301,9 +316,79 @@ fn ranked_cycle_edges(
                 tb,
                 impls,
             ));
+            let walk = ParameterWalk {
+                im,
+                impls,
+                all_traits,
+                adopted_heads,
+                type_params: &type_params,
+                is_edge,
+            };
+            walk.follow(&resolved, tb, 0, &mut seen, &mut out);
         }
     }
     out
+}
+
+/// What `ranked_cycle_edges` follows the reached impls' parameter bounds against.
+struct ParameterWalk<'a> {
+    im: &'a ItemImpl,
+    impls: &'a [&'a ItemImpl],
+    all_traits: &'a HashSet<Ident>,
+    adopted_heads: &'a HashSet<Ident>,
+    type_params: &'a HashSet<Ident>,
+    is_edge: &'a dyn Fn(&ItemImpl, &WherePredicate) -> bool,
+}
+
+impl ParameterWalk<'_> {
+    /// Add to `out` an edge for each bound that the impls reached by `tb` on `pt` put on their own
+    /// parameters, in `im`'s terms, and follow those in turn. A bound on a wrapper without a member
+    /// head (a tuple) is no edge, since no impl is found by its head, but it is followed through
+    /// the impl matching it. `seen` holds the bounds already followed.
+    fn follow(
+        &self,
+        pt: &PredicateType,
+        tb: &TraitBound,
+        depth: usize,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<crate::premise_flow::CycleEdge>,
+    ) {
+        if depth >= PARAMETER_DEPTH {
+            return;
+        }
+        for q in crate::premise_flow::parameter_demands(self.im, pt, tb, self.impls) {
+            if !(self.is_edge)(self.im, &WherePredicate::Type(q.clone())) {
+                continue;
+            }
+            let member = match ranked_target(&q.bounded_ty, self.adopted_heads, self.type_params) {
+                Some(Target::Member) => true,
+                Some(Target::Wrapper) => false,
+                _ => continue,
+            };
+            for bound in &q.bounds {
+                let TypeParamBound::Trait(qtb) = bound else {
+                    continue;
+                };
+                if !crate::names::bare_ident(&qtb.path).is_some_and(|t| self.all_traits.contains(t))
+                {
+                    continue;
+                }
+                let key = format!("{}|{}", quote!(#{&q.bounded_ty}), quote!(#qtb));
+                if !seen.insert(key) {
+                    continue;
+                }
+                if member {
+                    out.push(crate::premise_flow::CycleEdge::new(
+                        q.bounded_ty.clone(),
+                        &q,
+                        qtb,
+                        self.impls,
+                    ));
+                }
+                self.follow(&q, qtb, depth + 1, seen, out);
+            }
+        }
+    }
 }
 
 /// In the bounded types of `im`'s where-predicates, spell each bare name in `renamed` as

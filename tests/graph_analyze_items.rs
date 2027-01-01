@@ -131,9 +131,10 @@ fn path_key_compares_segment_names_only() {
     assert!(key(parse_quote!(::m::Tr)) != key(parse_quote!(m::Tr)));
     assert!(key(parse_quote!(crate::m::Tr)) != key(parse_quote!(Tr)));
     assert!(key(parse_quote!(self::Tr)) != key(parse_quote!(Tr)));
+    // A key prints as its path is written.
     assert_eq!(
         key(parse_quote!(self::m::Tr<u8>)).to_string(),
-        "self :: m :: Tr < u8 >"
+        "self::m::Tr<u8>"
     );
     let ident: syn::Ident = parse_quote!(Tr);
     assert!(PathKey::from(ident) == key(parse_quote!(Tr)));

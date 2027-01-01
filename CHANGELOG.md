@@ -66,7 +66,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 
   Paths are compared as `PathKey`s: by segment names, without generic arguments. No prefix is
   trimmed, so `self::Stmt` and `Stmt` are two different types. `PathKey` is `#[repr(transparent)]`
-  over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`. Spelling decides nothing else,
+  over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`, and displays as its path is
+  written (`crate::m::Tr<A>`, not `crate :: m :: Tr < A >`), as do the paths in the messages of
+  `process_module_with_graph`. Spelling decides nothing else,
   so `crate::other::Stmt` is not `Stmt`, and a type that implements two listed traits has two
   `in_module = true` nodes: a cycle needs the same pairs to come back. `Self` itself, a type
   parameter and a projection (`T::Out`) reach no node, though their parts are peeled. An impl for

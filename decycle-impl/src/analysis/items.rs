@@ -2,6 +2,7 @@
 
 use crate::names::strip_parens;
 use crate::unify::{Matcher, Params, Reading};
+use crate::written::written;
 use proc_macro2::{Ident, TokenStream};
 use safegraph::graph::Graph as _;
 use safegraph::VecGraph;
@@ -109,9 +110,10 @@ impl ToTokens for PathKey {
     }
 }
 
+/// The path as written, arguments too: `crate::m::Tr<A>`.
 impl fmt::Display for PathKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.to_token_stream())
+        f.write_str(&written(&self.0))
     }
 }
 
@@ -199,11 +201,11 @@ impl fmt::Debug for ObligationNode {
         let where_clause = &self.generics.where_clause;
         f.debug_struct("ObligationNode")
             .field("in_module", &self.in_module)
-            .field("generics", &self.generics.to_token_stream().to_string())
-            .field("where_clause", &where_clause.to_token_stream().to_string())
-            .field("ty", &self.ty.to_token_stream().to_string())
-            .field("trait_path", &self.trait_path.to_token_stream().to_string())
-            .field("binder", &self.binder.to_token_stream().to_string())
+            .field("generics", &written(&self.generics))
+            .field("where_clause", &written(where_clause))
+            .field("ty", &written(&self.ty))
+            .field("trait_path", &written(&self.trait_path))
+            .field("binder", &written(&self.binder))
             .finish()
     }
 }

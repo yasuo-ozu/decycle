@@ -7,6 +7,7 @@
 //! own where clause.
 
 use super::items::{node_header, Graph, ObligationNode, PathKey};
+use crate::written::written;
 use proc_macro2::{Ident, Span};
 use std::collections::{HashMap, HashSet};
 use syn::punctuated::Punctuated;
@@ -16,7 +17,7 @@ use syn::{
     GenericParam, Item, ItemMod, Path, PathArguments, PathSegment, PredicateType, Token,
     TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath, WhereClause, WherePredicate,
 };
-use template_quote::ToTokens;
+use template_quote::{quote, ToTokens};
 
 /// `module` with the impl of each `in_module = true` node rewritten from `graph`:
 /// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
@@ -75,7 +76,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
                     "decycle: node {i} of the graph has `in_module = true` and the self type `{}`, \
                      which is not a path; an impl of the module is a node only when its self type \
                      is a path",
-                    node.ty.to_token_stream()
+                    written(&node.ty)
                 ),
             ));
         }
@@ -101,7 +102,8 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
                 node.ty.span(),
                 format!(
                     "decycle: the graph has two nodes with `in_module = true` and the header \
-                     `{header}`"
+                     `{}`",
+                    header_written(&node.generics.params, self_path, &node.trait_path)
                 ),
             ));
         }
@@ -154,7 +156,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
                     "decycle: the trait `{}` of the graph is not routed in this module by its last \
                      segment; add `#[decycle] use {};` (or mark the module's trait `#[decycle]`)",
                     PathKey::from_ref(path),
-                    bare.to_token_stream()
+                    written(&bare)
                 ),
             ));
         }
@@ -231,6 +233,16 @@ fn header_key(
         trait_path.to_token_stream(),
         ty.to_token_stream()
     )
+}
+
+/// A whole header as written, for a message: `impl<S, A> Parse<A> for Expr<S>`.
+fn header_written(
+    params: &Punctuated<GenericParam, Token![,]>,
+    ty: &Path,
+    trait_path: &Path,
+) -> String {
+    let params = (!params.is_empty()).then(|| quote!(<#params>));
+    written(&quote!(impl #params #trait_path for #ty))
 }
 
 /// The bound an edge to `node` stands for, whatever its `in_module`: its `ty: trait_path` as

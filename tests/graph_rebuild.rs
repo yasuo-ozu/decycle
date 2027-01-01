@@ -173,9 +173,9 @@ fn a_trait_not_routed_in_the_module_is_an_error() {
     assert!(out.contains("compile_error"), "{out}");
     assert!(
         out.contains(
-            "decycle: the trait `:: syan :: Parse < u8 >` of the graph is not routed in this \
-             module by its last segment; add `#[decycle] use :: syan :: Parse;` (or mark the \
-             module's trait `#[decycle]`)"
+            "decycle: the trait `::syan::Parse<u8>` of the graph is not routed in this module by \
+             its last segment; add `#[decycle] use ::syan::Parse;` (or mark the module's trait \
+             `#[decycle]`)"
         ),
         "{out}"
     );
@@ -194,8 +194,7 @@ fn two_nodes_with_one_name_are_an_error() {
     assert!(out.contains("compile_error"), "{out}");
     assert!(
         out.contains(
-            "decycle: the graph has two node types named `Stmt`, `Stmt` and `crate :: other :: \
-             Stmt`"
+            "decycle: the graph has two node types named `Stmt`, `Stmt` and `crate::other::Stmt`"
         ),
         "{out}"
     );
@@ -248,8 +247,8 @@ fn two_node_traits_with_one_name_are_an_error() {
     assert!(out.contains("compile_error"), "{out}");
     assert!(
         out.contains(
-            "decycle: the graph has two node traits named `Parse`, `crate :: a :: Parse` and \
-             `crate :: b :: Parse`"
+            "decycle: the graph has two node traits named `Parse`, `crate::a::Parse` and \
+             `crate::b::Parse`"
         ),
         "{out}"
     );
@@ -494,7 +493,7 @@ fn a_malformed_graph_is_an_error() {
         ),
         (
             hand_built(vec![node_true(parse_quote!([Expr; 2]))], &[]),
-            "decycle: node 0 of the graph has `in_module = true` and the self type `[Expr ; 2]`, \
+            "decycle: node 0 of the graph has `in_module = true` and the self type `[Expr; 2]`, \
              which is not a path; an impl of the module is a node only when its self type is a \
              path",
         ),

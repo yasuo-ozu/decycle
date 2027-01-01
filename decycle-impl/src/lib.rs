@@ -41,6 +41,8 @@ mod premise_flow;
 mod unify;
 // `#[decycle(module = path)]`: qualifying the items emitted as written, and checking the path.
 mod module_path;
+// Tokens printed as written (`crate::m::Tr<A>`), for messages.
+mod written;
 // For `decycle-macro`, which reports an invalid `module = path` after expanding without it.
 #[doc(hidden)]
 pub use module_path::{module_path_error, ModulePathError};

@@ -4,22 +4,23 @@
 //! [`analyze_items`] reads impls, a list of traits, and a `peel` closure, and returns a [`Graph`]
 //! of [`ObligationNode`]s. There are two kinds of node, told apart by
 //! [`in_module`](ObligationNode::in_module):
-//! - an impl node for each impl of a listed trait: its header, with the where predicates that are
-//!   not part of the cycle (its premises);
-//! - bound nodes for each where bound that reaches an impl node: the whole bound as written, and
-//!   each part peeled from it on the way down to a type that reaches an impl node. A bound node
-//!   with the self type and trait of the one impl node it reaches, token for token, and nothing
-//!   reached below it, is trimmed: the edge goes to the impl node itself (`Stmt: Tr` toward
-//!   `impl Tr for Stmt`).
+//! - `in_module = true`: one node for each impl of a listed trait, with its header and the where
+//!   predicates that are not part of the cycle (its premises);
+//! - `in_module = false`: for each where bound that reaches an `in_module = true` node, a node for
+//!   the whole bound as written, and one for each part peeled from it on the way down to a type
+//!   that reaches one. An `in_module = false` node with the self type and trait of the one
+//!   `in_module = true` node it reaches, token for token, and nothing reached below it, is trimmed:
+//!   the edge goes to the `in_module = true` node itself (`Stmt: Tr` toward `impl Tr for Stmt`).
 //!
-//! Edges carry no data. They go from an impl node to its bounds, from a bound to its peeled parts,
-//! and from a part to each impl node it reaches, or to the impl node of a trimmed bound node. So
-//! an edge can go from an impl node to an impl node, or to itself. `peel` says which parts a type
-//! has: given the path of a type, it returns the paths of the types inside it to look at next.
+//! Edges carry no data. They go from an `in_module = true` node to its bounds, from a bound to its
+//! peeled parts, and from a part to each `in_module = true` node it reaches. An edge to a trimmed
+//! node goes to the `in_module = true` node in its place. So an edge can go between two
+//! `in_module = true` nodes, or from one to itself. `peel` says which parts a type has: given the
+//! path of a type, it returns the paths of the types inside it to look at next.
 //! [`peel_generic_args`] gives the path types in the generic arguments.
 //!
-//! A bound node that is kept can have an impl node's whole header (see [`ObligationNode`]), so
-//! `in_module`, not the header, says whether a node is an impl.
+//! An `in_module = false` node that is kept can have the whole header of an `in_module = true` node
+//! (see [`ObligationNode`]), so `in_module`, not the header, says whether a node is an impl.
 //!
 //! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. No
 //! prefix is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled
@@ -36,11 +37,11 @@
 //! }
 //! traits: { crate::ast::Tr }
 //! peel:   peel_generic_args
-//! nodes:  0: impl   <A> Expr: crate::ast::Tr<A>
-//!         1: impl   <A> Stmt: crate::ast::Tr<A>    where Expr: Clone
-//!         2: bound  <A> Vec<Box<Stmt>>: crate::ast::Tr<A>
-//!         3: bound  <A> Box<Stmt>: crate::ast::Tr<A>
-//!         4: bound  <A> Expr: crate::ast::Tr<Vec<A>>
+//! nodes:  0: in_module = true   <A> Expr: crate::ast::Tr<A>
+//!         1: in_module = true   <A> Stmt: crate::ast::Tr<A>    where Expr: Clone
+//!         2: in_module = false  <A> Vec<Box<Stmt>>: crate::ast::Tr<A>
+//!         3: in_module = false  <A> Box<Stmt>: crate::ast::Tr<A>
+//!         4: in_module = false  <A> Expr: crate::ast::Tr<Vec<A>>
 //! edges:  0 -> 2 -> 3 -> 1
 //!         1 -> 4 -> 0
 //! ```

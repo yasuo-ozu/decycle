@@ -1,5 +1,5 @@
-//! `decycle::analysis::analyze_items`, `peel_generic_args` and `PathKey`: the impl nodes, bound
-//! nodes, edges and premises of the graph.
+//! `decycle::analysis::analyze_items`, `peel_generic_args` and `PathKey`: the nodes
+//! (`in_module = true` and `in_module = false`), edges and premises of the graph.
 
 use decycle::analysis::safegraph::graph::Graph as _;
 use decycle::analysis::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
@@ -77,14 +77,14 @@ fn tokens(t: &impl ToTokens) -> String {
     t.to_token_stream().to_string()
 }
 
-/// Each node in order, as `impl ty : trait` or `bound ty : trait`.
+/// Each node in order, as `in_module = true ty : trait` or `in_module = false ty : trait`.
 fn nodes(g: &Graph) -> Vec<String> {
     decompose(g)
         .0
         .iter()
         .map(|n| {
-            let kind = if n.in_module { "impl" } else { "bound" };
-            format!("{kind} {} : {}", tokens(&n.ty), tokens(&n.trait_path))
+            let (in_module, ty, trait_path) = (n.in_module, tokens(&n.ty), tokens(&n.trait_path));
+            format!("in_module = {in_module} {ty} : {trait_path}")
         })
         .collect()
 }
@@ -204,9 +204,9 @@ fn a_listed_trait_is_compared_as_written() {
         }
     };
     let g = graph(&m, &[parse_quote!(self::Tr)]);
-    assert_eq!(nodes(&g), strings(&["impl B : self :: Tr"]));
+    assert_eq!(nodes(&g), strings(&["in_module = true B : self :: Tr"]));
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(nodes(&g), strings(&["impl A : Tr"]));
+    assert_eq!(nodes(&g), strings(&["in_module = true A : Tr"]));
     assert!(edges(&g).is_empty());
     assert_eq!(premises(&g, 0), strings(&["B : self :: Tr", "B : Tr"]));
 }
@@ -226,13 +226,17 @@ fn only_impls_of_listed_traits_for_path_types_are_nodes() {
     };
     assert_eq!(
         nodes(&graph(&m, &[parse_quote!(Eval), parse_quote!(Size)])),
-        strings(&["impl A : Eval", "impl A : Size", "impl B : Eval"])
+        strings(&[
+            "in_module = true A : Eval",
+            "in_module = true A : Size",
+            "in_module = true B : Eval"
+        ])
     );
 }
 
-/// Each impl is its own node, with its own premises, even when two impls have one self type and
-/// one trait. Each bound reaches the impl its header matches. `X: Tr<u16>` is spelled as the header
-/// of the impl it reaches, so it is an edge to that impl node, with no bound node.
+/// Each impl is its own node, with its own premises, even when two impls have one self type and one
+/// trait. Each bound reaches the impl its header matches. `X: Tr<u16>` is spelled as the header of
+/// the impl it reaches, so it is an edge to that impl's node, with no `in_module = false` node.
 #[test]
 fn one_node_per_impl_each_with_its_own_premises() {
     let m: syn::ItemMod = parse_quote! {
@@ -246,11 +250,11 @@ fn one_node_per_impl_each_with_its_own_premises() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl X : Tr < u8 >",
-            "impl X : Tr < u16 >",
-            "impl Y : Tr < T >",
-            "bound Y : Tr < u8 >",
-            "bound Y : Tr < u16 >",
+            "in_module = true X : Tr < u8 >",
+            "in_module = true X : Tr < u16 >",
+            "in_module = true Y : Tr < T >",
+            "in_module = false Y : Tr < u8 >",
+            "in_module = false Y : Tr < u16 >",
         ])
     );
     assert_eq!(premises(&g, 0), strings(&["u8 : Clone"]));
@@ -278,11 +282,11 @@ fn a_bound_reaches_every_impl_it_matches() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl A : Tr < Vec < T > >",
-            "impl A : Tr < Option < U > >",
-            "impl B : Tr < V >",
-            "bound B : Tr < Vec < T > >",
-            "bound A : Tr < V >",
+            "in_module = true A : Tr < Vec < T > >",
+            "in_module = true A : Tr < Option < U > >",
+            "in_module = true B : Tr < V >",
+            "in_module = false B : Tr < Vec < T > >",
+            "in_module = false A : Tr < V >",
         ])
     );
     assert!(premises(&g, 0).is_empty());
@@ -313,10 +317,10 @@ fn two_traits_through_two_types_are_no_cycle() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl A : Eval",
-            "impl B : Eval",
-            "impl B : Size",
-            "impl A : Size",
+            "in_module = true A : Eval",
+            "in_module = true B : Eval",
+            "in_module = true B : Size",
+            "in_module = true A : Size",
         ])
     );
     assert_eq!(edges(&g), strings(&["0 -> 1", "2 -> 3"]));
@@ -335,10 +339,10 @@ fn a_cross_trait_cycle_is_a_cycle() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr : Eval < T >",
-            "impl Term : Size < U >",
-            "bound Term : Size < T >",
-            "bound Expr : Eval < U >",
+            "in_module = true Expr : Eval < T >",
+            "in_module = true Term : Size < U >",
+            "in_module = false Term : Size < T >",
+            "in_module = false Expr : Eval < U >",
         ])
     );
     assert_eq!(
@@ -348,8 +352,9 @@ fn a_cross_trait_cycle_is_a_cycle() {
     assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2, 3]]);
 }
 
-/// A bound spelled as the header of the one impl node it reaches, token for token, with nothing
-/// peeled below it, is no bound node: the edge goes straight to the impl node.
+/// A bound spelled as the header of the one `in_module = true` node it reaches, token for token,
+/// with nothing peeled below it, is no `in_module = false` node: the edge goes straight to the
+/// `in_module = true` node.
 #[test]
 fn a_bound_spelled_as_the_header_it_reaches_is_trimmed() {
     let m: syn::ItemMod = parse_quote! {
@@ -359,13 +364,16 @@ fn a_bound_spelled_as_the_header_it_reaches_is_trimmed() {
         }
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(nodes(&g), strings(&["impl Expr : Tr", "impl Stmt : Tr"]));
+    assert_eq!(
+        nodes(&g),
+        strings(&["in_module = true Expr : Tr", "in_module = true Stmt : Tr"])
+    );
     assert_eq!(edges(&g), strings(&["0 -> 1"]));
     assert!(premises(&g, 0).is_empty());
 }
 
-/// A bound spelled otherwise than the header it reaches keeps its bound node, even when the two
-/// mean the same: other parameter names, an argument for a parameter, or a `Self`.
+/// A bound spelled otherwise than the header it reaches keeps its `in_module = false` node, even
+/// when the two mean the same: other parameter names, an argument for a parameter, or a `Self`.
 #[test]
 fn a_bound_spelled_otherwise_than_the_header_is_kept() {
     let m: syn::ItemMod = parse_quote! {
@@ -379,10 +387,10 @@ fn a_bound_spelled_otherwise_than_the_header_is_kept() {
     assert_eq!(
         nodes(&g)[3..],
         strings(&[
-            "bound Stmt < S > : Parse < A >",
-            "bound List < u8 > : Parse < A >",
-            "bound Box < Self > : Parse < A >",
-            "bound Self : Parse < A >",
+            "in_module = false Stmt < S > : Parse < A >",
+            "in_module = false List < u8 > : Parse < A >",
+            "in_module = false Box < Self > : Parse < A >",
+            "in_module = false Self : Parse < A >",
         ])
     );
     assert_eq!(
@@ -391,9 +399,9 @@ fn a_bound_spelled_otherwise_than_the_header_is_kept() {
     );
 }
 
-/// A bound that reaches two impl nodes keeps its bound node, with an edge to each. It does even
-/// when it is spelled as one of the two headers (`A: Tr<V>` and `impl<V> Tr<V> for A`; the two
-/// impls of `C` overlap, but only the headers are read).
+/// A bound that reaches two `in_module = true` nodes keeps its `in_module = false` node, with an
+/// edge to each. It does even when it is spelled as one of the two headers (`A: Tr<V>` and
+/// `impl<V> Tr<V> for A`; the two impls of `C` overlap, but only the headers are read).
 #[test]
 fn a_bound_that_reaches_two_impls_is_kept() {
     let m: syn::ItemMod = parse_quote! {
@@ -408,7 +416,10 @@ fn a_bound_that_reaches_two_impls_is_kept() {
     let g = graph(&m, &[parse_quote!(Tr)]);
     assert_eq!(
         nodes(&g)[5..],
-        strings(&["bound A : Tr < V >", "bound C : Tr < V >"])
+        strings(&[
+            "in_module = false A : Tr < V >",
+            "in_module = false C : Tr < V >"
+        ])
     );
     assert_eq!(
         edges(&g),
@@ -416,9 +427,9 @@ fn a_bound_that_reaches_two_impls_is_kept() {
     );
 }
 
-/// `Box<Stmt>: Tr` keeps its bound node, since its part `Stmt: Tr` reaches an impl node. The part
-/// is spelled as that impl's header, so it is trimmed: the wrapper's bound node has the edge to
-/// the impl node.
+/// `Box<Stmt>: Tr` keeps its `in_module = false` node, since its part `Stmt: Tr` reaches an
+/// `in_module = true` node. The part is spelled as that impl's header, so it is trimmed: the
+/// wrapper's node has the edge to the `in_module = true` node.
 #[test]
 fn a_peeled_part_spelled_as_the_header_is_trimmed() {
     let m: syn::ItemMod = parse_quote! {
@@ -431,10 +442,10 @@ fn a_peeled_part_spelled_as_the_header_is_trimmed() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr : Tr",
-            "impl Stmt : Tr",
-            "bound Box < Stmt > : Tr",
-            "bound Vec < Box < Stmt > > : Tr",
+            "in_module = true Expr : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = false Box < Stmt > : Tr",
+            "in_module = false Vec < Box < Stmt > > : Tr",
         ])
     );
     assert_eq!(
@@ -444,7 +455,7 @@ fn a_peeled_part_spelled_as_the_header_is_trimmed() {
 }
 
 /// An associated-type constraint is part of the bound's spelling, and the header has none, so the
-/// bound keeps its bound node.
+/// bound keeps its `in_module = false` node.
 #[test]
 fn a_bound_with_an_associated_type_constraint_is_kept() {
     let m: syn::ItemMod = parse_quote! {
@@ -454,7 +465,10 @@ fn a_bound_with_an_associated_type_constraint_is_kept() {
         }
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(nodes(&g)[2..], strings(&["bound Stmt : Tr < Out = u8 >"]));
+    assert_eq!(
+        nodes(&g)[2..],
+        strings(&["in_module = false Stmt : Tr < Out = u8 >"])
+    );
     assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
 }
 
@@ -467,17 +481,18 @@ fn a_bound_spelled_as_its_own_impls_header_is_a_self_loop() {
         }
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(nodes(&g), strings(&["impl List < T > : Tr"]));
+    assert_eq!(nodes(&g), strings(&["in_module = true List < T > : Tr"]));
     assert_eq!(edges(&g), strings(&["0 -> 0"]));
     assert_eq!(premises(&g, 0), strings(&["T : Clone"]));
     assert_eq!(cyclic_components(&g), vec![vec![0]]);
 }
 
-/// A bound node that is left can have exactly an impl node's header: `Wrap<Stmt>: Tr` reaches
-/// `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it is kept, with the generics (none), self
-/// type and trait of that impl. Only `in_module` tells the two nodes apart.
+/// An `in_module = false` node that is left can have exactly the header of an `in_module = true`
+/// node: `Wrap<Stmt>: Tr` reaches `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it is kept,
+/// with the generics (none), self type and trait of that impl. Only `in_module` tells the two nodes
+/// apart.
 #[test]
-fn a_bound_node_can_have_an_impl_nodes_header() {
+fn an_in_module_false_node_can_have_an_in_module_true_nodes_header() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl Tr for Wrap<Stmt> {}
@@ -489,10 +504,10 @@ fn a_bound_node_can_have_an_impl_nodes_header() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Wrap < Stmt > : Tr",
-            "impl Stmt : Tr",
-            "impl Expr : Tr",
-            "bound Wrap < Stmt > : Tr",
+            "in_module = true Wrap < Stmt > : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = true Expr : Tr",
+            "in_module = false Wrap < Stmt > : Tr",
         ])
     );
     assert_eq!(edges(&g), strings(&["2 -> 3", "3 -> 0", "3 -> 1"]));
@@ -509,10 +524,10 @@ fn a_bound_node_can_have_an_impl_nodes_header() {
     assert_eq!((all[0].in_module, all[3].in_module), (true, false));
 }
 
-/// A bound on a wrapper is peeled into a chain of bound nodes, one per path type on the way down,
-/// each with the bound's trait and the generics of the impl the bound is on. A bound directly on a
-/// node type is one bound node. No part here is spelled as the header it reaches (`S`, `A` against
-/// `S2`, `A2`), so none is trimmed.
+/// A bound on a wrapper is peeled into a chain of `in_module = false` nodes, one per path type on
+/// the way down, each with the bound's trait and the generics of the impl the bound is on. A bound
+/// directly on a node type is one `in_module = false` node. No part here is spelled as the header
+/// it reaches (`S`, `A` against `S2`, `A2`), so none is trimmed.
 #[test]
 fn a_bound_is_peeled_into_a_chain() {
     let m: syn::ItemMod = parse_quote! {
@@ -526,13 +541,13 @@ fn a_bound_is_peeled_into_a_chain() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr < S > : Parse < A >",
-            "impl Stmt < S2 > : Parse < A2 >",
-            "impl Item < T > : Parse < B >",
-            "bound Vec < Box < Stmt < S > > > : Parse < A >",
-            "bound Box < Stmt < S > > : Parse < A >",
-            "bound Stmt < S > : Parse < A >",
-            "bound Expr < T > : Parse < Vec < B > >",
+            "in_module = true Expr < S > : Parse < A >",
+            "in_module = true Stmt < S2 > : Parse < A2 >",
+            "in_module = true Item < T > : Parse < B >",
+            "in_module = false Vec < Box < Stmt < S > > > : Parse < A >",
+            "in_module = false Box < Stmt < S > > : Parse < A >",
+            "in_module = false Stmt < S > : Parse < A >",
+            "in_module = false Expr < T > : Parse < Vec < B > >",
         ])
     );
     assert_eq!(
@@ -563,10 +578,10 @@ fn the_doc_examples() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr < S > : Parse < A >",
-            "impl Stmt < S > : Parse < A >",
-            "bound Vec < Box < Stmt < S > > > : Parse < A >",
-            "bound Box < Stmt < S > > : Parse < A >",
+            "in_module = true Expr < S > : Parse < A >",
+            "in_module = true Stmt < S > : Parse < A >",
+            "in_module = false Vec < Box < Stmt < S > > > : Parse < A >",
+            "in_module = false Box < Stmt < S > > : Parse < A >",
         ])
     );
     assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 3", "3 -> 1"]));
@@ -582,11 +597,11 @@ fn the_doc_examples() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr : crate :: ast :: Tr < A >",
-            "impl Stmt : crate :: ast :: Tr < A >",
-            "bound Vec < Box < Stmt > > : crate :: ast :: Tr < A >",
-            "bound Box < Stmt > : crate :: ast :: Tr < A >",
-            "bound Expr : crate :: ast :: Tr < Vec < A > >",
+            "in_module = true Expr : crate :: ast :: Tr < A >",
+            "in_module = true Stmt : crate :: ast :: Tr < A >",
+            "in_module = false Vec < Box < Stmt > > : crate :: ast :: Tr < A >",
+            "in_module = false Box < Stmt > : crate :: ast :: Tr < A >",
+            "in_module = false Expr : crate :: ast :: Tr < Vec < A > >",
         ])
     );
     assert_eq!(premises(&g, 1), strings(&["Expr : Clone"]));
@@ -596,12 +611,12 @@ fn the_doc_examples() {
     );
 }
 
-/// Within one impl, one obligation is one bound node, whether it is a whole bound or a peeled
-/// part, and an edge is made once. Another impl's bound nodes are its own. `Stmt<S>: Tr` is spelled
-/// as the header of `impl<S> Tr for Stmt<S>`, so in both impls it is trimmed to an edge to that
-/// impl node; in `Stmt<S>`'s own impl the edge goes to itself.
+/// Within one impl, one obligation is one `in_module = false` node, whether it is a whole bound or
+/// a peeled part, and an edge is made once. Another impl's `in_module = false` nodes are its own.
+/// `Stmt<S>: Tr` is spelled as the header of `impl<S> Tr for Stmt<S>`, so in both impls it is
+/// trimmed to an edge to that impl's node; in `Stmt<S>`'s own impl the edge goes to itself.
 #[test]
-fn one_obligation_is_one_bound_node_within_an_impl() {
+fn one_obligation_is_one_in_module_false_node_within_an_impl() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<S> Tr for Expr<S>
@@ -618,12 +633,12 @@ fn one_obligation_is_one_bound_node_within_an_impl() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr < S > : Tr",
-            "impl Stmt < S > : Tr",
-            "bound Vec < Stmt < S > > : Tr",
-            "bound Pair < Stmt < S > , Box < Stmt < S > > > : Tr",
-            "bound Box < Stmt < S > > : Tr",
-            "bound Vec < Stmt < S > > : Tr",
+            "in_module = true Expr < S > : Tr",
+            "in_module = true Stmt < S > : Tr",
+            "in_module = false Vec < Stmt < S > > : Tr",
+            "in_module = false Pair < Stmt < S > , Box < Stmt < S > > > : Tr",
+            "in_module = false Box < Stmt < S > > : Tr",
+            "in_module = false Vec < Stmt < S > > : Tr",
         ])
     );
     assert_eq!(
@@ -638,7 +653,7 @@ fn one_obligation_is_one_bound_node_within_an_impl() {
 /// A bound reaches every node it names, and a candidate that reaches is still peeled:
 /// `Wrap<Stmt>: Tr`, where `Wrap` is a node too, reaches `Wrap` and, through the part `Stmt: Tr`,
 /// `Stmt`. A node off every cycle is still reached. `Stmt: Tr` and `Leaf: Tr` are spelled as the
-/// headers they reach, so they are trimmed to edges to those impl nodes.
+/// headers they reach, so they are trimmed to edges to those `in_module = true` nodes.
 #[test]
 fn a_bound_reaches_every_node_it_names() {
     let m: syn::ItemMod = parse_quote! {
@@ -650,7 +665,10 @@ fn a_bound_reaches_every_node_it_names() {
         }
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
-    assert_eq!(nodes(&g)[4..], strings(&["bound Wrap < Stmt > : Tr"]));
+    assert_eq!(
+        nodes(&g)[4..],
+        strings(&["in_module = false Wrap < Stmt > : Tr"])
+    );
     assert_eq!(
         edges(&g),
         strings(&["0 -> 3", "0 -> 4", "4 -> 1", "4 -> 2"])
@@ -667,13 +685,16 @@ fn a_nested_type_reaches_only_its_impl_of_the_bounds_trait() {
         }
     };
     let g = graph(&m, &[parse_quote!(Eval), parse_quote!(Size)]);
-    assert_eq!(nodes(&g)[2..], strings(&["bound Vec < Stmt > : Size"]));
+    assert_eq!(
+        nodes(&g)[2..],
+        strings(&["in_module = false Vec < Stmt > : Size"])
+    );
     assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
     assert_eq!(premises(&g, 0), strings(&["Vec < Stmt > : Eval"]));
 }
 
 #[test]
-fn a_predicate_is_split_into_bound_node_and_premise() {
+fn a_predicate_is_split_into_in_module_false_node_and_premise() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<T> Tr for Expr where Stmt: Tr + Clone + Other<T>, Stmt: Tr {}
@@ -682,7 +703,7 @@ fn a_predicate_is_split_into_bound_node_and_premise() {
     };
     let g = graph(&m, &[parse_quote!(Tr)]);
     assert_eq!(premises(&g, 0), strings(&["Stmt : Clone + Other < T >"]));
-    // The repeated `Stmt: Tr` is one edge, to the impl node it is spelled as.
+    // The repeated `Stmt: Tr` is one edge, to the `in_module = true` node it is spelled as.
     assert_eq!(nodes(&g).len(), 2);
     assert_eq!(edges(&g), strings(&["0 -> 1"]));
 }
@@ -752,16 +773,16 @@ fn a_nested_self_is_the_impls_type() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl List : Tr",
-            "impl Tree < T > : Tr",
-            "impl Leaf : Tr",
-            "bound Box < Self > : Tr",
-            "bound Self : Tr",
-            "bound Vec < Box < Self > > : Tr",
-            "bound Box < Self > : Tr",
-            "bound Self : Tr",
-            "bound Vec < Self > : Tr",
-            "bound Self : Tr",
+            "in_module = true List : Tr",
+            "in_module = true Tree < T > : Tr",
+            "in_module = true Leaf : Tr",
+            "in_module = false Box < Self > : Tr",
+            "in_module = false Self : Tr",
+            "in_module = false Vec < Box < Self > > : Tr",
+            "in_module = false Box < Self > : Tr",
+            "in_module = false Self : Tr",
+            "in_module = false Vec < Self > : Tr",
+            "in_module = false Self : Tr",
         ])
     );
     assert_eq!(
@@ -798,9 +819,9 @@ fn paths_are_matched_in_full() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr : crate :: m :: Tr",
-            "impl Stmt : crate :: m :: Tr",
-            "impl crate :: m :: Stmt : crate :: m :: Tr",
+            "in_module = true Expr : crate :: m :: Tr",
+            "in_module = true Stmt : crate :: m :: Tr",
+            "in_module = true crate :: m :: Stmt : crate :: m :: Tr",
         ])
     );
     assert_eq!(edges(&g), strings(&["0 -> 1", "0 -> 2"]));
@@ -816,7 +837,7 @@ fn paths_are_matched_in_full() {
 }
 
 #[test]
-fn premises_hold_no_bound_that_made_a_bound_node() {
+fn premises_hold_no_bound_that_made_an_in_module_false_node() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<A> Parse<A> for Expr
@@ -845,9 +866,9 @@ fn premises_hold_no_bound_that_made_a_bound_node() {
     assert_eq!(
         nodes(&g)[2..],
         strings(&[
-            "bound Box < Expr > : Parse < A >",
-            "bound Vec < Stmt > : Parse < A >",
-            "bound Stmt : Parse < u8 >",
+            "in_module = false Box < Expr > : Parse < A >",
+            "in_module = false Vec < Stmt > : Parse < A >",
+            "in_module = false Stmt : Parse < u8 >",
         ])
     );
     assert_eq!(
@@ -856,10 +877,10 @@ fn premises_hold_no_bound_that_made_a_bound_node() {
     );
 }
 
-/// An impl node holds the impl's header: its generic parameters (inline bounds kept), self type
-/// and trait, arguments and all.
+/// An `in_module = true` node holds the impl's header: its generic parameters (inline bounds kept),
+/// self type and trait, arguments and all.
 #[test]
-fn an_impl_node_holds_its_impls_header() {
+fn an_in_module_true_node_holds_its_impls_header() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<'a, S: Clone, const N: usize> self::Parse<&'a [S; N]> for crate::ast::Expr<'a, S> {}
@@ -877,10 +898,10 @@ fn an_impl_node_holds_its_impls_header() {
     assert_eq!(tokens(&node.trait_path), "self :: Parse < & 'a [S ; N] >");
 }
 
-/// A bound node holds the bound as written: lifetimes, consts and associated-type constraints in
-/// its arguments are kept, whatever the target's header says.
+/// An `in_module = false` node holds the bound as written: lifetimes, consts and associated-type
+/// constraints in its arguments are kept, whatever the target's header says.
 #[test]
-fn a_bound_node_holds_the_bound_as_written() {
+fn an_in_module_false_node_holds_the_bound_as_written() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<'x, T> crate::m::Tr<T> for Expr<'x>
@@ -898,10 +919,11 @@ fn a_bound_node_holds_the_bound_as_written() {
     assert_eq!(
         nodes(&g)[4..],
         strings(&[
-            "bound Arr < 'x , Vec < T > , 4 > : crate :: m :: Tr < Vec < T > , Out = u8 >",
-            "bound Vec < Leaf > : crate :: m :: Tr < T , Out = u8 >",
-            "bound Leaf : crate :: m :: Tr < T , Out = u8 >",
-            "bound Stmt < 'x > : crate :: m :: Tr < T >",
+            "in_module = false Arr < 'x , Vec < T > , 4 > : crate :: m :: Tr < Vec < T > , \
+             Out = u8 >",
+            "in_module = false Vec < Leaf > : crate :: m :: Tr < T , Out = u8 >",
+            "in_module = false Leaf : crate :: m :: Tr < T , Out = u8 >",
+            "in_module = false Stmt < 'x > : crate :: m :: Tr < T >",
         ])
     );
     assert_eq!(
@@ -941,7 +963,7 @@ fn a_blanket_impl_is_no_node() {
     };
     assert_eq!(
         nodes(&graph(&m, &[parse_quote!(Tr)])),
-        strings(&["impl Expr : Tr"])
+        strings(&["in_module = true Expr : Tr"])
     );
 }
 
@@ -990,7 +1012,10 @@ fn a_peel_that_peels_nothing_keeps_only_direct_bounds() {
     let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), |_: &Path| {
         Vec::new()
     });
-    assert_eq!(nodes(&g), strings(&["impl Expr : Tr", "impl Stmt : Tr"]));
+    assert_eq!(
+        nodes(&g),
+        strings(&["in_module = true Expr : Tr", "in_module = true Stmt : Tr"])
+    );
     assert_eq!(edges(&g), strings(&["0 -> 1"]));
     assert_eq!(premises(&g, 0), strings(&["Vec < Stmt > : Tr"]));
 }
@@ -1017,9 +1042,9 @@ fn a_peel_that_peels_some_wrappers() {
     assert_eq!(
         nodes(&g),
         strings(&[
-            "impl Expr : Tr",
-            "impl Stmt : Tr",
-            "bound Box < Stmt > : Tr"
+            "in_module = true Expr : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = false Box < Stmt > : Tr"
         ])
     );
     assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
@@ -1049,7 +1074,11 @@ fn the_peel_closure_decides() {
     let g = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), alias);
     assert_eq!(
         nodes(&g),
-        strings(&["impl Expr : Tr", "impl Stmt : Tr", "bound Ast : Tr"])
+        strings(&[
+            "in_module = true Expr : Tr",
+            "in_module = true Stmt : Tr",
+            "in_module = false Ast : Tr"
+        ])
     );
     assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
     assert!(premises(&g, 0).is_empty());
@@ -1104,12 +1133,12 @@ fn peel_is_called_once_per_path_within_an_impl() {
     assert_eq!(
         nodes(&g)[4..],
         strings(&[
-            "bound Ring < A > : Tr",
-            "bound Ring < B > : Tr",
-            "bound Ring < A > : Other",
-            "bound Ring < B > : Other",
-            "bound Ring < A > : Tr",
-            "bound Ring < B > : Tr",
+            "in_module = false Ring < A > : Tr",
+            "in_module = false Ring < B > : Tr",
+            "in_module = false Ring < A > : Other",
+            "in_module = false Ring < B > : Other",
+            "in_module = false Ring < A > : Tr",
+            "in_module = false Ring < B > : Tr",
         ])
     );
     assert_eq!(

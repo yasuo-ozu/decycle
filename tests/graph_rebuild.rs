@@ -1,5 +1,5 @@
-//! The module `process_module_with_graph` hands to an engine: each impl node's impl rewritten from
-//! the graph, its own where clause unread.
+//! The module `process_module_with_graph` hands to an engine: the impl of each `in_module = true`
+//! node rewritten from the graph, its own where clause unread.
 //!
 //! The modules here have no cycle, so `structural::process_module_with_graph` passes the rewritten
 //! module through as it is (it only drops the `#[decycle]` markers, and allows the routed `use`
@@ -34,10 +34,6 @@ fn expanded(graph_of: &ItemMod, module: ItemMod, listed: &[Path]) -> String {
 fn rewritten(module: ItemMod, listed: &[Path]) -> String {
     expanded(&module.clone(), module, listed)
 }
-
-/// `in_module` of an impl node and of a bound node.
-const IMPL: bool = true;
-const BOUND: bool = false;
 
 fn node(in_module: bool, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
     ObligationNode {
@@ -379,9 +375,9 @@ fn a_bound_with_a_const_argument_is_kept() {
     );
 }
 
-/// Two impls of one trait for one type are two impl nodes, matched by their whole header, so each
-/// gets its own where clause. They used to share one where clause, which named the other impl's
-/// parameters.
+/// Two impls of one trait for one type are two `in_module = true` nodes, matched by their whole
+/// header, so each gets its own where clause. They used to share one where clause, which named the
+/// other impl's parameters.
 #[test]
 fn two_impls_of_one_type_and_trait_keep_their_own_where_clauses() {
     let m: ItemMod = parse_quote! {
@@ -406,10 +402,11 @@ fn two_impls_of_one_type_and_trait_keep_their_own_where_clauses() {
     );
 }
 
-/// An impl is an impl node's impl only when its whole header is the node's, generic parameters
-/// included. A bound node is never matched to an impl, even one with its self type and trait.
+/// An impl is the impl of an `in_module = true` node only when its whole header is the node's,
+/// generic parameters included. A node with `in_module = false` is never matched to an impl, even
+/// one with its self type and trait.
 #[test]
-fn only_an_impl_nodes_whole_header_is_matched() {
+fn only_an_in_module_true_nodes_whole_header_is_matched() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr {}
@@ -420,13 +417,13 @@ fn only_an_impl_nodes_whole_header_is_matched() {
     let g = hand_built(
         vec![
             node(
-                IMPL,
+                true,
                 parse_quote!(<U>),
                 parse_quote!(Expr<U>),
                 parse_quote!(crate::m::Tr),
             ),
             node(
-                BOUND,
+                false,
                 Default::default(),
                 parse_quote!(Stmt),
                 parse_quote!(crate::m::Tr),
@@ -460,18 +457,18 @@ fn a_malformed_graph_is_an_error() {
             }
         }
     };
-    let impl_node = |ty: Path| node(IMPL, Default::default(), ty, parse_quote!(Tr));
+    let node_true = |ty: Path| node(true, Default::default(), ty, parse_quote!(Tr));
     let cases = [
         (
-            hand_built(vec![impl_node(empty_path())], &[]),
+            hand_built(vec![node_true(empty_path())], &[]),
             "decycle: node 0 of the graph has an empty self type; every node needs a self type \
              and a trait",
         ),
         (
             hand_built(
                 vec![
-                    impl_node(parse_quote!(Expr)),
-                    node(BOUND, Default::default(), parse_quote!(Stmt), empty_path()),
+                    node_true(parse_quote!(Expr)),
+                    node(false, Default::default(), parse_quote!(Stmt), empty_path()),
                 ],
                 &[(0, 1)],
             ),
@@ -480,10 +477,11 @@ fn a_malformed_graph_is_an_error() {
         ),
         (
             hand_built(
-                vec![impl_node(parse_quote!(Expr)), impl_node(parse_quote!(Expr))],
+                vec![node_true(parse_quote!(Expr)), node_true(parse_quote!(Expr))],
                 &[],
             ),
-            "decycle: the graph has two impl nodes with the header `impl Tr for Expr`",
+            "decycle: the graph has two nodes with `in_module = true` and the header \
+             `impl Tr for Expr`",
         ),
     ];
     for (g, message) in cases {
@@ -493,10 +491,11 @@ fn a_malformed_graph_is_an_error() {
     }
 }
 
-/// A bound node an impl node has an edge to is copied as written, with node types and the trait
-/// spelled bare. Only the impl node's own edges count, and a bound node's edges are not read.
+/// An `in_module = false` node that an `in_module = true` node has an edge to is copied as written,
+/// with node types and the trait spelled bare. Only the edges of the `in_module = true` node count;
+/// those of an `in_module = false` node are not read.
 #[test]
-fn a_hand_built_bound_node_is_copied_as_written() {
+fn a_hand_built_in_module_false_node_is_copied_as_written() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr<X> {}
@@ -507,25 +506,25 @@ fn a_hand_built_bound_node_is_copied_as_written() {
     let g = hand_built(
         vec![
             node(
-                IMPL,
+                true,
                 parse_quote!(<A>),
                 parse_quote!(Expr),
                 parse_quote!(crate::m::Tr<A>),
             ),
             node(
-                IMPL,
+                true,
                 Default::default(),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
             ),
             node(
-                BOUND,
+                false,
                 parse_quote!(<A>),
                 parse_quote!(Pair<crate::m::Stmt, A>),
                 parse_quote!(crate::m::Tr<Vec<crate::m::Stmt>>),
             ),
             node(
-                BOUND,
+                false,
                 parse_quote!(<A>),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
@@ -546,11 +545,11 @@ fn a_hand_built_bound_node_is_copied_as_written() {
     );
 }
 
-/// An edge from an impl node to an impl node writes the target's self type and trait, spelled
-/// bare, as an edge to a bound node with that spelling would. The same bound twice is written
-/// once.
+/// An edge between two `in_module = true` nodes writes the target's self type and trait, spelled
+/// bare, as an edge to an `in_module = false` node with that spelling would. The same bound twice
+/// is written once.
 #[test]
-fn an_edge_to_an_impl_node_writes_its_type_and_trait() {
+fn an_edge_to_an_in_module_true_node_writes_its_type_and_trait() {
     let module: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr<X> {}
@@ -562,25 +561,25 @@ fn an_edge_to_an_impl_node_writes_its_type_and_trait() {
     let g = hand_built(
         vec![
             node(
-                IMPL,
+                true,
                 parse_quote!(<A>),
                 parse_quote!(Expr),
                 parse_quote!(crate::m::Tr<A>),
             ),
             node(
-                IMPL,
+                true,
                 Default::default(),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
             ),
             node(
-                BOUND,
+                false,
                 parse_quote!(<A>),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
             ),
             node(
-                IMPL,
+                true,
                 Default::default(),
                 parse_quote!(Leaf),
                 parse_quote!(crate::m::Tr<u16>),
@@ -624,11 +623,12 @@ fn a_self_loop_writes_the_impls_own_header() {
     );
 }
 
-/// `Wrap<Stmt>: Tr` reaches `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it stays a bound
-/// node, with that impl's whole header. The rebuild matches the impl to the impl node, by
-/// `in_module`: it gets the impl node's premise (`u8: Copy`), not the bound node's edges.
+/// `Wrap<Stmt>: Tr` reaches `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it stays an
+/// `in_module = false` node, with that impl's whole header. The rebuild matches the impl to the
+/// `in_module = true` node: it gets that node's premise (`u8: Copy`), not the edges of the
+/// `in_module = false` node.
 #[test]
-fn an_impl_is_matched_to_the_impl_node_not_a_bound_node_with_its_header() {
+fn an_impl_is_matched_to_its_in_module_true_node_not_an_in_module_false_one() {
     let m: ItemMod = parse_quote! {
         mod m {
             #[decycle] pub trait Tr {}
@@ -657,7 +657,7 @@ fn an_impl_is_matched_to_the_impl_node_not_a_bound_node_with_its_header() {
     };
     assert_eq!(nodes.len(), 4);
     assert_eq!(header(&nodes[0]), header(&nodes[3]));
-    assert_eq!((nodes[0].in_module, nodes[3].in_module), (IMPL, BOUND));
+    assert_eq!((nodes[0].in_module, nodes[3].in_module), (true, false));
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr {}

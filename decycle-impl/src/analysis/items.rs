@@ -124,60 +124,62 @@ impl fmt::Debug for PathKey {
 /// One node of the graph [`analyze_items`] returns: an impl of a listed trait, or an obligation that
 /// a where bound of such an impl asks for.
 ///
-/// An impl node (`in_module: true`) is one impl of the module. Its `generics`, `ty` and
-/// `trait_path` are the impl's header as written:
-/// `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. The where clause of its `generics` holds
-/// the impl's premises.
+/// A node with `in_module = true` is one impl of the module. Its `generics`, `ty` and `trait_path`
+/// are the impl's header as written: `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. The where
+/// clause of its `generics` holds the impl's premises.
 ///
-/// A bound node (`in_module: false`) is one obligation, `ty: trait_path`: a whole bound as written
+/// A node with `in_module = false` is one obligation, `ty: trait_path`: a whole bound as written
 /// (`Vec<Box<Stmt<S>>>: Parse<A>`), or a part peeled from one with the bound's trait
 /// (`Stmt<S>: Parse<A>`). Its `generics` are those of the impl the bound is on, so the names in it
-/// can be read. An obligation with the `ty` and `trait_path` of the one impl node it leads to, and
-/// no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that impl node.
+/// can be read. An obligation with the `ty` and `trait_path` of the one `in_module = true` node it
+/// leads to, and no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that
+/// `in_module = true` node.
 ///
-/// A bound node that is left can still have exactly an impl node's header. A bound node spelled as
-/// an impl node's type and trait is trimmed when it leads to that impl node alone, but one that
-/// also leads on, through a part peeled from it, is kept. Its generics are those of the impl the
-/// bound is on, so when those are the target impl's too (here both have none), its generic
-/// parameters, `ty` and `trait_path` are all the impl node's:
+/// An `in_module = false` node that is left can still have exactly the header of an
+/// `in_module = true` node. One spelled as the type and trait of an `in_module = true` node is
+/// trimmed when it leads to that node alone, but one that also leads on, through a part peeled from
+/// it, is kept. Its generics are those of the impl the bound is on, so when those are the target
+/// impl's too (here both have none), its generic parameters, `ty` and `trait_path` are all the
+/// target node's:
 ///
 /// ```text
 /// impl Tr for Wrap<Stmt> {}
 /// impl Tr for Stmt {}
 /// impl Tr for Expr where Wrap<Stmt>: Tr {}
 ///
-/// 0: impl   Wrap<Stmt>: Tr
-/// 1: impl   Stmt: Tr
-/// 2: impl   Expr: Tr
-/// 3: bound  Wrap<Stmt>: Tr   (reaches 0, and 1 through its part `Stmt: Tr`, so it is kept)
+/// 0: in_module = true   Wrap<Stmt>: Tr
+/// 1: in_module = true   Stmt: Tr
+/// 2: in_module = true   Expr: Tr
+/// 3: in_module = false  Wrap<Stmt>: Tr   (kept: reaches 0, and 1 through its part `Stmt: Tr`)
 /// edges: 2 -> 3, 3 -> 0, 3 -> 1
 /// ```
 ///
-/// Nodes 0 and 3 are both `impl Tr for Wrap<Stmt>`. So only `in_module` says which nodes are
-/// impls. `process_module_with_graph` finds each impl node's impl by its header, so it takes the
-/// impl nodes by `in_module`: were node 3 taken as an impl, the impl `Wrap<Stmt>: Tr` would get
-/// node 3's edges as its where clause, or the two nodes would be two impl nodes with one header.
+/// Nodes 0 and 3 are both `impl Tr for Wrap<Stmt>`. So only `in_module` says which nodes are impls.
+/// `process_module_with_graph` finds the impl of each `in_module = true` node by its header, so it
+/// picks those nodes by `in_module`: were node 3 taken as an impl, the impl `Wrap<Stmt>: Tr` would
+/// get node 3's edges as its where clause, or the graph would have two `in_module = true` nodes
+/// with one header.
 #[derive(Clone)]
 pub struct ObligationNode {
-    /// `true` for an impl node: the node is an impl in the module. `false` for a bound node: an
-    /// obligation that a where bound of such an impl asks for. The header alone does not tell the
-    /// two apart (see above).
+    /// `true`: the node is an impl in the module. `false`: the node is an obligation that a where
+    /// bound of such an impl asks for. The header alone does not tell the two apart (see above).
     pub in_module: bool,
-    /// The generic parameters, inline bounds kept: an impl node's own (`<S, A: Copy>`), or those of
-    /// the impl that a bound node's bound is on.
+    /// The generic parameters, inline bounds kept. With `in_module = true`, the impl's own
+    /// (`<S, A: Copy>`); with `in_module = false`, those of the impl that the bound is on.
     ///
-    /// An impl node's where clause holds the impl's premises: the where predicates that are not
-    /// part of the cycle, that is every bound that reaches no impl node. A predicate with both
-    /// kinds of bound keeps only the others: in `B: Tr + Clone`, where `B: Tr` reaches an impl
-    /// node, the premise is `B: Clone`. The where clause is `None` when there are no premises. A
-    /// bound node's where clause is always `None`.
+    /// With `in_module = true`, the where clause holds the impl's premises: the where predicates
+    /// that are not part of the cycle, that is every bound that reaches no `in_module = true` node.
+    /// A predicate with both kinds of bound keeps only the others: in `B: Tr + Clone`, where
+    /// `B: Tr` reaches one, the premise is `B: Clone`. The where clause is `None` when there are no
+    /// premises. With `in_module = false`, the where clause is always `None`.
     pub generics: Generics,
-    /// The self type, arguments kept. An impl node's is the impl's, as written
-    /// (`crate::ast::Expr<S>`). A bound node's is the bounded type as the bound spells it
+    /// The self type, arguments kept. With `in_module = true`, the impl's, as written
+    /// (`crate::ast::Expr<S>`). With `in_module = false`, the bounded type as the bound spells it
     /// (`Vec<Box<Stmt<S>>>`), or a part that `peel` returned below it (`Stmt<S>`, `Self`).
     pub ty: Path,
-    /// The trait, arguments kept. An impl node's is the impl's, as written (`Parse<A>`). A bound
-    /// node's is the bound's, as written, associated-type constraints too (`Parse<A, Out = u8>`).
+    /// The trait, arguments kept. With `in_module = true`, the impl's, as written (`Parse<A>`).
+    /// With `in_module = false`, the bound's, as written, associated-type constraints too
+    /// (`Parse<A, Out = u8>`).
     pub trait_path: Path,
 }
 
@@ -200,57 +202,60 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 
 /// The obligation graph of `items` for the traits in `traits`, with bounded types peeled by `peel`.
 ///
-/// # Impl nodes
+/// # `in_module = true` nodes
 ///
-/// Each impl of a listed trait for a path type is one impl node, in item order. A trait is listed
-/// when its path, as written, equals an entry of `traits` as a [`PathKey`]. An impl for a type
-/// that is not a path (`&T`, `(A, B)`), an impl for one of its own type parameters
+/// Each impl of a listed trait for a path type is one node with `in_module = true`, in item order.
+/// A trait is listed when its path, as written, equals an entry of `traits` as a [`PathKey`]. An
+/// impl for a type that is not a path (`&T`, `(A, B)`), an impl for one of its own type parameters
 /// (`impl<T> Tr for T`), and a negative impl (`impl !Tr for A`) are no nodes.
 ///
 /// # Bounds
 ///
 /// Each bound of a where predicate is looked at on its own: `B: Tr + Clone` is `B: Tr` and
 /// `B: Clone`. Its candidates are the bounded type, then the paths `peel` returns for it, then the
-/// paths `peel` returns for those, and so on. A candidate reaches an impl node when its path and
-/// the bound's trait are the node's type and trait as [`PathKey`]s, and one header can be given
-/// arguments that make it the other. So `Stmt<S>: Parse<A>` reaches
+/// paths `peel` returns for those, and so on. A candidate reaches an `in_module = true` node when
+/// its path and the bound's trait are the node's type and trait as [`PathKey`]s, and one header can
+/// be given arguments that make it the other. So `Stmt<S>: Parse<A>` reaches
 /// `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both `impl<T> Tr<Vec<T>> for A` and
 /// `impl<U> Tr<Option<U>> for A`. A `Self` inside the bounded type (`Box<Self>`) stands for the
 /// impl's type. A candidate that reaches is still peeled: `Wrap<Stmt>: Tr` can reach both `Wrap`
 /// and `Stmt`.
 ///
-/// A bound that reaches nothing is a premise: it goes in the impl node's where clause. These never
-/// reach anything: a bound under `for<..>`, a `?Trait` bound, and a bound on a type that is not a
-/// path (`&Stmt: Tr`). These candidates reach nothing, but are still peeled: `Self` as the whole
-/// bounded type (`Self: Tr`), a type parameter of the impl, and a projection (`T::Out`).
+/// A bound that reaches nothing is a premise: it goes in the where clause of the impl's node. These
+/// never reach anything: a bound under `for<..>`, a `?Trait` bound, and a bound on a type that is
+/// not a path (`&Stmt: Tr`). These candidates reach nothing, but are still peeled: `Self` as the
+/// whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection (`T::Out`).
 ///
-/// # Bound nodes and edges
+/// # `in_module = false` nodes and edges
 ///
-/// A bound that reaches has a bound node, and so does each candidate on the way down to one that
-/// reaches. The edges go from the impl node to the bound's node, from each bound node to its parts
-/// on that way, and from each candidate that reaches to every impl node it reaches:
+/// A bound that reaches has a node with `in_module = false`, and so does each candidate on the way
+/// down to one that reaches. The edges go from the impl's node to the bound's node, from each
+/// `in_module = false` node to its parts on that way, and from each candidate that reaches to every
+/// `in_module = true` node it reaches:
 ///
 /// ```text
 /// impl<S, A> Parse<A> for Expr<S> where Vec<Box<Stmt<S>>>: Parse<A>
 /// impl<S, A> Parse<A> for Stmt<S>
 ///
-/// Expr<S>: Parse<A>  (impl)
-///   -> Vec<Box<Stmt<S>>>: Parse<A>  (bound)
-///   -> Box<Stmt<S>>: Parse<A>  (bound)
-///   -> Stmt<S>: Parse<A>  (impl)
+/// Expr<S>: Parse<A>  (in_module = true)
+///   -> Vec<Box<Stmt<S>>>: Parse<A>  (in_module = false)
+///   -> Box<Stmt<S>>: Parse<A>  (in_module = false)
+///   -> Stmt<S>: Parse<A>  (in_module = true)
 /// ```
 ///
-/// A bound node whose only edge goes to an impl node with the same `ty` and `trait_path`, token
-/// for token, is trimmed: the edges into it go to that impl node. Above, the part
-/// `Stmt<S>: Parse<A>` is trimmed; toward `impl<S2, A2> Parse<A2> for Stmt<S2>` it would be kept.
-/// A bound node is kept too when it is spelled otherwise (`List<u8>` toward `List<T>`,
-/// `Tr<Out = u8>`, a `Self` part), when it reaches two impl nodes, and when a part of it reaches
-/// an impl node too. A bound spelled as its own impl's header
-/// (`impl<T> Tr for List<T> where List<T>: Tr`) gives an edge from the impl node to itself.
+/// An `in_module = false` node whose only edge goes to an `in_module = true` node with the same
+/// `ty` and `trait_path`, token for token, is trimmed: the edges into it go to that node. Above,
+/// the part `Stmt<S>: Parse<A>` is trimmed; toward `impl<S2, A2> Parse<A2> for Stmt<S2>` it would
+/// be kept. An `in_module = false` node is kept too when it is spelled otherwise (`List<u8>` toward
+/// `List<T>`, `Tr<Out = u8>`, a `Self` part), when it reaches two `in_module = true` nodes, and
+/// when a part of it reaches an `in_module = true` node too. A bound spelled as its own impl's
+/// header (`impl<T> Tr for List<T> where List<T>: Tr`) gives an edge from the impl's node to
+/// itself.
 ///
-/// Within one impl, one obligation (`ty` and `trait_path`) is one bound node, and each edge is made
-/// once. Bound nodes of different impls are never shared. Bound nodes come after the impl nodes, in
-/// the order they are made. Nodes and edges are made whether or not they are on a cycle.
+/// Within one impl, one obligation (`ty` and `trait_path`) is one `in_module = false` node, and
+/// each edge is made once. Different impls never share an `in_module = false` node. The
+/// `in_module = false` nodes come after the `in_module = true` nodes, in the order they are made.
+/// Nodes and edges are made whether or not they are on a cycle.
 ///
 /// # `peel`
 ///
@@ -283,16 +288,16 @@ pub fn analyze_items<'a>(
             .push((i, im));
     }
 
-    // First every bound node and edge, before any is trimmed: each impl's premises, the bound
-    // nodes in the order they are made (with the position of the impl they are on), and the edges,
-    // each once.
+    // First every `in_module = false` node and edge, before any is trimmed: each impl's premises,
+    // the `in_module = false` nodes in the order they are made (with the position of the impl they
+    // are on), and the edges, each once.
     let mut premises: Vec<Vec<WherePredicate>> = Vec::with_capacity(impls.len());
     let mut bounds: Vec<(usize, Path, Path)> = Vec::new();
     let mut edges: Vec<(End, End)> = Vec::new();
     let mut seen = HashSet::new();
     for (i, im) in impls.iter().enumerate() {
         let mut source = Source::of(im, &mut peel);
-        // This impl's bound nodes, by the tokens of their `ty` and `trait_path`.
+        // This impl's `in_module = false` nodes, by the tokens of their `ty` and `trait_path`.
         let mut bound_ixs = HashMap::new();
         let mut own: Vec<WherePredicate> = Vec::new();
         for pred in crate::names::where_predicates(&im.generics) {
@@ -338,8 +343,9 @@ pub fn analyze_items<'a>(
         premises.push(own);
     }
 
-    // The impl node each trimmed bound node gives its place to: the one node it has an edge to,
-    // when that is an impl node with its `ty` and `trait_path`, token for token.
+    // The `in_module = true` node each trimmed `in_module = false` node gives its place to: the one
+    // node it has an edge to, when that is an `in_module = true` node with its `ty` and
+    // `trait_path`, token for token.
     let mut out: Vec<Vec<End>> = vec![Vec::new(); bounds.len()];
     for &(from, to) in &edges {
         if let End::Bound(b) = from {
@@ -362,7 +368,8 @@ pub fn analyze_items<'a>(
 
     let mut graph = Graph::default();
     graph.scope_mut(|mut ctx| {
-        // One impl node per impl, in item order, then the bound nodes that are left.
+        // One `in_module = true` node per impl, in item order, then the `in_module = false` nodes
+        // that are left.
         let impl_ixs: Vec<_> = impls
             .iter()
             .zip(premises)
@@ -405,13 +412,13 @@ pub fn analyze_items<'a>(
             End::Impl(i) => impl_ixs[i],
             End::Bound(b) => match trimmed[b] {
                 Some(t) => impl_ixs[t],
-                None => bound_ixs[b].expect("a bound node that is not trimmed is made"),
+                None => bound_ixs[b].expect("an `in_module = false` node that is kept is made"),
             },
         };
 
         let mut made = HashSet::new();
         for (from, to) in edges {
-            // A trimmed node's one edge, to the impl node that takes its place.
+            // A trimmed node's one edge, to the `in_module = true` node that takes its place.
             if matches!(from, End::Bound(b) if trimmed[b].is_some()) {
                 continue;
             }
@@ -424,8 +431,8 @@ pub fn analyze_items<'a>(
     graph
 }
 
-/// An end of an edge of [`analyze_items`], before bound nodes are trimmed: an impl, or a bound
-/// node, by position.
+/// An end of an edge of [`analyze_items`], before any `in_module = false` node is trimmed: an impl
+/// (`in_module = true`), or an obligation (`in_module = false`), by position.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum End {
     Impl(usize),
@@ -513,14 +520,14 @@ struct Source<'a> {
     peeled: HashMap<String, Vec<Path>>,
 }
 
-/// A part of a bound that becomes a bound node, unless it is trimmed: the bounded type, or a path
-/// below it.
+/// A part of a bound that becomes an `in_module = false` node, unless it is trimmed: the bounded
+/// type, or a path below it.
 struct Part<N> {
     /// The part as the bound spells it.
     ty: Path,
     /// The positions, among the parts, of the parts `peel` returned for this one.
     inside: Vec<usize>,
-    /// The impl nodes this part reaches.
+    /// The `in_module = true` nodes this part reaches.
     reaches: Vec<N>,
 }
 
@@ -535,10 +542,10 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The trait of `bounded: bound`, and its parts that become bound nodes (some are trimmed
-    /// later), outermost first: the bounded type, and each candidate on the way down to each
-    /// candidate that reaches an impl node. `None` when no candidate reaches one: the bound is a
-    /// premise.
+    /// The trait of `bounded: bound`, and its parts that become `in_module = false` nodes (some are
+    /// trimmed later), outermost first: the bounded type, and each candidate on the way down to
+    /// each candidate that reaches an `in_module = true` node. `None` when no candidate reaches
+    /// one: the bound is a premise.
     fn parts<N: Copy>(
         &mut self,
         bounded: &Type,
@@ -641,8 +648,8 @@ impl<'a> Source<'a> {
         Some((trait_path.clone(), parts))
     }
 
-    /// The impl nodes the candidate `path` of a bound with trait `trait_path` reaches. `whole`
-    /// says it is the bounded type itself.
+    /// The `in_module = true` nodes the candidate `path` of a bound with trait `trait_path`
+    /// reaches. `whole` says it is the bounded type itself.
     fn reached<N: Copy>(
         &self,
         path: &Path,
@@ -663,10 +670,10 @@ impl<'a> Source<'a> {
             .collect()
     }
 
-    /// The type that the candidate `path` stands for, to match it against the impl nodes. A bare
-    /// `Self` below the bounded type stands for the impl's self type. `None` when it reaches no
-    /// node: `Self` as the whole bounded type (`whole`), a type parameter of the impl, or a
-    /// projection (`Self::Out`, `T::Out`).
+    /// The type that the candidate `path` stands for, to match it against the `in_module = true`
+    /// nodes. A bare `Self` below the bounded type stands for the impl's self type. `None` when it
+    /// reaches no node: `Self` as the whole bounded type (`whole`), a type parameter of the impl,
+    /// or a projection (`Self::Out`, `T::Out`).
     fn stands_for<'p>(&'p self, path: &'p Path, whole: bool) -> Option<&'p Path> {
         if path.leading_colon.is_some() {
             return Some(path);

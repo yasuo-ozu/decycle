@@ -481,16 +481,17 @@ pub fn process_module_at(
 
 /// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
 ///
-/// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. Each
-/// impl of an impl node is rewritten before the engine runs. An impl is found by its whole header:
-/// its generic parameters, self type and trait equal the node's, token for token. Its trait and
-/// self type are spelled bare, and so is each node type in their arguments. Its where clause is
-/// replaced by the node's where clause (its premises) and one bound for each node the impl node
-/// has an edge to. For a bound node, the bound is copied as the graph holds it. For an impl node,
-/// it is that impl's self type and trait, as written: `analyze_items` makes such an edge only for
-/// a bound spelled as them. Either way the trait and each node type are spelled bare: no
-/// argument is put in or taken out. The impl's own where clause is not read. Bound nodes are never
-/// matched to impls, even one that has an impl node's header, and other items stay as written.
+/// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. The
+/// impl of each `in_module = true` node is rewritten before the engine runs. An impl is found by
+/// its whole header: its generic parameters, self type and trait equal the node's, token for token.
+/// Its trait and self type are spelled bare, and so is each node type in their arguments. Its where
+/// clause is replaced by the node's where clause (its premises) and one bound for each node the
+/// impl's node has an edge to. For an `in_module = false` node, the bound is copied as the graph
+/// holds it. For an `in_module = true` node, it is that impl's self type and trait, as written:
+/// `analyze_items` makes such an edge only for a bound spelled as them. Either way the trait and
+/// each node type are spelled bare: no argument is put in or taken out. The impl's own where clause
+/// is not read. A node with `in_module = false` is never matched to an impl, even when it has the
+/// header of one, and other items stay as written.
 ///
 /// Limits:
 /// - each node's type must be nameable inside the module by its last segment, and two node types
@@ -504,9 +505,10 @@ pub fn process_module_at(
 ///   spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`), the engine
 ///   reads it as an opt-out, and this engine fails with `E0275`. Spell such a bound bare
 ///   (`impl<T: Tr> crate::m::Tr for Wrap<T>`);
-/// - a hand-built graph with a node with an empty self type or trait, or with two impl nodes with
-///   one whole header, is a compile error. An edge to an impl node writes that impl's self type and
-///   trait as they are, so add one by hand only for a bound spelled as them;
+/// - a hand-built graph with a node with an empty self type or trait, or with two nodes with
+///   `in_module = true` and one whole header, is a compile error. An edge to an `in_module = true`
+///   node writes that impl's self type and trait as they are, so add one by hand only for a bound
+///   spelled as them;
 /// - there is no `module = path` form.
 pub fn process_module_with_graph(
     module: ItemMod,

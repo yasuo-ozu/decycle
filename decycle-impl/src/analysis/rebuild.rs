@@ -1,10 +1,10 @@
 //! Spelling a module from a [`Graph`] for the engines: the shared first step of both
 //! `process_module_with_graph`s.
 //!
-//! The engines read a cycle from how the module spells it: a bare trait and a bare type are part
-//! of it, a path is not. `rebuild` writes the impl of each impl node in that spelling from the
-//! graph alone. It reads the impl headers, to find each node's impl, but never an impl's own where
-//! clause.
+//! The engines read a cycle from how the module spells it: a bare trait and a bare type are part of
+//! it, a path is not. `rebuild` writes the impl of each `in_module = true` node in that spelling
+//! from the graph alone. It reads the impl headers, to find each node's impl, but never an impl's
+//! own where clause.
 
 use super::items::{node_header, Graph, ObligationNode, PathKey};
 use proc_macro2::{Ident, Span};
@@ -18,31 +18,33 @@ use syn::{
 };
 use template_quote::ToTokens;
 
-/// `module` with the impl of each impl node rewritten from `graph`:
+/// `module` with the impl of each `in_module = true` node rewritten from `graph`:
 /// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
-///   each type in the arguments that names an impl node's type spelled bare too;
-/// - the where clause is replaced by the node's where clause (its premises), and one bound for
-///   each node the impl node has an edge to, impl node or bound node. The bound is that node's
-///   `ty: trait_path` as written, with the trait spelled bare, and each type in it that names an
-///   impl node's type spelled bare too. So a header and a bound toward it spell a node type alike,
-///   wherever it is (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not
-///   changed in any other way: no argument is put in or taken out.
+///   each type in the arguments that names the type of an `in_module = true` node spelled bare too;
+/// - the where clause is replaced by the node's where clause (its premises), and one bound for each
+///   node it has an edge to, whatever that node's `in_module`. The bound is that node's
+///   `ty: trait_path` as written, with the trait spelled bare, and each type in it that names the
+///   type of an `in_module = true` node spelled bare too. So a header and a bound toward it spell a
+///   node type alike, wherever it is (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one).
+///   Bounds are not changed in any other way: no argument is put in or taken out.
 ///
-/// For an edge to a bound node, that is the bound as the graph holds it. For an edge to an impl
-/// node, it is that impl's self type and trait. [`analyze_items`](super::analyze_items) makes such
-/// an edge only for a bound spelled as that self type and trait, token for token, so the bound
-/// comes out as written. A caller who builds a graph by hand should add an edge to an impl node
-/// only for such a bound, too. The self type and trait are written as they are, and a parameter of
-/// the impl in them (`T` in `impl<T> Tr for List<T>`) means nothing in another impl.
+/// For an edge to an `in_module = false` node, that is the bound as the graph holds it. For an edge
+/// to an `in_module = true` node, it is that impl's self type and trait.
+/// [`analyze_items`](super::analyze_items) makes such an edge only for a bound spelled as that self
+/// type and trait, token for token, so the bound comes out as written. A caller who builds a graph
+/// by hand should add an edge to an `in_module = true` node only for such a bound, too. The self
+/// type and trait are written as they are, and a parameter of the impl in them (`T` in
+/// `impl<T> Tr for List<T>`) means nothing in another impl.
 ///
-/// An impl is an impl node's impl when its whole header (generic parameters, self type and trait)
-/// is the node's, token for token. Only impl nodes are matched, by `in_module`: a bound node can
-/// have the same header. Other items are left as written.
+/// An impl is the impl of an `in_module = true` node when its whole header (generic parameters,
+/// self type and trait) is the node's, token for token. Only nodes with `in_module = true` are
+/// matched: a node with `in_module = false` can have the same header. Other items are left as
+/// written.
 ///
-/// An error if a node has an empty self type or trait, if two impl nodes have one whole header, if
-/// two impl node types or two impl node traits have the same last segment (they would be spelled
-/// alike), or if an impl node's trait is not routed in the module by its last segment
-/// (`#[decycle] trait` or `#[decycle] use`).
+/// An error if a node has an empty self type or trait, or if, among the nodes with
+/// `in_module = true`, two have one whole header, two types or two traits have the same last
+/// segment (they would be spelled alike), or a trait is not routed in the module by its last
+/// segment (`#[decycle] trait` or `#[decycle] use`).
 pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
 
@@ -62,7 +64,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     let impls = || nodes.iter().enumerate().filter(|(_, n)| n.in_module);
 
     let mut by_header: HashMap<String, usize> = HashMap::new();
-    // Each impl node's type spelled bare: its last segment.
+    // The type of each `in_module = true` node spelled bare: its last segment.
     let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     let mut by_name: HashMap<String, &PathKey> = HashMap::new();
     let mut traits_by_name: HashMap<String, &PathKey> = HashMap::new();
@@ -71,7 +73,10 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         if by_header.insert(header.clone(), i).is_some() {
             return Err(syn::Error::new(
                 node.ty.span(),
-                format!("decycle: the graph has two impl nodes with the header `{header}`"),
+                format!(
+                    "decycle: the graph has two nodes with `in_module = true` and the header \
+                     `{header}`"
+                ),
             ));
         }
         let (ty, trait_path) = (
@@ -133,7 +138,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         return Ok(module);
     };
 
-    // Each impl node's impl, by its whole header.
+    // The impl of each `in_module = true` node, by its whole header.
     let mut matched: Vec<(usize, usize)> = Vec::new();
     for (k, item) in items.iter().enumerate() {
         let Item::Impl(im) = item else { continue };
@@ -179,7 +184,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     Ok(module)
 }
 
-/// The whole header of an impl node, as [`header_key`] spells it.
+/// The whole header of an `in_module = true` node, as [`header_key`] spells it.
 fn header_of(node: &ObligationNode) -> String {
     header_key(&node.generics.params, &node.ty, &node.trait_path)
 }
@@ -207,9 +212,9 @@ fn header_key(
     )
 }
 
-/// The bound an edge to `node` stands for, for a bound node or an impl node alike: its
-/// `ty: trait_path` as written, with the trait spelled bare and each type that names an impl node's
-/// type spelled bare.
+/// The bound an edge to `node` stands for, whatever its `in_module`: its `ty: trait_path` as
+/// written, with the trait spelled bare and each type that names the type of an `in_module = true`
+/// node spelled bare.
 fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) -> WherePredicate {
     let mut bounded = Type::Path(TypePath {
         qself: None,
@@ -251,8 +256,8 @@ fn bare(path: &Path, bare_types: &HashMap<PathKey, Ident>) -> Path {
     path
 }
 
-/// Spells each path type that names an impl node's self type (by [`PathKey`]) by its last
-/// segment, arguments kept.
+/// Spells each path type that names the self type of an `in_module = true` node (by [`PathKey`]) by
+/// its last segment, arguments kept.
 struct BareTypes<'a>(&'a HashMap<PathKey, Ident>);
 
 impl VisitMut for BareTypes<'_> {

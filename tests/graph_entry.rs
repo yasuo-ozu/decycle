@@ -775,11 +775,12 @@ fn structural_keeps_associated_type_constraints_of_cycle_bounds() {
     assert_eq!(leafy.get(&()), 6);
 }
 
-/// A cycle whose graph has trimmed bound nodes. `Box<Stmt>: Tr` keeps a bound node, and its part
-/// `Stmt: Tr` is trimmed to an edge to the `Stmt` impl node. `Wrap<Expr>: Tr` reaches
-/// `impl Tr for Wrap<Expr>`, and `Expr` by peeling, so it stays a bound node with that impl's whole
-/// header; the rebuild still matches the impl to the impl node. `Expr: Tr` in the `Wrap<Expr>` impl
-/// is trimmed to an edge from impl node to impl node.
+/// A cycle whose graph has trimmed `in_module = false` nodes. `Box<Stmt>: Tr` keeps an
+/// `in_module = false` node, and its part `Stmt: Tr` is trimmed to an edge to the node of the
+/// `Stmt` impl. `Wrap<Expr>: Tr` reaches `impl Tr for Wrap<Expr>`, and `Expr` by peeling, so it
+/// stays an `in_module = false` node with that impl's whole header; the rebuild still matches the
+/// impl to its `in_module = true` node. `Expr: Tr` in the `Wrap<Expr>` impl is trimmed to an edge
+/// between two `in_module = true` nodes.
 macro_rules! trimmed {
     ($m:ident, $bridge:ident) => {
         #[expand_bridge::$bridge(crate::boxed::Tr)]
@@ -837,11 +838,11 @@ macro_rules! check_trimmed {
 }
 
 #[test]
-fn ranked_takes_a_cycle_through_trimmed_bound_nodes() {
+fn ranked_takes_a_cycle_through_trimmed_in_module_false_nodes() {
     check_trimmed!(trimmed_ranked);
 }
 
 #[test]
-fn structural_takes_a_cycle_through_trimmed_bound_nodes() {
+fn structural_takes_a_cycle_through_trimmed_in_module_false_nodes() {
     check_trimmed!(trimmed_structural);
 }

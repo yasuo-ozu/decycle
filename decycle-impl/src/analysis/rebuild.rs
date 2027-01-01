@@ -6,7 +6,7 @@
 //! from the graph alone. It reads the impl headers, to find each node's impl, but never an impl's
 //! own where clause.
 
-use super::items::{node_header, Graph, ObligationNode, PathKey};
+use super::items::{node_header, Graph, ObligationNode, PathKey, SelfIs};
 use crate::written::written;
 use proc_macro2::{Ident, Span};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,8 @@ use template_quote::{quote, ToTokens};
 /// `module` with the impl of each `in_module = true` node rewritten from `graph`:
 /// - the header's trait is spelled bare (its last segment, arguments kept), and so is its self type
 ///   when it is one of the module's own types (see below). Each node type in their arguments is
-///   respelled the same way;
+///   respelled the same way, and a `Self` in the trait's arguments is written as the self type
+///   (`impl Tr<Self> for Stmt` is `impl Tr<Stmt> for Stmt`), which the engines read there;
 /// - the where clause is replaced by the node's where clause (its premises), and one bound for each
 ///   node it has an edge to, whatever that node's `in_module`. The bound is that node's
 ///   `ty: trait_path` as written, under its `binder` if it has one (`for<'r> Sub<'r>: Tr<A>`), with
@@ -31,7 +32,10 @@ use template_quote::{quote, ToTokens};
 ///   `Wrap<crate::m::Leaf>` in one). That holds in a bounded type that is not a path too:
 ///   `[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`, and
 ///   `<crate::m::Wrap<Stmt> as Proj>::Y` is written `<Wrap<Stmt> as Proj>::Y`. Bounds are not
-///   changed in any other way: no argument is put in or taken out.
+///   changed in any other way: no argument is put in or taken out. `analyze_items` holds a bound
+///   with its impl's type in place of `Self`, so it is written so: `Box<Self>: Tr` in
+///   `impl Tr for List` is written `Box<List>: Tr`, which the ranked engine takes (it overflows on
+///   `Box<Self>: Tr`).
 ///
 /// A node type is spelled bare only where its last segment names it in the module: when it is
 /// written bare or `self::X`, or through a module of this module's name to a type the module
@@ -187,15 +191,27 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             unreachable!("matched only impls")
         };
         let mut respell = Respell::new(&bare_types, &im.generics);
-        let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
-        *trait_path = respell.trait_path(trait_path);
         let (_, self_path) = node_header(im).expect("matched only node headers");
-        let mut self_ty = Type::Path(TypePath {
+        let mut self_path = Type::Path(TypePath {
             qself: None,
             path: self_path,
         });
-        respell.visit_type_mut(&mut self_ty);
-        *im.self_ty = self_ty;
+        respell.visit_type_mut(&mut self_path);
+        let Type::Path(TypePath {
+            path: self_path, ..
+        }) = self_path
+        else {
+            unreachable!("a path type is respelled to a path type")
+        };
+        let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
+        *trait_path = respell.trait_path(trait_path);
+        // `Self` in the trait's arguments is written as the self type, which the engines read
+        // there and `Self` they do not: `impl Tr<Self> for Stmt` is `impl Tr<Stmt> for Stmt`.
+        SelfIs::written(&self_path).visit_path_mut(trait_path);
+        *im.self_ty = Type::Path(TypePath {
+            qself: None,
+            path: self_path,
+        });
 
         let mut predicates: Vec<WherePredicate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();

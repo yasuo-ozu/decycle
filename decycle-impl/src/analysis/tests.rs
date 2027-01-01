@@ -1,4 +1,5 @@
-//! Unit tests of the obligation graph (`analyze_module`, `cyclic_subgraph`).
+//! Unit tests of the obligation graph (`analyze_module`, `cyclic_subgraph`), and of `rebuild`
+//! where an engine would hide its output.
 
 use super::{analyze_module, cyclic_subgraph};
 use proc_macro2::Ident;
@@ -600,5 +601,52 @@ fn a_leading_colon_is_a_path() {
         edges(&m),
         vec![("Stmt".into(), "Expr".into())],
         "`Stmt: ::Tr` is no edge"
+    );
+}
+
+/// `rebuild` over the graph `analyze_items` gives for `module` and the traits `listed`.
+fn rebuilt(module: syn::ItemMod, listed: &[syn::Path]) -> String {
+    use template_quote::ToTokens;
+    let traits = listed.iter().cloned().map(super::PathKey::from).collect();
+    let items = &module.content.as_ref().unwrap().1;
+    let graph = super::analyze_items(items, &traits, super::peel_generic_args);
+    match super::rebuild(module.clone(), &graph, &parse_quote!(::decycle)) {
+        Ok(m) => m.to_token_stream().to_string(),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A bound written with `Self` is written with the impl's type in its place (`Box<Self>: Tr` is
+/// `Box<List>: Tr`), as the graph holds it: the ranked engine takes only that spelling. A `Self`
+/// in the header's trait arguments is written as the self type too. A premise stays as written,
+/// `Self` and all. (Both engines read this module as a cycle, so the test reads the rebuild.)
+#[test]
+fn rebuild_writes_self_as_the_impls_type() {
+    use template_quote::ToTokens;
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct List;
+            impl crate::outer::Tr<Self> for crate::m::List
+            where
+                Box<Self>: crate::outer::Tr<Self>,
+                Vec<Self>: Clone,
+            {}
+        }
+    };
+    let expected: syn::ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct List;
+            impl Tr<List> for List
+            where
+                Vec<Self>: Clone,
+                Box<List>: Tr<List>
+            {}
+        }
+    };
+    assert_eq!(
+        rebuilt(m, &[parse_quote!(crate::outer::Tr)]),
+        expected.to_token_stream().to_string()
     );
 }

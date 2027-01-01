@@ -55,7 +55,12 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - A part reaches an `in_module = true` node when it is a path type, its path equals the node's
     type, the traits are equal, and the two headers match: one side's generic parameters can be
     given arguments that make it the other. So `A: Tr<V>` reaches both impls of `Tr` for `A` above.
-    A `Self` inside a bound (`Box<Self>: Tr`) stands for the impl's own type.
+    `Self` in a bound is the impl's own type, wherever it is, and the bound's nodes hold that type
+    in its place: in `impl Tr<Stmt> for Expr`, `Stmt: Tr<Self>` is `Stmt: Tr<Expr>`, `Wrap<Self>`
+    is `Wrap<Expr>` (which reaches `impl Tr for Wrap<Expr>`), and a whole `Self: TrB` is
+    `Expr: TrB`, a candidate like any other. A `Self` in a target's trait arguments is that
+    target's type (`impl Tr<Self> for Stmt` is `Stmt: Tr<Stmt>`). The `Self` of a projection
+    (`Self::Out`) is left as written.
   - A bound on any type takes part, not only one on a path: on an array
     (`[Box<Value<S>>; 2]: Parse<A>`), a tuple (`(Stmt<S>, Leaf): Parse<A>`), a reference
     (`&Stmt: Tr`) or a qualified path (`<Wrap<Stmt> as Proj>::Y: Tr`). Such a type reaches no
@@ -70,8 +75,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   written (`crate::m::Tr<A>`, not `crate :: m :: Tr < A >`), as do the paths in the messages of
   `process_module_with_graph`. Spelling decides nothing else,
   so `crate::other::Stmt` is not `Stmt`, and a type that implements two listed traits has two
-  `in_module = true` nodes: a cycle needs the same pairs to come back. `Self` itself, a type
-  parameter and a projection (`T::Out`) reach no node, though their parts are peeled. An impl for
+  `in_module = true` nodes: a cycle needs the same pairs to come back. A type parameter and a
+  projection (`T::Out`, `Self::Out`) reach no node, though their parts are peeled. An impl for
   one of its own type parameters (`impl<T> Tr for T`) or for a type that is not a path
   (`impl Tr for &T`) is no node, so the `ty` of an `in_module = true` node is always a path type.
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
@@ -84,7 +89,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   as written (`analyze_items` makes such an edge only for a bound spelled as them, and a hand-built
   graph should too). Each bound has the trait and the module's own node types spelled bare,
   wherever they are in it (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`); nothing
-  is put in or taken out. Only nodes with `in_module = true` are matched to impls, since an
+  is put in or taken out. A bound written with `Self` is written with the impl's type in its place,
+  as the graph holds it (`Box<Self>: Tr` in `impl Tr for List` is `Box<List>: Tr`), so the ranked
+  engine takes a cycle through `Box<Self>`, on which it overflows in a plain module. A `Self` in a
+  header's trait arguments is written as its self type (`impl Tr<Stmt> for Stmt`). Only nodes with `in_module = true` are matched to impls, since an
   `in_module = false` node can have the same header. The impl's own where clause is not read. Then
   the plain engine runs. A node type is the module's own, and spelled by its last segment, when it
   is written bare or `self::X`, or through a module of this module's name to a type the module

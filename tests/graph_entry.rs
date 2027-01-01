@@ -710,36 +710,221 @@ fn structural_keeps_an_impl_for_another_modules_type_on_it() {
     check_foreign_leaf!(foreign_leaf_structural, other_structural);
 }
 
-/// A cycle written with `Self` inside the bound (`Box<Self>: Tr`). `Self` there stands for the
-/// impl's type, so the bound reaches the impl and is spelled bare. It used to stay a premise,
-/// spelled `crate::boxed::Tr`, which the engine read as an opt-out (`E0275`). The ranked engine
-/// overflows on `Box<Self>: Tr` even in a plain module (`E0275`), so this runs on the structural
-/// engine only.
-#[expand_bridge::structural_with_graph(crate::boxed::Tr)]
-pub mod self_list {
-    #[decycle]
-    use crate::boxed::Tr;
+/// A cycle written with `Self` inside the bound (`Box<Self>: Tr`). `Self` there is the impl's type,
+/// so the bound reaches the impl, and the rebuild writes it `Box<List>: Tr`. It used to stay a
+/// premise, spelled `crate::boxed::Tr`, which the engine read as an opt-out (`E0275`). The ranked
+/// engine overflows on `Box<Self>: Tr` even in a plain module (`E0275`), but takes `Box<List>: Tr`,
+/// so the graph makes this cycle work on both engines.
+macro_rules! self_list {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::boxed::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::boxed::Tr;
 
-    pub struct List(pub Option<Box<List>>);
+            pub struct List(pub Option<Box<List>>);
 
-    impl crate::boxed::Tr for List
-    where
-        Box<Self>: crate::boxed::Tr,
-    {
-        fn depth(&self) -> usize {
-            self.0.as_ref().map_or(0, |b| b.depth() + 1)
+            impl crate::boxed::Tr for List
+            where
+                Box<Self>: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |b| b.depth() + 1)
+                }
+            }
         }
-    }
+    };
+}
+
+self_list!(self_list_ranked, ranked_with_graph);
+self_list!(self_list_structural, structural_with_graph);
+
+macro_rules! check_self_list {
+    ($m:ident) => {{
+        use crate::boxed::Tr;
+        let mut l = $m::List(None);
+        for _ in 0..30 {
+            l = $m::List(Some(Box::new(l)));
+        }
+        assert_eq!(l.depth(), 30, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_box_of_self() {
+    check_self_list!(self_list_ranked);
 }
 
 #[test]
 fn structural_takes_a_cycle_through_box_of_self() {
-    use crate::boxed::Tr;
-    let mut l = self_list::List(None);
-    for _ in 0..30 {
-        l = self_list::List(Some(Box::new(l)));
+    check_self_list!(self_list_structural);
+}
+
+pub mod generic_tr {
+    #[decycle::decycle]
+    pub trait Tr<A> {
+        fn n(&self) -> usize;
     }
-    assert_eq!(l.depth(), 30);
+
+    #[decycle::decycle]
+    pub trait TrB {
+        fn b(&self, d: usize) -> usize;
+    }
+}
+
+/// `Self` in each place of a bound is the impl's type: in the trait's arguments
+/// (`Stmt: Tr<Self>` in `impl Tr<Stmt> for Expr`), inside the bounded type (`Wrap<Self>`, toward
+/// `impl Tr<u8> for Wrap<Expr>`), and as the whole bounded type (`Self: TrB`, toward
+/// `impl TrB for Expr`). Each of these cycles used to be missed (`E0275`): `Self` was compared as
+/// written, and a whole `Self` was always a premise.
+macro_rules! self_cycles {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::generic_tr::Tr, crate::generic_tr::TrB)]
+        pub mod $m {
+            #[decycle]
+            use crate::generic_tr::{Tr, TrB};
+
+            pub struct Expr(pub Option<Box<Stmt>>, pub Option<Box<Wrap<Expr>>>);
+            pub struct Stmt(pub Box<Expr>);
+            pub struct Wrap<T>(pub T);
+
+            impl crate::generic_tr::Tr<Expr> for Stmt
+            where
+                Expr: crate::generic_tr::Tr<Stmt>,
+            {
+                fn n(&self) -> usize {
+                    <Expr as crate::generic_tr::Tr<Stmt>>::n(&self.0)
+                }
+            }
+
+            impl crate::generic_tr::Tr<Stmt> for Expr
+            where
+                Stmt: crate::generic_tr::Tr<Self>,
+                Wrap<Self>: crate::generic_tr::Tr<u8>,
+            {
+                fn n(&self) -> usize {
+                    1 + self
+                        .0
+                        .as_ref()
+                        .map_or(0, |s| <Stmt as crate::generic_tr::Tr<Expr>>::n(s))
+                        + self
+                            .1
+                            .as_ref()
+                            .map_or(0, |w| <Wrap<Expr> as crate::generic_tr::Tr<u8>>::n(w))
+                }
+            }
+
+            impl crate::generic_tr::Tr<u8> for Wrap<Expr>
+            where
+                Expr: crate::generic_tr::Tr<Stmt>,
+            {
+                fn n(&self) -> usize {
+                    <Expr as crate::generic_tr::Tr<Stmt>>::n(&self.0)
+                }
+            }
+
+            impl crate::generic_tr::TrB for Expr
+            where
+                Self: crate::generic_tr::Tr<Stmt>,
+                Self: crate::generic_tr::TrB,
+            {
+                fn b(&self, d: usize) -> usize {
+                    if d == 0 {
+                        <Expr as crate::generic_tr::Tr<Stmt>>::n(self)
+                    } else {
+                        1 + <Expr as crate::generic_tr::TrB>::b(self, d - 1)
+                    }
+                }
+            }
+        }
+    };
+}
+
+self_cycles!(self_cycles_ranked, ranked_with_graph);
+self_cycles!(self_cycles_structural, structural_with_graph);
+
+macro_rules! check_self_cycles {
+    ($m:ident) => {{
+        use $m::{Expr, Stmt, Wrap};
+        let mut e = Expr(None, None);
+        for i in 0..30 {
+            e = if i % 2 == 0 {
+                Expr(Some(Box::new(Stmt(Box::new(e)))), None)
+            } else {
+                Expr(None, Some(Box::new(Wrap(e))))
+            };
+        }
+        let n = <Expr as crate::generic_tr::Tr<Stmt>>::n(&e);
+        assert_eq!(n, 31, "{}", stringify!($m));
+        assert_eq!(crate::generic_tr::TrB::b(&e, 5), 36, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_reads_self_as_the_impls_type_in_every_place() {
+    check_self_cycles!(self_cycles_ranked);
+}
+
+#[test]
+fn structural_reads_self_as_the_impls_type_in_every_place() {
+    check_self_cycles!(self_cycles_structural);
+}
+
+/// `Self` in a header's trait arguments is that header's self type: `Stmt: Tr<Self>` in
+/// `impl Tr<Stmt> for Expr` is `Stmt: Tr<Expr>`, which `impl Tr<Self> for Stmt` (`Stmt: Tr<Stmt>`)
+/// does not implement; an impl outside the module does. It used to reach that header, and the
+/// invented cycle failed to compile (`E0277`). The rebuild writes the header `impl Tr<Stmt> for Stmt`,
+/// as the engines do not read `Self` there.
+macro_rules! self_header {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::generic_tr::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::generic_tr::Tr;
+
+            pub struct Stmt;
+            pub struct Expr;
+
+            impl crate::generic_tr::Tr<Self> for Stmt
+            where
+                Expr: crate::generic_tr::Tr<Stmt>,
+            {
+                fn n(&self) -> usize {
+                    1 + <Expr as crate::generic_tr::Tr<Stmt>>::n(&Expr)
+                }
+            }
+
+            impl crate::generic_tr::Tr<Stmt> for Expr
+            where
+                Stmt: crate::generic_tr::Tr<Self>,
+            {
+                fn n(&self) -> usize {
+                    20 + <Stmt as crate::generic_tr::Tr<Expr>>::n(&Stmt)
+                }
+            }
+        }
+
+        impl crate::generic_tr::Tr<$m::Expr> for $m::Stmt {
+            fn n(&self) -> usize {
+                300
+            }
+        }
+    };
+}
+
+self_header!(self_header_ranked, ranked_with_graph);
+self_header!(self_header_structural, structural_with_graph);
+
+#[test]
+fn ranked_reads_self_in_a_header_as_its_own_type() {
+    use self_header_ranked::Stmt;
+    assert_eq!(<Stmt as crate::generic_tr::Tr<Stmt>>::n(&Stmt), 321);
+}
+
+#[test]
+fn structural_reads_self_in_a_header_as_its_own_type() {
+    use self_header_structural::Stmt;
+    assert_eq!(<Stmt as crate::generic_tr::Tr<Stmt>>::n(&Stmt), 321);
 }
 
 /// Two impls of one trait for one type, in a cycle through `B`. Each impl is its own node, so each

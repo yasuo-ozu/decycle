@@ -413,14 +413,14 @@ fn a_bound_spelled_as_the_header_it_reaches_is_trimmed() {
 }
 
 /// A bound spelled otherwise than the header it reaches keeps its `in_module = false` node, even
-/// when the two mean the same: other parameter names, an argument for a parameter, or a `Self`.
+/// when the two mean the same: other parameter names, or an argument for a parameter.
 #[test]
 fn a_bound_spelled_otherwise_than_the_header_is_kept() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl<S, A> Parse<A> for Expr<S> where Stmt<S>: Parse<A>, List<u8>: Parse<A> {}
             impl<S2, A2> Parse<A2> for Stmt<S2> {}
-            impl<T, A> Parse<A> for List<T> where Box<Self>: Parse<A> {}
+            impl<T, A> Parse<A> for List<T> {}
         }
     };
     let g = graph(&m, &[parse_quote!(Parse)]);
@@ -429,13 +429,11 @@ fn a_bound_spelled_otherwise_than_the_header_is_kept() {
         strings(&[
             "in_module = false Stmt < S > : Parse < A >",
             "in_module = false List < u8 > : Parse < A >",
-            "in_module = false Box < Self > : Parse < A >",
-            "in_module = false Self : Parse < A >",
         ])
     );
     assert_eq!(
         edges(&g),
-        strings(&["0 -> 3", "0 -> 4", "2 -> 5", "3 -> 1", "4 -> 2", "5 -> 6", "6 -> 2"])
+        strings(&["0 -> 3", "0 -> 4", "3 -> 1", "4 -> 2"])
     );
 }
 
@@ -748,8 +746,9 @@ fn a_predicate_is_split_into_in_module_false_node_and_premise() {
     assert_eq!(edges(&g), strings(&["0 -> 1"]));
 }
 
-/// A type that is not a path, a qualified path, `Self`, a type parameter and a projection reach
-/// nothing themselves, and here none of their parts does either: `Stmt` is a type parameter.
+/// A type that is not a path, a qualified path, a type parameter and a projection (`Self::Out`
+/// too) reach nothing themselves, and here none of their parts does either: `Stmt` is a type
+/// parameter.
 #[test]
 fn bounds_that_reach_no_node_are_premises() {
     let m: syn::ItemMod = parse_quote! {
@@ -757,7 +756,6 @@ fn bounds_that_reach_no_node_are_premises() {
             impl<'a, 'b, T, Stmt> Tr for Expr<'a, T, Stmt>
             where
                 'a: 'b,
-                Self: Tr,
                 Self::Out: Tr,
                 Box<Self::Out>: Tr,
                 T: Tr,
@@ -779,7 +777,6 @@ fn bounds_that_reach_no_node_are_premises() {
         premises(&g, 0),
         strings(&[
             "'a : 'b",
-            "Self : Tr",
             "Self :: Out : Tr",
             "Box < Self :: Out > : Tr",
             "T : Tr",
@@ -965,11 +962,12 @@ fn a_node_with_a_binder_and_one_without_are_two_nodes() {
     );
 }
 
-/// A bare `Self` below the bounded type stands for the impl's own self type, so it reaches that
-/// impl: `Box<Self>: Tr` -> `Self: Tr` -> the impl. `Self` is not the impl's type as written, so
-/// the part `Self: Tr` is kept.
+/// `Self` in a bound is the impl's self type, wherever it is in the bounded type: the bound is read
+/// and kept with that type in its place. So `Box<Self>: Tr` in `impl Tr for List` is the node
+/// `Box<List>: Tr`, whose part `List: Tr` is spelled as the header and trimmed. A whole
+/// `Self: Tr` is `List: Tr`: an edge from the impl's node to itself.
 #[test]
-fn a_nested_self_is_the_impls_type() {
+fn self_in_a_bound_is_the_impls_type() {
     let m: syn::ItemMod = parse_quote! {
         mod m {
             impl Tr for List where Box<Self>: Tr, Self: Tr {}
@@ -984,24 +982,124 @@ fn a_nested_self_is_the_impls_type() {
             "in_module = true List : Tr",
             "in_module = true Tree < T > : Tr",
             "in_module = true Leaf : Tr",
-            "in_module = false Box < Self > : Tr",
-            "in_module = false Self : Tr",
-            "in_module = false Vec < Box < Self > > : Tr",
-            "in_module = false Box < Self > : Tr",
-            "in_module = false Self : Tr",
-            "in_module = false Vec < Self > : Tr",
-            "in_module = false Self : Tr",
+            "in_module = false Box < List > : Tr",
+            "in_module = false Vec < Box < Tree < T > > > : Tr",
+            "in_module = false Box < Tree < T > > : Tr",
+            "in_module = false Vec < Leaf > : Tr",
         ])
     );
     assert_eq!(
         edges(&g),
+        strings(&["0 -> 0", "0 -> 3", "1 -> 4", "2 -> 6", "3 -> 0", "4 -> 5", "5 -> 1", "6 -> 2"])
+    );
+    assert!(premises(&g, 0).is_empty());
+}
+
+/// `Self` in the trait's arguments is the impl's self type too. `Stmt: Tr<Self>` in
+/// `impl Tr<Stmt> for Expr` is `Stmt: Tr<Expr>`, so it reaches `impl Tr<Expr> for Stmt`, and the
+/// two impls are a cycle. It used to reach nothing: `Self` was compared as written.
+#[test]
+fn self_in_the_traits_arguments_is_the_impls_type() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<Expr> for Stmt where Expr: Tr<Stmt> {}
+            impl Tr<Stmt> for Expr where Stmt: Tr<Self> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
         strings(&[
-            "0 -> 3", "1 -> 5", "2 -> 8", "3 -> 4", "4 -> 0", "5 -> 6", "6 -> 7", "7 -> 1",
-            "8 -> 9", "9 -> 2",
+            "in_module = true Stmt : Tr < Expr >",
+            "in_module = true Expr : Tr < Stmt >"
         ])
     );
-    // `Self: Tr` itself stays a premise.
-    assert_eq!(premises(&g, 0), strings(&["Self : Tr"]));
+    assert_eq!(edges(&g), strings(&["0 -> 1", "1 -> 0"]));
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1]]);
+}
+
+/// `Self` in a header's trait arguments is that header's self type: `impl Tr<Self> for Stmt` is
+/// `Stmt: Tr<Stmt>`. So `Stmt: Tr<Self>` in `impl Tr<Stmt> for Expr` (`Stmt: Tr<Expr>`) does not
+/// reach it. It used to, as the two `Tr<Self>` were spelled alike, and the edge made a cycle out of
+/// two impls that are none.
+#[test]
+fn self_in_a_headers_arguments_is_its_own_type() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<Self> for Stmt where Expr: Tr<Stmt> {}
+            impl Tr<Stmt> for Expr where Stmt: Tr<Self> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(edges(&g), strings(&["0 -> 1"]));
+    assert!(cyclic_components(&g).is_empty());
+    // As a premise, the bound stays as written, in its own impl.
+    assert_eq!(premises(&g, 1), strings(&["Stmt : Tr < Self >"]));
+    // `Self::Out` is this impl's projection, not the target's: `impl Tr<Self::Out> for Leaf`
+    // means `Leaf::Out`, and a bound with `Expr`'s `Self::Out` does not reach it.
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<Self::Out> for Leaf {}
+            impl<T> Tr<T> for Stmt {}
+            impl Tr<u8> for Expr where Leaf: Tr<Self::Out>, Stmt: Tr<Self::Out> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(premises(&g, 2), strings(&["Leaf : Tr < Self :: Out >"]));
+    assert_eq!(
+        nodes(&g)[3..],
+        strings(&["in_module = false Stmt : Tr < Self :: Out >"])
+    );
+    assert_eq!(edges(&g), strings(&["2 -> 3", "3 -> 1"]));
+}
+
+/// A `Self` inside another type reaches a header that spells the impl's type there:
+/// `Wrap<Self>: Tr` in `impl Tr for Expr` is `Wrap<Expr>: Tr`, which reaches
+/// `impl Tr for Wrap<Expr>`. It used to reach only `Expr`, through its part `Self`.
+#[test]
+fn self_inside_a_type_reaches_a_header_with_the_impls_type() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Wrap<Self>: Tr {}
+            impl Tr for Wrap<Expr> where Expr: Tr {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    // Trimmed: `Wrap<Expr>: Tr` is spelled as the header it reaches, and a peel of only `Box`
+    // gives nothing below it.
+    let only_box = |ty: &Type| match ty {
+        Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Box") => {
+            peel_generic_args(ty)
+        }
+        _ => Vec::new(),
+    };
+    let boxed = analyze_items(items(&m), &traits(&[parse_quote!(Tr)]), only_box);
+    assert_eq!(edges(&boxed), strings(&["0 -> 1", "1 -> 0"]));
+    // With every part peeled, `Wrap<Expr>` also reaches `Expr` through its part.
+    assert_eq!(
+        nodes(&g)[2..],
+        strings(&["in_module = false Wrap < Expr > : Tr"])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "1 -> 0", "2 -> 0", "2 -> 1"])
+    );
+}
+
+/// A whole `Self: TrB` in `impl TrA for Expr` is `Expr: TrB`, a candidate like any other: it reaches
+/// `impl TrB for Expr`, and the two impls are a cycle through two traits. It used to be a premise.
+#[test]
+fn a_whole_self_bound_reaches_the_impls_of_its_trait() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl TrA for Expr where Self: TrB {}
+            impl TrB for Expr where Self: TrA {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(TrA), parse_quote!(TrB)]);
+    assert_eq!(nodes(&g).len(), 2);
+    assert_eq!(edges(&g), strings(&["0 -> 1", "1 -> 0"]));
+    assert!(premises(&g, 0).is_empty());
 }
 
 /// A bound on an array reaches through its parts: `[Box<Value<S>>; 2]` reaches nothing itself, but
@@ -1072,7 +1170,7 @@ fn a_bound_on_a_tuple_reaches_through_its_parts() {
 }
 
 /// A bound on a reference, or on a slice behind one, reaches through what it points to. A `Self`
-/// inside it stands for the impl's type, as in any bounded type.
+/// inside it is the impl's type, as in any bounded type, so `Expr<'a>: Tr` is trimmed.
 #[test]
 fn a_bound_on_a_reference_reaches_through_its_parts() {
     let m: syn::ItemMod = parse_quote! {
@@ -1088,13 +1186,12 @@ fn a_bound_on_a_reference_reaches_through_its_parts() {
             "in_module = true Expr < 'a > : Tr",
             "in_module = true Stmt : Tr",
             "in_module = false & 'a Stmt : Tr",
-            "in_module = false & 'a mut [Self] : Tr",
-            "in_module = false Self : Tr",
+            "in_module = false & 'a mut [Expr < 'a >] : Tr",
         ])
     );
     assert_eq!(
         edges(&g),
-        strings(&["0 -> 2", "0 -> 3", "2 -> 1", "3 -> 4", "4 -> 0"])
+        strings(&["0 -> 2", "0 -> 3", "2 -> 1", "3 -> 0"])
     );
     assert!(premises(&g, 0).is_empty());
 }

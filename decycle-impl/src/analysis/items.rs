@@ -11,6 +11,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
+use syn::visit_mut::VisitMut;
 use syn::{
     BoundLifetimes, GenericArgument, Generics, Item, ItemImpl, Path, PathArguments, PredicateType,
     TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath, WherePredicate,
@@ -181,7 +182,8 @@ pub struct ObligationNode {
     /// (`crate::ast::Expr<S>`): always a path type, with no `<X as T>`. With `in_module = false`,
     /// the bounded type as the bound spells it, whatever kind of type it is (`Vec<Box<Stmt<S>>>`,
     /// `[Box<Value<S>>; 2]`, `(Stmt<S>, Leaf)`, `<X as T>::Y`), or a part that `peel` returned
-    /// below it (`Stmt<S>`, `Self`).
+    /// below it (`Stmt<S>`). A `Self` in it is the impl's self type, written in its place
+    /// (`Box<List>` for `Box<Self>` in `impl Tr for List`).
     pub ty: Type,
     /// The trait, arguments kept. With `in_module = true`, the impl's, as written (`Parse<A>`).
     /// With `in_module = false`, the bound's, as written, associated-type constraints too
@@ -232,15 +234,23 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// it is a path type, its path and the bound's trait are the node's type and trait as
 /// [`PathKey`]s, and one header can be given arguments that make it the other. So
 /// `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, and `A: Tr<V>` reaches both
-/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. A `Self` inside the bounded type
-/// (`Box<Self>`) stands for the impl's type. A candidate that reaches is still peeled:
-/// `Wrap<Stmt>: Tr` can reach both `Wrap` and `Stmt`.
+/// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`. A candidate that reaches is still
+/// peeled: `Wrap<Stmt>: Tr` can reach both `Wrap` and `Stmt`.
+///
+/// `Self` in a bound is the impl's self type, wherever it is: in the bounded type, as a whole
+/// (`Self: TrB`) or inside it (`Box<Self>`, `Wrap<Self>`), and in the trait's arguments
+/// (`Stmt: Tr<Self>`). The bound is read, and its nodes kept, with that type in its place: in
+/// `impl Tr<Stmt> for Expr`, `Stmt: Tr<Self>` is `Stmt: Tr<Expr>`, and `Self: TrB` is `Expr: TrB`,
+/// which reaches `impl TrB for Expr`. A `Self` in a target's trait arguments is that target's self
+/// type: `impl Tr<Self> for Stmt` is `Stmt: Tr<Stmt>`. The `Self` of a projection (`Self::Out`) is
+/// left as written, so `Self::Out: Tr` reaches nothing, and in the trait's arguments it is this
+/// impl's projection, matched against a target's only by a parameter of the target.
 ///
 /// A bound that reaches nothing is a premise: it goes in the where clause of the impl's node. These
 /// never reach anything: a `?Trait` bound, and a bound under two `for<..>` (see below). These
 /// candidates reach nothing, but are still peeled: a type that is not a path
-/// (`[Box<Value<S>>; 2]`, `(Stmt<S>, Leaf)`, `&Stmt`), a qualified path (`<X as T>::Y`), `Self` as
-/// the whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection (`T::Out`).
+/// (`[Box<Value<S>>; 2]`, `(Stmt<S>, Leaf)`, `&Stmt`), a qualified path (`<X as T>::Y`), a type
+/// parameter of the impl, and a projection (`T::Out`, `Self::Out`).
 /// So `[Box<Value<S>>; 2]: Parse<A>` reaches `impl<S, A> Parse<A> for Value<S>` through its part
 /// `Box<Value<S>>`, and `(Leaf, u8): Tr` is a premise unless `Leaf` or `u8` reaches a node.
 ///
@@ -274,9 +284,9 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// `ty` and `trait_path`, token for token, is trimmed: the edges into it go to that node. Above,
 /// the part `Stmt<S>: Parse<A>` is trimmed; toward `impl<S2, A2> Parse<A2> for Stmt<S2>` it would
 /// be kept. An `in_module = false` node is kept too when it is spelled otherwise (`List<u8>` toward
-/// `List<T>`, `Tr<Out = u8>`, a `Self` part), when it reaches two `in_module = true` nodes, and
-/// when a part of it reaches an `in_module = true` node too. A bound spelled as its own impl's
-/// header (`impl<T> Tr for List<T> where List<T>: Tr`) gives an edge from the impl's node to
+/// `List<T>`, `Tr<Out = u8>`), when it reaches two `in_module = true` nodes, and when a part of it
+/// reaches an `in_module = true` node too. A bound spelled as its own impl's header
+/// (`impl<T> Tr for List<T> where List<T>: Tr`, or `Self: Tr`) gives an edge from the impl's node to
 /// itself.
 ///
 /// Each `in_module = false` node of a bound under `for<..>`, its parts too, holds the `for<..>` in
@@ -301,8 +311,8 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 ///
 /// # `peel`
 ///
-/// `peel` gets each candidate's type as the bound spells it (`Self`, `[Box<Value<S>>; 2]` and
-/// `<X as T>::Y` included), at most once per type within one impl. [`peel_generic_args`] gives the
+/// `peel` gets each candidate's type as the bound spells it, `Self` read as the impl's type
+/// (`[Box<Value<S>>; 2]` and `<X as T>::Y` included), at most once per type within one impl. [`peel_generic_args`] gives the
 /// path types in the generic arguments, one level at a time: `Vec<Box<Stmt<S>>>` gives
 /// `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives `S`. For a type that is not a path, it gives
 /// the path types in the type itself: `[Box<Value<S>>; 2]` gives `Box<Value<S>>`, and
@@ -540,6 +550,9 @@ fn is_empty_path(ty: &Type) -> bool {
 struct NodeImpl {
     ty: PathKey,
     trait_path: PathKey,
+    /// The trait with each `Self` in its arguments read as the self type (`Tr<Self>` in
+    /// `impl Tr<Self> for Stmt` is `Tr<Stmt>`), for matching. `trait_path` stays as written.
+    matched_trait: Path,
     generics: Generics,
 }
 
@@ -558,9 +571,12 @@ impl NodeImpl {
         {
             return None;
         }
+        let mut matched_trait = trait_path.as_ref().clone();
+        SelfIs::matching(&self_path).visit_path_mut(&mut matched_trait);
         Some(NodeImpl {
             ty: PathKey::new(self_path),
             trait_path,
+            matched_trait,
             generics,
         })
     }
@@ -637,15 +653,21 @@ impl<'a> Source<'a> {
         if !traits.contains(PathKey::from_ref(trait_path)) {
             return None;
         }
-        // Any type is a candidate, not only a path: `[Box<Value<S>>; 2]` reaches no node itself,
-        // but its parts can.
-        let root = strip_parens(&pred.bounded_ty);
+        // `Self` is the impl's self type, in the bounded type and in the trait's arguments: the
+        // bound is read, and kept, with that type in its place. Any type is a candidate, not only
+        // a path: `[Box<Value<S>>; 2]` reaches no node itself, but its parts can.
+        let mut self_is = SelfIs::written(self.im.ty.as_ref());
+        let mut root = strip_parens(&pred.bounded_ty).clone();
+        self_is.visit_type_mut(&mut root);
+        let mut trait_path = trait_path.clone();
+        self_is.visit_path_mut(&mut trait_path);
+        let trait_path = &trait_path;
 
         // Each candidate once, depth first from the bounded type, with the keys of those `peel`
         // returned for it.
         let mut ids: HashMap<String, usize> = HashMap::new();
         let mut found: Vec<(Type, Vec<String>)> = Vec::new();
-        let mut stack = vec![root.clone()];
+        let mut stack = vec![root];
         while let Some(ty) = stack.pop() {
             let key = ty.to_token_stream().to_string();
             if ids.contains_key(&key) {
@@ -672,8 +694,7 @@ impl<'a> Source<'a> {
             .collect();
         let reaches: Vec<Vec<N>> = found
             .iter()
-            .enumerate()
-            .map(|(i, (ty, _))| self.reached(ty, i == 0, trait_path, index))
+            .map(|(ty, _)| self.reached(ty, trait_path, index))
             .collect();
 
         // Keep the candidates that reach, and those on the way down to them.
@@ -717,33 +738,34 @@ impl<'a> Source<'a> {
     }
 
     /// The `in_module = true` nodes the candidate `ty` of a bound with trait `trait_path` reaches.
-    /// `whole` says it is the bounded type itself.
+    /// Both have a bare `Self` read as the impl's self type already.
     fn reached<N: Copy>(
         &self,
         ty: &Type,
-        whole: bool,
         trait_path: &Path,
         index: &HashMap<(&PathKey, &PathKey), Vec<(N, &NodeImpl)>>,
     ) -> Vec<N> {
-        let Some(ty) = self.stands_for(ty, whole) else {
+        let Some(ty) = self.stands_for(ty) else {
             return Vec::new();
         };
         let key = (PathKey::from_ref(ty), PathKey::from_ref(trait_path));
+        // `Self::Out` in the trait's arguments is this impl's, not the target's.
+        let mut trait_path = trait_path.clone();
+        SelfIs::matching(self.im.ty.as_ref()).visit_path_mut(&mut trait_path);
         index
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|(_, target)| header_matches(target, ty, trait_path, &self.params))
+            .filter(|(_, target)| header_matches(target, ty, &trait_path, &self.params))
             .map(|&(ix, _)| ix)
             .collect()
     }
 
     /// The path that the candidate `ty` stands for, to match it against the `in_module = true`
-    /// nodes. A bare `Self` below the bounded type stands for the impl's self type. `None` when it
-    /// reaches no node: a type that is not a path (`[Stmt; 2]`, `(A, B)`, `&Stmt`), a qualified
-    /// path (`<X as T>::Y`), `Self` as the whole bounded type (`whole`), a type parameter of the
-    /// impl, or a projection (`Self::Out`, `T::Out`).
-    fn stands_for<'p>(&'p self, ty: &'p Type, whole: bool) -> Option<&'p Path> {
+    /// nodes. `None` when it reaches no node: a type that is not a path (`[Stmt; 2]`, `(A, B)`,
+    /// `&Stmt`), a qualified path (`<X as T>::Y`), a type parameter of the impl, or a projection
+    /// (`Self::Out`, `T::Out`).
+    fn stands_for<'p>(&'p self, ty: &'p Type) -> Option<&'p Path> {
         let Type::Path(TypePath { qself: None, path }) = ty else {
             return None;
         };
@@ -751,11 +773,7 @@ impl<'a> Source<'a> {
             return Some(path);
         }
         let first = path.segments.first()?;
-        if first.ident == "Self" {
-            let bare = path.segments.len() == 1 && first.arguments.is_none();
-            return (bare && !whole).then(|| self.im.ty.as_ref());
-        }
-        if self.type_params.contains(&first.ident) {
+        if first.ident == "Self" || self.type_params.contains(&first.ident) {
             return None;
         }
         Some(path)
@@ -770,7 +788,7 @@ impl<'a> Source<'a> {
 fn header_matches(target: &NodeImpl, ty: &Path, trait_path: &Path, source: &Params) -> bool {
     let vars = Params::of_params(&target.generics.params);
     let trait_path = without_constraints(trait_path);
-    let header = [target.ty.as_ref(), target.trait_path.as_ref()];
+    let header = [target.ty.as_ref(), &target.matched_trait];
     let bound = [ty, &trait_path];
     instance(&vars, source, header, bound) || instance(source, &vars, bound, header)
 }
@@ -810,6 +828,57 @@ fn without_constraints(path: &Path) -> Path {
         }
     }
     path
+}
+
+/// Reads `Self` as an impl's self type: a bare `Self` type becomes that type, wherever it is. With
+/// `projections`, the `Self` of a projection (`Self::Out`) becomes it too, which is no Rust type
+/// (`Expr::Out`), but tells this impl's projection from another's when matching.
+pub(crate) struct SelfIs<'a> {
+    self_path: &'a Path,
+    projections: bool,
+}
+
+impl<'a> SelfIs<'a> {
+    /// For a bound as it is kept: only a bare `Self`.
+    pub(crate) fn written(self_path: &'a Path) -> Self {
+        SelfIs {
+            self_path,
+            projections: false,
+        }
+    }
+
+    /// For matching: a projection's `Self` too.
+    fn matching(self_path: &'a Path) -> Self {
+        SelfIs {
+            self_path,
+            projections: true,
+        }
+    }
+}
+
+impl VisitMut for SelfIs<'_> {
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Type::Path(TypePath { qself: None, path }) = ty {
+            let first = path.segments.first();
+            if path.leading_colon.is_none()
+                && first.is_some_and(|s| s.ident == "Self" && s.arguments.is_none())
+            {
+                if path.segments.len() == 1 {
+                    *ty = Type::Path(TypePath {
+                        qself: None,
+                        path: self.self_path.clone(),
+                    });
+                    return;
+                }
+                if self.projections {
+                    let rest: Vec<_> = path.segments.iter().skip(1).cloned().collect();
+                    *path = self.self_path.clone();
+                    path.segments.extend(rest);
+                }
+            }
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
 }
 
 /// The path types (no qself) it visits, without going into one it found: [`peel_generic_args`].

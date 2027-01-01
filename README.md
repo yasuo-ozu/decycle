@@ -513,9 +513,11 @@ mod ast {
   `Stmt: Tr` and, when the module implements `Tr` for `Sep` too, the premise `Sep: Tr`. A part
   that the impl asks only for a trait that cannot lead back to a `#[decycle]` trait (`T: Clone`)
   is no part of the cycle. A trait with a blanket impl, a supertrait or an impl in the module that
-  leads to one still counts, and so does a trait declared outside the module. For a wrapper
+  leads to one still counts, and so does a trait declared outside the module. When the impl asks
+  a part for another trait of the cycle, the bound becomes that: with
+  `impl<X: Other, Y> Size for (X, Y)`, `(Term, Leaf): Size` becomes `Term: Other`. For a wrapper
   implemented outside the module, or a part whose impl is outside it, write the premises of the
-  parts by hand (`Sep: Tr`);
+  parts by hand (`Sep: Tr`), and write `Term: Other` instead of a bound whose impl needs it;
 - a cyclic bound more general than the impls of its type, such as `A: Tr<V>` with only
   `impl<T> Tr<Vec<T>> for A`. It is kept as a premise.
 

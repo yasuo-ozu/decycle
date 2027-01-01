@@ -118,7 +118,10 @@ impl Model {
     /// The traits among `allowed_traits` declared in the module with a supertrait among them
     /// (`trait Tr: Size`, or `where Self: Size`). Proving `W: Tr` also proves `W: Size`, which
     /// the module's impl of `Tr` for `W` does not show, so `EdgeWalk` does not follow it.
-    fn traits_with_cyclic_supertraits(&self, allowed_traits: &HashSet<String>) -> HashSet<String> {
+    pub(crate) fn traits_with_cyclic_supertraits(
+        &self,
+        allowed_traits: &HashSet<String>,
+    ) -> HashSet<String> {
         let allowed = |b: &syn::TypeParamBound| {
             matches!(b, syn::TypeParamBound::Trait(tb)
                 if trait_key(&tb.path).is_some_and(|k| allowed_traits.contains(&k)))
@@ -148,14 +151,16 @@ const FOLLOW_BUDGET: usize = 64;
 /// depends on `W`'s impl. When the module implements `Tr` for `W`, the walk follows that impl with
 /// `W`'s arguments put in (`premise_flow::all_wrapper_demands`), so a part reaches only what the
 /// impl asks of it. With `impl<T: Clone> Tr for Wrap<T>`, `Wrap<Stmt>: Tr` asks `Stmt: Clone`,
-/// and `Clone` cannot lead back to a `#[decycle]` trait: no edge to `(Stmt, Tr)`. A demand under
-/// a trait that may lead back is an edge to the traits it may lead to (`TraitReach`): with
-/// `impl<T: Tr> TrAlias for T`, `Stmt: TrAlias` reaches `(Stmt, Tr)`. A demand spelled by path
-/// (`crate::m::Tr`) under the name of a `#[decycle]` trait is read as that trait. When the impl is
-/// not in sight (`Box<Stmt>`, or a bound it asks cannot be said in `im`'s terms), or a demand's
-/// trait is not in sight either (declared outside the module), every local type inside the wrapper
-/// is taken to need `Tr`, as `Box<Stmt>: Tr` needs `Stmt: Tr`. So is a trait with a `#[decycle]`
-/// supertrait (`opaque_traits`).
+/// and `Clone` cannot lead back to a `#[decycle]` trait: no edge to `(Stmt, Tr)`. What the impl
+/// asks under another `#[decycle]` trait is an edge: with
+/// `impl<T, X: Other<T>, Y> Size<T> for (X, Y)`, `(Term, Leaf): Size<T>` reaches `(Term, Other)`.
+/// A demand under a trait that may lead back is an edge to the traits it may lead to
+/// (`TraitReach`): with `impl<T: Tr> TrAlias for T`, `Stmt: TrAlias` reaches `(Stmt, Tr)`. A
+/// demand spelled by path (`crate::m::Tr`) under the name of a `#[decycle]` trait is read as that
+/// trait. When the impl is not in sight (`Box<Stmt>`, or a bound it asks cannot be said in `im`'s
+/// terms), or a demand's trait is not in sight either (declared outside the module), every local
+/// type inside the wrapper is taken to need `Tr`, as `Box<Stmt>: Tr` needs `Stmt: Tr`. So is a
+/// trait with a `#[decycle]` supertrait (`opaque_traits`).
 struct EdgeWalk<'a> {
     model: &'a Model,
     im: &'a ItemImpl,

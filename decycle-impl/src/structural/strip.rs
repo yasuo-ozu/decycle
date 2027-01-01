@@ -12,7 +12,9 @@
 //!   `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module). It is replaced by what that
 //!   impl demands of the wrapper's arguments (`unfold_wrapped_bounds`): `Item: Tr<A>`, a bound on
 //!   a member, and `Sep: Tr<A>`, a premise. This runs before premise sharing, so the premise
-//!   reaches every impl of the cycle that needs it.
+//!   reaches every impl of the cycle that needs it. The impl may demand a member under another
+//!   trait of the cycle (`(Term, Leaf): Size<T>` with `impl<T, X: Other<T>, Y> Size<T> for (X, Y)`
+//!   becomes `Term: Other<T>`), as the cycle's graph follows it (`EdgeWalk`).
 
 use super::*;
 use crate::names::strip_parens;
@@ -125,6 +127,13 @@ pub(crate) fn outruns_headers(
 /// that impl, as it did when the strip dropped the whole bound. Write it by hand if the impl
 /// holds only for some arguments (`Sep: Tr<A>` with only `impl Tr<u8> for Sep` outside).
 ///
+/// A bound that names no member under its own trait is replaced too when what it demands,
+/// followed through the module's impls, reaches the cycle (`Unfold::unfold_reaching`). With
+/// `impl<T, X: Other<T>, Y> Size<T> for (X, Y)`, `(Term, Leaf): Size<T>` names no member under
+/// `Size`, but demands `Term: Other<T>`, and `(Term, Other)` is in the cycle. Kept, the bound
+/// would be shared with `Term` as a premise, and `Term`'s natural impl would demand itself
+/// (E0275). `decycle_traits` are the module's `#[decycle]` traits, as `EdgeWalk` reads them.
+///
 /// A bound is left as it is when the module's impl of the wrapper is not in sight (`Box<Item>`,
 /// an impl outside the module), or when it demands something that cannot be said in the
 /// receiving impl's terms. The strip then removes it and checks that the wrapper forwards the
@@ -138,6 +147,13 @@ pub(crate) fn unfold_wrapped_bounds(
     let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
     let hidden = hidden_type_names(items);
     let reach = TraitReach::new(model, decycle_traits);
+    let opaque = model.traits_with_cyclic_supertraits(decycle_traits);
+    let followed: HashSet<String> = decycle_traits.difference(&opaque).cloned().collect();
+    let nodes: HashSet<Pair> = model
+        .impls
+        .iter()
+        .map(|ib| (ib.self_ident.to_string(), ib.trait_key.clone()))
+        .collect();
     let mut changed = false;
     for scc in sccs {
         let members = scc.types();
@@ -162,6 +178,8 @@ pub(crate) fn unfold_wrapped_bounds(
                 members: &members,
                 guarded: &guarded,
                 adt_names: &adt_names,
+                followed: &followed,
+                nodes: &nodes,
                 reach: &reach,
                 known: &known,
                 generics: im.generics.params.to_token_stream().to_string(),
@@ -222,6 +240,11 @@ struct Unfold<'a> {
     /// The members, the module's type aliases and its `use .. as` renames.
     guarded: &'a HashSet<String>,
     adt_names: &'a HashSet<String>,
+    /// The traits whose bounds are read through the module's impls when no member is inside them
+    /// under that trait (`unfold_reaching`).
+    followed: &'a HashSet<String>,
+    /// The `(type, trait)` pairs the module implements: the nodes of the cycle's graph.
+    nodes: &'a HashSet<Pair>,
     reach: &'a TraitReach<'a>,
     known: &'a Known,
     /// The receiver's generic parameters, spelled. The answers depend on the receiver only
@@ -271,17 +294,20 @@ impl Unfold<'_> {
             let mut demands = Vec::new();
             for b in &pt.bounds {
                 if let syn::TypeParamBound::Trait(tb) = b {
-                    if is_cyclic_bound(&bounded, tb, self.scc, self.adt_names)
-                        && !is_member_path(&bounded, self.members)
-                    {
-                        let mut one = pt.clone();
-                        one.bounded_ty = bounded.clone();
-                        one.bounds = std::iter::once(b.clone()).collect();
-                        if let Some(d) = self.unfold(&one, tb, 0) {
-                            demands.extend(d);
-                            replaced = true;
-                            continue;
-                        }
+                    let mut one = pt.clone();
+                    one.bounded_ty = bounded.clone();
+                    one.bounds = std::iter::once(b.clone()).collect();
+                    let unfolded = if is_cyclic_bound(&bounded, tb, self.scc, self.adt_names) {
+                        (!is_member_path(&bounded, self.members))
+                            .then(|| self.unfold(&one, tb, 0))
+                            .flatten()
+                    } else {
+                        self.unfold_reaching(&one, tb, 0)
+                    };
+                    if let Some(d) = unfolded {
+                        demands.extend(d);
+                        replaced = true;
+                        continue;
                     }
                 }
                 kept.push(b.clone());
@@ -303,7 +329,8 @@ impl Unfold<'_> {
     }
 
     /// What the module's impl of the wrapper in `pt` (one bound, `tb`) demands, each demand on a
-    /// wrapper replaced in turn, without repeats. `None` if that impl is not in sight.
+    /// wrapper around a member, or one that reaches the cycle (`unfold_reaching`), replaced in
+    /// turn, without repeats. `None` if that impl is not in sight.
     fn unfold(
         &self,
         pt: &PredicateType,
@@ -339,6 +366,11 @@ impl Unfold<'_> {
                     }
                 }
                 out.push(q);
+            } else if let Some(inner) = (depth + 1 < WRAPPER_DEPTH)
+                .then(|| self.unfold_reaching(&q, qb, depth + 1))
+                .flatten()
+            {
+                out.extend(inner);
             } else if !self.names_guarded(&q) && self.premise_in_sight(&q, qb) {
                 out.push(q);
             }
@@ -453,6 +485,44 @@ impl Unfold<'_> {
                 .is_some_and(|s| self.params.contains(&s.ident.to_string())),
             _ => false,
         }
+    }
+
+    /// `unfold` for a bound that names no member under its own trait, when what it demands
+    /// reaches the cycle: some demand, unfolded in turn, is a bound on a member under the
+    /// member's trait. `(Term, Leaf): Size<T>` through `impl<T, X: Other<T>, Y> Size<T> for
+    /// (X, Y)` gives `Term: Other<T>`, and so does `(Tag<Term>, Leaf): Size<T>` when `Tag`'s impl
+    /// of the pair's demand asks `X: Other<T>`. `None` otherwise.
+    ///
+    /// The bound is read as `EdgeWalk` reads it: only under a `#[decycle]` trait without a
+    /// `#[decycle]` supertrait, and only on a type with a local type inside. A local type with no
+    /// other local type inside (`Leaf: Other<T>`) is left to the graph when the module implements
+    /// the trait for it: that pair is a node outside the cycle, so what it demands does not lead
+    /// back.
+    fn unfold_reaching(
+        &self,
+        pt: &PredicateType,
+        tb: &TraitBound,
+        depth: usize,
+    ) -> Option<Vec<PredicateType>> {
+        let key = trait_key(&tb.path).filter(|key| self.followed.contains(key))?;
+        let refs = local_refs(&pt.bounded_ty, self.adt_names);
+        let head = crate::names::local_type_head_ident(strip_parens(&pt.bounded_ty));
+        let node = match refs.as_slice() {
+            [only] => {
+                head.is_some_and(|head| head == *only) && self.nodes.contains(&(only.clone(), key))
+            }
+            _ => false,
+        };
+        if refs.is_empty() || node {
+            return None;
+        }
+        let out = self.unfold(pt, tb, depth)?;
+        out.iter()
+            .any(|q| {
+                matches!(q.bounds.first(), Some(TypeParamBound::Trait(qb))
+                    if is_cyclic_bound(&q.bounded_ty, qb, self.scc, self.adt_names))
+            })
+            .then_some(out)
     }
 
     /// Does `q` name a member, a type alias or a `use .. as` rename, by the last segment of a path?

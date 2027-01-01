@@ -11,8 +11,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   `api` feature). `analyze_items(items, &traits, peel)` takes impls, a set of trait paths, and a
   `peel` closure, and returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is
   re-exported to read it). Its nodes are `ObligationNode`s, each with `in_module` (`true` for an
-  impl of the module, `false` for a bound), `generics`, `ty` and `trait_path`. Its edges carry no
-  data.
+  impl of the module, `false` for a bound), `generics`, `ty`, `trait_path` and `binder` (the
+  `for<..>` of the bound a node with `in_module = false` comes from). Its edges carry no data.
   - A node with `in_module = true` for each impl of a listed trait, one per impl: the impl's header
     as written. The where clause of its `generics` holds only the predicates that are not part of
     the cycle (its premises). Two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>`
@@ -21,8 +21,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     bound is peeled into a chain, one `in_module = false` node per part, each with the bound's trait
     as written (associated-type constraints like `Out = u8` kept) and the impl's generics:
     `Vec<Box<Stmt<S>>>: Parse<A>` gives `Vec<Box<Stmt<S>>>: Parse<A>` -> `Box<Stmt<S>>: Parse<A>` ->
-    `Stmt<S>: Parse<A>` -> the node of the `Stmt` impl. Within one impl, one obligation is at most
-    one `in_module = false` node.
+    `Stmt<S>: Parse<A>` -> the node of the `Stmt` impl. Within one impl, one obligation (binder,
+    type and trait) is at most one `in_module = false` node.
   - An `in_module = false` node is trimmed when an edge to an `in_module = true` node says the same:
     when it reaches exactly one `in_module = true` node, its type and trait are that impl's, token
     for token, and nothing peeled below it reaches anything. The edges into it go to the
@@ -35,6 +35,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     header of an `in_module = true` node (`Wrap<Stmt>: Tr`, which reaches `impl Tr for Wrap<Stmt>`
     and, through `Stmt`, `impl Tr for Stmt`), so a node's `in_module`, not its header, says whether
     it is an impl.
+  - A bound under one `for<..>`, on the predicate (`for<'r> Sub<'r>: Tr<A>`) or on the bound
+    (`Leaf: for<'r> Tr<&'r u8>`), is matched like any other, its lifetimes read as fixed names:
+    `for<'r> Sub<'r>` reaches `impl<'r, A> Tr<A> for Sub<'r>`, but not
+    `impl<A> Tr<A> for Sub<'static>`. So a cycle through a type that borrows
+    (`impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A>`) is a cycle. Each of the bound's
+    `in_module = false` nodes, its peeled parts too, holds the `for<..>` in `binder`, which
+    `process_module_with_graph` writes back on the predicate. None of them is trimmed: trimmed, it
+    would be written back without its binder (`E0261`). A bound with a `for<..>` on both the
+    predicate and the bound (`E0316` in rustc) is a premise.
   - `peel` decides the parts: given the path of a type, it returns the paths of the types inside
     it to look at next. `peel_generic_args` gives the path types in the generic arguments
     (`Vec<Box<Stmt>>` gives `Box<Stmt>`), so every path type inside a type is looked at. A closure
@@ -50,9 +59,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`. Spelling decides nothing else,
   so `crate::other::Stmt` is not `Stmt`, and a type that implements two listed traits has two
   `in_module = true` nodes: a cycle needs the same pairs to come back. Bounds on `Self` itself, on a
-  type parameter or on a projection (`T::Out`), under `for<..>`, or on a type that is not a path
-  (`(A, Stmt): Tr`) are always premises, and an impl for one of its own type parameters
-  (`impl<T> Tr for T`) is no node.
+  type parameter or on a projection (`T::Out`), or on a type that is not a path (`(A, Stmt): Tr`)
+  are always premises, and an impl for one of its own type parameters (`impl<T> Tr for T`) is no
+  node.
 - **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
   cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
   every trait by its full path. The impl of each `in_module = true` node, found by its whole header

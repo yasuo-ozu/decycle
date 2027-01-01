@@ -77,14 +77,20 @@ fn tokens(t: &impl ToTokens) -> String {
     t.to_token_stream().to_string()
 }
 
-/// Each node in order, as `in_module = true ty : trait` or `in_module = false ty : trait`.
+/// Each node in order, as `in_module = true ty : trait` or `in_module = false ty : trait`, with its
+/// binder before the type (`in_module = false for < 'r > Sub < 'r > : Tr`).
 fn nodes(g: &Graph) -> Vec<String> {
     decompose(g)
         .0
         .iter()
         .map(|n| {
+            assert!(
+                !n.in_module || n.binder.is_none(),
+                "an impl's node has no binder"
+            );
             let (in_module, ty, trait_path) = (n.in_module, tokens(&n.ty), tokens(&n.trait_path));
-            format!("in_module = {in_module} {ty} : {trait_path}")
+            let binder = n.binder.as_ref().map_or(String::new(), |b| tokens(b) + " ");
+            format!("in_module = {in_module} {binder}{ty} : {trait_path}")
         })
         .collect()
 }
@@ -721,8 +727,7 @@ fn bounds_that_reach_no_node_are_premises() {
                 T: Tr,
                 Vec<T::Out>: Tr,
                 Stmt: Tr,
-                for<'x> Leaf: Tr,
-                Leaf: for<'x> Tr,
+                for<'x> Leaf: for<'y> Tr,
                 (Leaf, u8): Tr,
                 &'a Leaf: Tr,
                 Leaf: ?Sized,
@@ -744,8 +749,7 @@ fn bounds_that_reach_no_node_are_premises() {
             "T : Tr",
             "Vec < T :: Out > : Tr",
             "Stmt : Tr",
-            "for < 'x > Leaf : Tr",
-            "Leaf : for < 'x > Tr",
+            "for < 'x > Leaf : for < 'y > Tr",
             "(Leaf , u8) : Tr",
             "& 'a Leaf : Tr",
             "Leaf : ? Sized",
@@ -755,6 +759,174 @@ fn bounds_that_reach_no_node_are_premises() {
     );
     assert!(edges(&g).is_empty());
     assert_eq!(nodes(&g).len(), 3);
+}
+
+/// A bound under `for<..>` on the predicate is looked at as any other: `for<'r> Sub<'r>: Tr<A>`
+/// reaches `impl<'r, A> Tr<A> for Sub<'r>` and closes the cycle (the example in the doc of
+/// `analyze_items`). Its node holds the binder and the generics of the impl it is on, and is kept,
+/// though it is spelled as that header. The predicate's other bound stays a premise, under the
+/// binder.
+#[test]
+fn a_bound_under_for_on_the_predicate_reaches() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A> + Clone {}
+            impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true List : Tr < A >",
+            "in_module = true Sub < 'r > : Tr < A >",
+            "in_module = false for < 'r > Sub < 'r > : Tr < A >",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "1 -> 0", "2 -> 1"]));
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2]]);
+    assert_eq!(premises(&g, 0), strings(&["for < 'r > Sub < 'r > : Clone"]));
+    let (all, _) = decompose(&g);
+    assert_eq!(tokens(&all[2].binder), "for < 'r >");
+    assert_eq!(tokens(&all[2].generics), "< A >");
+}
+
+/// A `for<..>` on the bound is held as one on the predicate: `Leaf: for<'r> Tr<&'r u8>` is the
+/// node `for<'r> Leaf: Tr<&'r u8>`, and reaches `impl<'a> Tr<&'a u8> for Leaf`.
+#[test]
+fn a_bound_under_for_on_the_bound_reaches() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<u8> for List where Leaf: for<'r> Tr<&'r u8> {}
+            impl<'a> Tr<&'a u8> for Leaf where List: Tr<u8> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true List : Tr < u8 >",
+            "in_module = true Leaf : Tr < & 'a u8 >",
+            "in_module = false for < 'r > Leaf : Tr < & 'r u8 >",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "1 -> 0", "2 -> 1"]));
+    assert!(premises(&g, 0).is_empty());
+}
+
+/// A bound with a `for<..>` on both the predicate and the bound (`E0316` in rustc) is a premise,
+/// though either binder alone would reach `impl<'a> Tr<&'a u8> for Leaf`.
+#[test]
+fn a_bound_under_two_fors_is_a_premise() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr<u8> for List where for<'s> Leaf: for<'r> Tr<&'r u8> {}
+            impl<'a> Tr<&'a u8> for Leaf {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        premises(&g, 0),
+        strings(&["for < 's > Leaf : for < 'r > Tr < & 'r u8 >"])
+    );
+    assert!(edges(&g).is_empty());
+    assert_eq!(nodes(&g).len(), 2);
+}
+
+/// Each part peeled from a bound under `for<..>` holds the binder too:
+/// `for<'r> Box<Sub<'r>>: Tr<A>` -> `for<'r> Sub<'r>: Tr<A>` -> the node of the `Sub` impl.
+#[test]
+fn the_parts_of_a_bound_under_for_hold_its_binder() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<A> Tr<A> for List where for<'r> Box<Sub<'r>>: Tr<A> {}
+            impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true List : Tr < A >",
+            "in_module = true Sub < 'r > : Tr < A >",
+            "in_module = false for < 'r > Box < Sub < 'r > > : Tr < A >",
+            "in_module = false for < 'r > Sub < 'r > : Tr < A >",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "1 -> 0", "2 -> 3", "3 -> 1"])
+    );
+    assert_eq!(cyclic_components(&g), vec![vec![0, 1, 2, 3]]);
+}
+
+/// The lifetimes of a `for<..>` are read as fixed names: `for<'r> Sub<'r>` does not reach
+/// `impl<A> Tr<A> for Sub<'static>`, so it is a premise.
+#[test]
+fn a_bound_under_for_does_not_reach_a_static_impl() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A> {}
+            impl<A> Tr<A> for Sub<'static> where List: Tr<A> {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        premises(&g, 0),
+        strings(&["for < 'r > Sub < 'r > : Tr < A >"])
+    );
+    assert_eq!(edges(&g), strings(&["1 -> 0"]));
+    assert_eq!(nodes(&g).len(), 2);
+}
+
+/// A node with a binder is never trimmed, though it is spelled as the header it reaches: trimmed,
+/// it would be written back without the binder. The binder on the predicate and on the bound is
+/// one node.
+#[test]
+fn a_node_with_a_binder_is_never_trimmed() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where for<'x> Leaf: Tr, Leaf: for<'x> Tr {}
+            impl Tr for Leaf {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr : Tr",
+            "in_module = true Leaf : Tr",
+            "in_module = false for < 'x > Leaf : Tr",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "2 -> 1"]));
+}
+
+/// The binder is part of the obligation: in one impl, `Box<Leaf>: Tr` and `for<'x> Box<Leaf>: Tr`
+/// are two nodes, and so are their parts `Leaf: Tr`. Only the part with no binder is trimmed.
+#[test]
+fn a_node_with_a_binder_and_one_without_are_two_nodes() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Expr where Box<Leaf>: Tr, for<'x> Box<Leaf>: Tr {}
+            impl Tr for Leaf {}
+        }
+    };
+    let g = graph(&m, &[parse_quote!(Tr)]);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Expr : Tr",
+            "in_module = true Leaf : Tr",
+            "in_module = false Box < Leaf > : Tr",
+            "in_module = false for < 'x > Box < Leaf > : Tr",
+            "in_module = false for < 'x > Leaf : Tr",
+        ])
+    );
+    assert_eq!(
+        edges(&g),
+        strings(&["0 -> 2", "0 -> 3", "2 -> 1", "3 -> 4", "4 -> 1"])
+    );
 }
 
 /// A bare `Self` below the bounded type stands for the impl's own self type, so it reaches that

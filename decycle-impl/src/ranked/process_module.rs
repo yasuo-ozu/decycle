@@ -487,11 +487,11 @@ pub fn process_module_at(
 /// Its trait and self type are spelled bare, and so is each node type in their arguments. Its where
 /// clause is replaced by the node's where clause (its premises) and one bound for each node the
 /// impl's node has an edge to. For an `in_module = false` node, the bound is copied as the graph
-/// holds it. For an `in_module = true` node, it is that impl's self type and trait, as written:
-/// `analyze_items` makes such an edge only for a bound spelled as them. Either way the trait and
-/// each node type are spelled bare: no argument is put in or taken out. The impl's own where clause
-/// is not read. A node with `in_module = false` is never matched to an impl, even when it has the
-/// header of one, and other items stay as written.
+/// holds it, under its `for<..>` binder if it has one. For an `in_module = true` node, it is that
+/// impl's self type and trait, as written: `analyze_items` makes such an edge only for a bound
+/// spelled as them. Either way the trait and each node type are spelled bare: no argument is put
+/// in or taken out. The impl's own where clause is not read. A node with `in_module = false` is
+/// never matched to an impl, even when it has the header of one, and other items stay as written.
 ///
 /// Limits:
 /// - each node's type must be nameable inside the module by its last segment, and two node types

@@ -35,12 +35,14 @@ fn rewritten(module: ItemMod, listed: &[Path]) -> String {
     expanded(&module.clone(), module, listed)
 }
 
+/// A node with no binder. One with a binder is `ObligationNode { binder: .., ..node(..) }`.
 fn node(in_module: bool, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
     ObligationNode {
         in_module,
         generics,
         ty,
         trait_path,
+        binder: None,
     }
 }
 
@@ -667,4 +669,92 @@ fn an_impl_is_matched_to_its_in_module_true_node_not_an_in_module_false_one() {
         }
     };
     assert_eq!(expanded_with(&g, m), expected.to_token_stream().to_string());
+}
+
+/// A bound under `for<..>` is written back under its binder, on the predicate: a whole bound, a
+/// part peeled from one (`for<'r> Sub<'r>`, one node with the first bound), and a bound whose
+/// `for<..>` was written on the bound. The predicate's premise keeps its binder as written.
+#[test]
+fn a_binder_is_written_back() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<A> {}
+            impl<A> crate::m::Tr<A> for List
+            where
+                for<'r> Sub<'r>: crate::m::Tr<A> + Clone,
+                for<'r> Box<Sub<'r>>: crate::m::Tr<A>,
+                Leaf: for<'r> crate::m::Tr<&'r u8>,
+            {}
+            impl<'r, A> crate::m::Tr<A> for Sub<'r> {}
+            impl<'a> crate::m::Tr<&'a u8> for Leaf {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<A> {}
+            impl<A> Tr<A> for List
+            where
+                for<'r> Sub<'r>: Clone,
+                for<'r> Sub<'r>: Tr<A>,
+                for<'r> Box<Sub<'r>>: Tr<A>,
+                for<'r> Leaf: Tr<&'r u8>
+            {}
+            impl<'r, A> Tr<A> for Sub<'r> {}
+            impl<'a> Tr<&'a u8> for Leaf {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::m::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A hand-built `in_module = false` node with a binder is written under it, node types spelled bare
+/// as in any bound.
+#[test]
+fn a_hand_built_binder_is_written_back() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl<A> crate::m::Tr<A> for List {}
+            impl<'r, A> crate::m::Tr<A> for crate::m::Sub<'r> {}
+        }
+    };
+    let g = hand_built(
+        vec![
+            node(
+                true,
+                parse_quote!(<A>),
+                parse_quote!(List),
+                parse_quote!(crate::m::Tr<A>),
+            ),
+            node(
+                true,
+                parse_quote!(<'r, A>),
+                parse_quote!(crate::m::Sub<'r>),
+                parse_quote!(crate::m::Tr<A>),
+            ),
+            ObligationNode {
+                binder: Some(parse_quote!(for<'s>)),
+                ..node(
+                    false,
+                    parse_quote!(<A>),
+                    parse_quote!(Box<crate::m::Sub<'s>>),
+                    parse_quote!(crate::m::Tr<A>),
+                )
+            },
+        ],
+        &[(0, 2), (2, 1)],
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<X> {}
+            impl<A> Tr<A> for List where for<'s> Box<Sub<'s>>: Tr<A> {}
+            impl<'r, A> Tr<A> for Sub<'r> {}
+        }
+    };
+    assert_eq!(
+        expanded_with(&g, module),
+        expected.to_token_stream().to_string()
+    );
 }

@@ -23,10 +23,11 @@ use template_quote::ToTokens;
 ///   each type in the arguments that names the type of an `in_module = true` node spelled bare too;
 /// - the where clause is replaced by the node's where clause (its premises), and one bound for each
 ///   node it has an edge to, whatever that node's `in_module`. The bound is that node's
-///   `ty: trait_path` as written, with the trait spelled bare, and each type in it that names the
-///   type of an `in_module = true` node spelled bare too. So a header and a bound toward it spell a
-///   node type alike, wherever it is (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one).
-///   Bounds are not changed in any other way: no argument is put in or taken out.
+///   `ty: trait_path` as written, under its `binder` if it has one (`for<'r> Sub<'r>: Tr<A>`), with
+///   the trait spelled bare, and each type in it that names the type of an `in_module = true` node
+///   spelled bare too. So a header and a bound toward it spell a node type alike, wherever it is
+///   (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not changed in any
+///   other way: no argument is put in or taken out.
 ///
 /// For an edge to an `in_module = false` node, that is the bound as the graph holds it. For an edge
 /// to an `in_module = true` node, it is that impl's self type and trait.
@@ -213,8 +214,8 @@ fn header_key(
 }
 
 /// The bound an edge to `node` stands for, whatever its `in_module`: its `ty: trait_path` as
-/// written, with the trait spelled bare and each type that names the type of an `in_module = true`
-/// node spelled bare.
+/// written, under its `binder` (on the predicate), with the trait spelled bare and each type that
+/// names the type of an `in_module = true` node spelled bare.
 fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) -> WherePredicate {
     let mut bounded = Type::Path(TypePath {
         qself: None,
@@ -223,7 +224,7 @@ fn bound_predicate(node: &ObligationNode, bare_types: &HashMap<PathKey, Ident>) 
     BareTypes(bare_types).visit_type_mut(&mut bounded);
     let trait_path = &node.trait_path;
     WherePredicate::Type(PredicateType {
-        lifetimes: None,
+        lifetimes: node.binder.clone(),
         bounded_ty: bounded,
         colon_token: Default::default(),
         bounds: Punctuated::from_iter([TypeParamBound::Trait(TraitBound {

@@ -11,8 +11,8 @@ use std::hash::{Hash, Hasher};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{
-    GenericArgument, Generics, Item, ItemImpl, Path, PathArguments, PredicateType, TraitBound,
-    TraitBoundModifier, Type, TypeParamBound, TypePath, WherePredicate,
+    BoundLifetimes, GenericArgument, Generics, Item, ItemImpl, Path, PathArguments, PredicateType,
+    TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath, WherePredicate,
 };
 use template_quote::ToTokens;
 
@@ -130,17 +130,18 @@ impl fmt::Debug for PathKey {
 ///
 /// A node with `in_module = false` is one obligation, `ty: trait_path`: a whole bound as written
 /// (`Vec<Box<Stmt<S>>>: Parse<A>`), or a part peeled from one with the bound's trait
-/// (`Stmt<S>: Parse<A>`). Its `generics` are those of the impl the bound is on, so the names in it
-/// can be read. An obligation with the `ty` and `trait_path` of the one `in_module = true` node it
-/// leads to, and no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that
+/// (`Stmt<S>: Parse<A>`). Its `generics` are those of the impl the bound is on, and its `binder` is
+/// the bound's `for<..>`, so the names in it can be read (`'r` in `for<'r> Sub<'r>: Tr<A>`). An
+/// obligation with no binder, the `ty` and `trait_path` of the one `in_module = true` node it leads
+/// to, and no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that
 /// `in_module = true` node.
 ///
 /// An `in_module = false` node that is left can still have exactly the header of an
-/// `in_module = true` node. One spelled as the type and trait of an `in_module = true` node is
-/// trimmed when it leads to that node alone, but one that also leads on, through a part peeled from
-/// it, is kept. Its generics are those of the impl the bound is on, so when those are the target
-/// impl's too (here both have none), its generic parameters, `ty` and `trait_path` are all the
-/// target node's:
+/// `in_module = true` node. One spelled as the type and trait of an `in_module = true` node, with
+/// no binder, is trimmed when it leads to that node alone, but one that also leads on, through a
+/// part peeled from it, is kept. Its generics are those of the impl the bound is on, so when those
+/// are the target impl's too (here both have none), its generic parameters, `ty` and `trait_path`
+/// are all the target node's:
 ///
 /// ```text
 /// impl Tr for Wrap<Stmt> {}
@@ -181,6 +182,13 @@ pub struct ObligationNode {
     /// With `in_module = false`, the bound's, as written, associated-type constraints too
     /// (`Parse<A, Out = u8>`).
     pub trait_path: Path,
+    /// With `in_module = false`, the `for<..>` of the bound the node comes from, written on the
+    /// predicate (`for<'r> Sub<'r>: Tr<A>`) or on the bound (`Leaf: for<'r> Tr<&'r u8>`), or `None`
+    /// when the bound has none. Each part peeled from the bound has it too. Its lifetimes are
+    /// declared nowhere else, so `process_module_with_graph` writes it back, on the predicate:
+    /// `for<'r> Sub<'r>: Tr<A>`. With `in_module = true`, always `None`: the impl's own lifetimes
+    /// are in its `generics`.
+    pub binder: Option<BoundLifetimes>,
 }
 
 impl fmt::Debug for ObligationNode {
@@ -192,6 +200,7 @@ impl fmt::Debug for ObligationNode {
             .field("where_clause", &where_clause.to_token_stream().to_string())
             .field("ty", &self.ty.to_token_stream().to_string())
             .field("trait_path", &self.trait_path.to_token_stream().to_string())
+            .field("binder", &self.binder.to_token_stream().to_string())
             .finish()
     }
 }
@@ -222,9 +231,16 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// and `Stmt`.
 ///
 /// A bound that reaches nothing is a premise: it goes in the where clause of the impl's node. These
-/// never reach anything: a bound under `for<..>`, a `?Trait` bound, and a bound on a type that is
-/// not a path (`&Stmt: Tr`). These candidates reach nothing, but are still peeled: `Self` as the
-/// whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection (`T::Out`).
+/// never reach anything: a `?Trait` bound, a bound on a type that is not a path (`&Stmt: Tr`), and
+/// a bound under two `for<..>` (see below). These candidates reach nothing, but are still peeled:
+/// `Self` as the whole bounded type (`Self: Tr`), a type parameter of the impl, and a projection
+/// (`T::Out`).
+///
+/// A bound can be under one `for<..>`, on the predicate (`for<'r> Sub<'r>: Tr<A>`) or on the bound
+/// (`Leaf: for<'r> Tr<&'r u8>`). It is looked at as any other, its lifetimes read as fixed names:
+/// `for<'r> Sub<'r>: Tr<A>` reaches `impl<'r, A> Tr<A> for Sub<'r>`, but not
+/// `impl<A> Tr<A> for Sub<'static>`. A bound with a `for<..>` on both (`E0316` in rustc) is a
+/// premise.
 ///
 /// # `in_module = false` nodes and edges
 ///
@@ -252,8 +268,23 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// header (`impl<T> Tr for List<T> where List<T>: Tr`) gives an edge from the impl's node to
 /// itself.
 ///
-/// Within one impl, one obligation (`ty` and `trait_path`) is one `in_module = false` node, and
-/// each edge is made once. Different impls never share an `in_module = false` node. The
+/// Each `in_module = false` node of a bound under `for<..>`, its parts too, holds the `for<..>` in
+/// [`binder`](ObligationNode::binder), and is never trimmed. Trimmed, it would be written back
+/// without the binder, its lifetimes undeclared (`E0261`):
+///
+/// ```text
+/// impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A>
+/// impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A>
+///
+/// List: Tr<A>  (in_module = true)
+///   -> for<'r> Sub<'r>: Tr<A>  (in_module = false)
+///   -> Sub<'r>: Tr<A>  (in_module = true)
+///   -> List: Tr<A>  (in_module = true)
+/// ```
+///
+/// Within one impl, one obligation (`binder`, `ty` and `trait_path`) is one `in_module = false`
+/// node, and each edge is made once. So `for<'r> Leaf: Tr` and `Leaf: for<'r> Tr` are one node,
+/// and `Leaf: Tr` is another. Different impls never share an `in_module = false` node. The
 /// `in_module = false` nodes come after the `in_module = true` nodes, in the order they are made.
 /// Nodes and edges are made whether or not they are on a cycle.
 ///
@@ -292,36 +323,36 @@ pub fn analyze_items<'a>(
     // the `in_module = false` nodes in the order they are made (with the position of the impl they
     // are on), and the edges, each once.
     let mut premises: Vec<Vec<WherePredicate>> = Vec::with_capacity(impls.len());
-    let mut bounds: Vec<(usize, Path, Path)> = Vec::new();
+    let mut bounds: Vec<(usize, Option<BoundLifetimes>, Path, Path)> = Vec::new();
     let mut edges: Vec<(End, End)> = Vec::new();
     let mut seen = HashSet::new();
     for (i, im) in impls.iter().enumerate() {
         let mut source = Source::of(im, &mut peel);
-        // This impl's `in_module = false` nodes, by the tokens of their `ty` and `trait_path`.
+        // This impl's `in_module = false` nodes, by the tokens of their `binder`, `ty` and
+        // `trait_path`.
         let mut bound_ixs = HashMap::new();
         let mut own: Vec<WherePredicate> = Vec::new();
         for pred in crate::names::where_predicates(&im.generics) {
-            let pt = match pred {
-                WherePredicate::Type(pt) if pt.lifetimes.is_none() => pt,
-                _ => {
-                    own.push(pred.clone());
-                    continue;
-                }
+            let WherePredicate::Type(pt) = pred else {
+                own.push(pred.clone());
+                continue;
             };
             let mut premise_bounds = Punctuated::new();
             for bound in &pt.bounds {
-                let Some((trait_path, parts)) = source.parts(&pt.bounded_ty, bound, traits, &index)
+                let Some((binder, trait_path, parts)) = source.parts(pt, bound, traits, &index)
                 else {
                     premise_bounds.push(bound.clone());
                     continue;
                 };
+                let binder_key = binder.to_token_stream().to_string();
                 let trait_key = trait_path.to_token_stream().to_string();
                 let part_ixs: Vec<End> = parts
                     .iter()
                     .map(|part| {
-                        let key = (part.ty.to_token_stream().to_string(), trait_key.clone());
+                        let ty_key = part.ty.to_token_stream().to_string();
+                        let key = (binder_key.clone(), ty_key, trait_key.clone());
                         *bound_ixs.entry(key).or_insert_with(|| {
-                            bounds.push((i, part.ty.clone(), trait_path.clone()));
+                            bounds.push((i, binder.clone(), part.ty.clone(), trait_path.clone()));
                             End::Bound(bounds.len() - 1)
                         })
                     })
@@ -345,7 +376,8 @@ pub fn analyze_items<'a>(
 
     // The `in_module = true` node each trimmed `in_module = false` node gives its place to: the one
     // node it has an edge to, when that is an `in_module = true` node with its `ty` and
-    // `trait_path`, token for token.
+    // `trait_path`, token for token. A node with a binder is kept: an edge to the impl's node would
+    // write it back without the binder, its lifetimes undeclared.
     let mut out: Vec<Vec<End>> = vec![Vec::new(); bounds.len()];
     for &(from, to) in &edges {
         if let End::Bound(b) = from {
@@ -355,9 +387,10 @@ pub fn analyze_items<'a>(
     let trimmed: Vec<Option<usize>> = bounds
         .iter()
         .zip(&out)
-        .map(|((_, ty, trait_path), out)| match out[..] {
+        .map(|((_, binder, ty, trait_path), out)| match out[..] {
             [End::Impl(t)]
-                if same_tokens(ty, impls[t].ty.as_ref())
+                if binder.is_none()
+                    && same_tokens(ty, impls[t].ty.as_ref())
                     && same_tokens(trait_path, impls[t].trait_path.as_ref()) =>
             {
                 Some(t)
@@ -386,6 +419,7 @@ pub fn analyze_items<'a>(
                     generics,
                     ty: im.ty.as_ref().clone(),
                     trait_path: im.trait_path.as_ref().clone(),
+                    binder: None,
                 })
                 .expect("insertion into a VecGraph cannot fail")
             })
@@ -393,7 +427,7 @@ pub fn analyze_items<'a>(
         let bound_ixs: Vec<_> = bounds
             .into_iter()
             .zip(&trimmed)
-            .map(|((i, ty, trait_path), trimmed)| {
+            .map(|((i, binder, ty, trait_path), trimmed)| {
                 trimmed.is_none().then(|| {
                     ctx.insert_node(ObligationNode {
                         in_module: false,
@@ -403,6 +437,7 @@ pub fn analyze_items<'a>(
                         },
                         ty,
                         trait_path,
+                        binder,
                     })
                     .expect("insertion into a VecGraph cannot fail")
                 })
@@ -542,19 +577,20 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The trait of `bounded: bound`, and its parts that become `in_module = false` nodes (some are
-    /// trimmed later), outermost first: the bounded type, and each candidate on the way down to
-    /// each candidate that reaches an `in_module = true` node. `None` when no candidate reaches
-    /// one: the bound is a premise.
+    /// The `for<..>` binder and the trait of `bound`, one of the bounds of `pred`, and its parts
+    /// that become `in_module = false` nodes (some are trimmed later), outermost first: the
+    /// bounded type, and each candidate on the way down to each candidate that reaches an
+    /// `in_module = true` node. The binder is the predicate's or the bound's. `None` when no
+    /// candidate reaches one, or when both have a binder (`E0316`): the bound is a premise.
     fn parts<N: Copy>(
         &mut self,
-        bounded: &Type,
+        pred: &PredicateType,
         bound: &TypeParamBound,
         traits: &HashSet<PathKey>,
         index: &HashMap<(&PathKey, &PathKey), Vec<(N, &NodeImpl)>>,
-    ) -> Option<(Path, Vec<Part<N>>)> {
+    ) -> Option<(Option<BoundLifetimes>, Path, Vec<Part<N>>)> {
         let TypeParamBound::Trait(TraitBound {
-            lifetimes: None,
+            lifetimes: bound_binder,
             modifier: TraitBoundModifier::None,
             path: trait_path,
             ..
@@ -562,13 +598,17 @@ impl<'a> Source<'a> {
         else {
             return None;
         };
+        let binder = match (&pred.lifetimes, bound_binder) {
+            (Some(_), Some(_)) => return None,
+            (binder, None) | (None, binder) => binder.clone(),
+        };
         if !traits.contains(PathKey::from_ref(trait_path)) {
             return None;
         }
         let Type::Path(TypePath {
             qself: None,
             path: root,
-        }) = strip_parens(bounded)
+        }) = strip_parens(&pred.bounded_ty)
         else {
             return None;
         };
@@ -645,7 +685,7 @@ impl<'a> Source<'a> {
                 reaches,
             })
             .collect();
-        Some((trait_path.clone(), parts))
+        Some((binder, trait_path.clone(), parts))
     }
 
     /// The `in_module = true` nodes the candidate `path` of a bound with trait `trait_path`

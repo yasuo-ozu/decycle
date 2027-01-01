@@ -11,6 +11,8 @@
 //!   that reaches one. An `in_module = false` node with the self type and trait of the one
 //!   `in_module = true` node it reaches, token for token, and nothing reached below it, is trimmed:
 //!   the edge goes to the `in_module = true` node itself (`Stmt: Tr` toward `impl Tr for Stmt`).
+//!   The nodes of a bound under `for<..>` hold it in [`binder`](ObligationNode::binder), and are
+//!   never trimmed (`for<'r> Sub<'r>: Tr` toward `impl<'r> Tr for Sub<'r>`).
 //!
 //! Edges carry no data. They go from an `in_module = true` node to its bounds, from a bound to its
 //! peeled parts, and from a part to each `in_module = true` node it reaches. An edge to a trimmed

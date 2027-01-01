@@ -846,3 +846,110 @@ fn ranked_takes_a_cycle_through_trimmed_in_module_false_nodes() {
 fn structural_takes_a_cycle_through_trimmed_in_module_false_nodes() {
     check_trimmed!(trimmed_structural);
 }
+
+pub mod borrowed {
+    #[decycle::decycle]
+    pub trait Tr<A> {
+        fn count(&self, a: &A) -> usize;
+    }
+
+    impl<A, T: crate::borrowed::Tr<A>> crate::borrowed::Tr<A> for ::std::boxed::Box<T> {
+        fn count(&self, a: &A) -> usize {
+            (**self).count(a)
+        }
+    }
+}
+
+/// A cycle through a bound under `for<'r>` on a type that borrows, as a derive writes it for a type
+/// that borrows its holder: `for<'r> Sub<'r>: Tr<A>`, or `for<'r> Box<Sub<'r>>: Tr<A>`, which is
+/// peeled to `Sub<'r>` under the same binder. `[$part]` makes the bounded type from a `&List`. The
+/// bound used to be a premise, spelled by path, so the engines saw no cycle and failed with `E0275`
+/// (the ranked one with `E0283` too).
+macro_rules! borrowing {
+    ($m:ident, $bridge:ident, [$($bounded:tt)*], [$($part:tt)*]) => {
+        #[expand_bridge::$bridge(crate::borrowed::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::borrowed::Tr;
+
+            pub struct List(pub Vec<List>);
+            pub struct Sub<'r>(pub &'r List);
+
+            impl<A> crate::borrowed::Tr<A> for List
+            where
+                for<'r> $($bounded)*: crate::borrowed::Tr<A>,
+            {
+                fn count(&self, a: &A) -> usize {
+                    1 + self.0.iter().map($($part)*).map(|p| p.count(a)).sum::<usize>()
+                }
+            }
+
+            impl<'r, A> crate::borrowed::Tr<A> for Sub<'r>
+            where
+                List: crate::borrowed::Tr<A>,
+            {
+                fn count(&self, a: &A) -> usize {
+                    self.0.count(a)
+                }
+            }
+        }
+    };
+}
+
+borrowing!(borrowing_ranked, ranked_with_graph, [Sub<'r>], [Sub]);
+borrowing!(
+    borrowing_structural,
+    structural_with_graph,
+    [Sub<'r>],
+    [Sub]
+);
+borrowing!(
+    borrowing_box_ranked,
+    ranked_with_graph,
+    [Box<Sub<'r>>],
+    [|l| Box::new(Sub(l))]
+);
+borrowing!(
+    borrowing_box_structural,
+    structural_with_graph,
+    [Box<Sub<'r>>],
+    [|l| Box::new(Sub(l))]
+);
+
+/// Needs `T: Tr<u8>` from outside the module, so the cycle must be proved.
+fn need<T: crate::borrowed::Tr<u8>>(t: &T) -> usize {
+    t.count(&0)
+}
+
+macro_rules! check_borrowing {
+    ($m:ident) => {{
+        use $m::{List, Sub};
+        // 20 levels: past the bridge's `recurse_level` of 2.
+        let mut l = List(vec![]);
+        for _ in 0..20 {
+            l = List(vec![l, List(vec![])]);
+        }
+        assert_eq!(need(&l), 41, "{}", stringify!($m));
+        assert_eq!(need(&Sub(&l)), 41, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_a_bound_under_for() {
+    check_borrowing!(borrowing_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_a_bound_under_for() {
+    check_borrowing!(borrowing_structural);
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_a_peeled_part_under_for() {
+    check_borrowing!(borrowing_box_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_a_peeled_part_under_for() {
+    check_borrowing!(borrowing_box_structural);
+}

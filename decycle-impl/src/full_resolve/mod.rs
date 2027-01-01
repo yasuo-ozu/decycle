@@ -855,14 +855,11 @@ fn process(
                 .map(|name| Ident::new(name, Span::call_site()))
                 .collect(),
         };
-        let list: announce::format::ContList = uses
-            .iter()
-            .map(|name| announce::format::Cont::bang(crate::ident_to_path(name)))
-            .chain(std::iter::once(announce::format::Cont::bang(
-                parse_quote!(#decycle::__full_resolve),
-            )))
-            .collect();
-        list.invoke(quote!(#state))
+        crate::analysis::fetch_announced(
+            uses.iter().map(crate::ident_to_path),
+            parse_quote!(#decycle::__full_resolve),
+            quote!(#state),
+        )
     };
     emit(solved)
 }

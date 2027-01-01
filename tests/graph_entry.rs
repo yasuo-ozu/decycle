@@ -999,58 +999,82 @@ pub mod outer {
 }
 
 /// Cycle bounds with an associated-type constraint (`Out = u8`), on a node type and peeled. The
-/// rebuild copies them with the constraint, and the structural engine takes them. The ranked
-/// engine rejects such cycle bounds even in a plain module, so this runs on the structural engine
-/// only.
-#[expand_bridge::structural_with_graph(crate::outer::Tr)]
-pub mod assoc_constraint {
-    #[decycle]
-    use crate::outer::Tr;
+/// rebuild copies them with the constraint, and both engines take them. The ranked engine needs
+/// the methods to return `Self::Out`, as the trait spells it: one that returns `u8` is rejected even
+/// in a plain module (`E0053`), whatever the head of the bound.
+macro_rules! assoc_constraint {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::outer::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::outer::Tr;
 
-    pub struct Expr(pub Vec<Stmt>);
-    pub struct Stmt(pub Option<Box<Expr>>, pub Option<Box<Leaf>>);
-    pub struct Leaf;
+            pub struct Expr(pub Vec<Stmt>);
+            pub struct Stmt(pub Option<Box<Expr>>, pub Option<Box<Leaf>>);
+            pub struct Leaf;
 
-    impl<A> crate::outer::Tr<A> for Expr
-    where
-        Vec<Stmt>: crate::outer::Tr<A, Out = u8>,
-    {
-        type Out = u8;
-        fn get(&self, a: &A) -> u8 {
-            self.0.get(a) + 1
+            impl<A> crate::outer::Tr<A> for Expr
+            where
+                Vec<Stmt>: crate::outer::Tr<A, Out = u8>,
+            {
+                type Out = u8;
+                fn get(&self, a: &A) -> Self::Out {
+                    <Vec<Stmt> as crate::outer::Tr<A>>::get(&self.0, a) + 1
+                }
+            }
+
+            impl<A> crate::outer::Tr<A> for Stmt
+            where
+                Expr: crate::outer::Tr<A, Out = u8>,
+                Leaf: crate::outer::Tr<A, Out = u8>,
+            {
+                type Out = u8;
+                fn get(&self, a: &A) -> Self::Out {
+                    self.0
+                        .as_ref()
+                        .map_or(0, |e| <Expr as crate::outer::Tr<A>>::get(e, a))
+                        + self
+                            .1
+                            .as_ref()
+                            .map_or(0, |l| <Leaf as crate::outer::Tr<A>>::get(l, a))
+                }
+            }
+
+            impl<A> crate::outer::Tr<A> for Leaf {
+                type Out = u8;
+                fn get(&self, _a: &A) -> Self::Out {
+                    5
+                }
+            }
         }
-    }
+    };
+}
 
-    impl<A> crate::outer::Tr<A> for Stmt
-    where
-        Expr: crate::outer::Tr<A, Out = u8>,
-        Leaf: crate::outer::Tr<A, Out = u8>,
-    {
-        type Out = u8;
-        fn get(&self, a: &A) -> u8 {
-            self.0.as_ref().map_or(0, |e| e.get(a)) + self.1.as_ref().map_or(0, |l| l.get(a))
-        }
-    }
+assoc_constraint!(assoc_constraint_ranked, ranked_with_graph);
+assoc_constraint!(assoc_constraint_structural, structural_with_graph);
 
-    impl<A> crate::outer::Tr<A> for Leaf {
-        type Out = u8;
-        fn get(&self, _a: &A) -> u8 {
-            5
+macro_rules! check_assoc_constraint {
+    ($m:ident) => {{
+        use crate::outer::Tr;
+        use $m::{Expr, Leaf, Stmt};
+        let mut e = Expr(vec![]);
+        for _ in 0..10 {
+            e = Expr(vec![Stmt(Some(Box::new(e)), None), Stmt(None, None)]);
         }
-    }
+        assert_eq!(e.get(&()), 11, "{}", stringify!($m));
+        let leafy = Expr(vec![Stmt(None, Some(Box::new(Leaf)))]);
+        assert_eq!(leafy.get(&()), 6, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_keeps_associated_type_constraints_of_cycle_bounds() {
+    check_assoc_constraint!(assoc_constraint_ranked);
 }
 
 #[test]
 fn structural_keeps_associated_type_constraints_of_cycle_bounds() {
-    use crate::outer::Tr;
-    use assoc_constraint::{Expr, Leaf, Stmt};
-    let mut e = Expr(vec![]);
-    for _ in 0..10 {
-        e = Expr(vec![Stmt(Some(Box::new(e)), None), Stmt(None, None)]);
-    }
-    assert_eq!(e.get(&()), 11);
-    let leafy = Expr(vec![Stmt(None, Some(Box::new(Leaf)))]);
-    assert_eq!(leafy.get(&()), 6);
+    check_assoc_constraint!(assoc_constraint_structural);
 }
 
 /// A cycle whose graph has trimmed `in_module = false` nodes. `Box<Stmt>: Tr` keeps an

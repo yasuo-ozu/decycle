@@ -231,10 +231,10 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// Each bound of a where predicate is looked at on its own: `B: Tr + Clone` is `B: Tr` and
 /// `B: Clone`. Its candidates are the bounded type, then the types `peel` returns for it, then the
 /// types `peel` returns for those, and so on. A candidate reaches an `in_module = true` node when
-/// it is a path type, its path and the bound's trait are the node's type and trait as
-/// [`PathKey`]s, and the two unify: one substitution of the generic parameters of both impls,
-/// renamed apart first, makes the candidate and the bound's trait the node's self type and trait.
-/// So `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, `A: Tr<V>` reaches both
+/// it is a path type, its path and the bound's trait are the node's type and trait as [`PathKey`]s,
+/// and the two unify: one substitution of the generic parameters of both impls, renamed apart
+/// first, makes the candidate and the bound's trait the node's self type and trait. So
+/// `Stmt<S>: Parse<A>` reaches `impl<T, B> Parse<B> for Stmt<T>`, `A: Tr<V>` reaches both
 /// `impl<T> Tr<Vec<T>> for A` and `impl<U> Tr<Option<U>> for A`, and `Stmt<S, u8>: Tr<A>` reaches
 /// `impl<T, B> Tr<Vec<B>> for Stmt<u16, T>` (`S = u16`, `T = u8`, `A = Vec<B>`), though neither
 /// side alone can be made the other. Type, const and lifetime parameters are variables, with an
@@ -242,12 +242,12 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// lifetime unify with any lifetime, and other lifetimes only with themselves. References,
 /// pointers, slices, arrays and tuples are taken apart. Any other type (`_`, `impl Trait`,
 /// `dyn Trait`, a function type, a qualified path, a projection like `T::Out`) unifies only with a
-/// type spelled alike that names no parameter, and a macro with nothing. When the two traits have another
-/// number of type and const arguments, only the first ones, which both have, are compared: a trait
-/// can have defaults only for its last parameters, so `Stmt: Tr` reaches `impl Tr<u8> for Stmt`
-/// (`trait Tr<A = u8>`). The graph cannot see the default, so `Expr: Tr<u16>` reaches
-/// `impl Tr for Expr` too. A candidate that reaches is still peeled: `Wrap<Stmt>: Tr` can reach both
-/// `Wrap` and `Stmt`.
+/// type spelled alike that names no parameter, and a macro with nothing. When the two traits have
+/// another number of type and const arguments, only the first ones, which both have, are compared:
+/// a trait can have defaults only for its last parameters, so `Stmt: Tr` reaches
+/// `impl Tr<u8> for Stmt` (`trait Tr<A = u8>`). The graph cannot see the default, so
+/// `Expr: Tr<u16>` reaches `impl Tr for Expr` too. A candidate that reaches is still peeled:
+/// `Wrap<Stmt>: Tr` can reach both `Wrap` and `Stmt`.
 ///
 /// `Self` in a bound is the impl's self type, wherever it is: in the bounded type, as a whole
 /// (`Self: TrB`) or inside it (`Box<Self>`, `Wrap<Self>`), and in the trait's arguments
@@ -298,8 +298,8 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// be kept. An `in_module = false` node is kept too when it is spelled otherwise (`List<u8>` toward
 /// `List<T>`, `Tr<Out = u8>`), when it reaches two `in_module = true` nodes, and when a part of it
 /// reaches an `in_module = true` node too. A bound spelled as its own impl's header
-/// (`impl<T> Tr for List<T> where List<T>: Tr`, or `Self: Tr`) gives an edge from the impl's node to
-/// itself.
+/// (`impl<T> Tr for List<T> where List<T>: Tr`, or `Self: Tr`) gives an edge from the impl's node
+/// to itself.
 ///
 /// Each `in_module = false` node of a bound under `for<..>`, its parts too, holds the `for<..>` in
 /// [`binder`](ObligationNode::binder), and is never trimmed. Trimmed, it would be written back
@@ -324,18 +324,18 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// # `peel`
 ///
 /// `peel` gets each candidate's type as the bound spells it, `Self` read as the impl's type
-/// (`[Box<Value<S>>; 2]` and `<X as T>::Y` included), at most once per type within one impl. [`peel_generic_args`] gives the
-/// path types in the generic arguments, one level at a time: `Vec<Box<Stmt<S>>>` gives
-/// `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives `S`. For a type that is not a path, it gives
-/// the path types in the type itself: `[Box<Value<S>>; 2]` gives `Box<Value<S>>`, and
-/// `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`. A closure can give other types: one that knows
-/// that `<Wrap<Stmt> as Proj>::Y` is `Stmt` can give `Stmt`. A path type with no segments is
-/// skipped. A type `peel` gives again within one bound is the candidate it already is: it is not
-/// peeled again, and it gets an edge from each candidate that gives it, except from itself and from
-/// a candidate below it on the way down from the bounded type. Such an edge would only close a loop
-/// among the bound's parts, which says nothing about a proof, so it is dropped: a `peel` that gives
-/// its input back, or goes round in a circle, ends, and makes no loop of its own. One that keeps
-/// giving larger types never ends.
+/// (`[Box<Value<S>>; 2]` and `<X as T>::Y` included), at most once per type within one impl.
+/// [`peel_generic_args`] gives the path types in the generic arguments, one level at a time:
+/// `Vec<Box<Stmt<S>>>` gives `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives `S`. For a type
+/// that is not a path, it gives the path types in the type itself: `[Box<Value<S>>; 2]` gives
+/// `Box<Value<S>>`, and `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`. A closure can give other
+/// types: one that knows that `<Wrap<Stmt> as Proj>::Y` is `Stmt` can give `Stmt`. A path type with
+/// no segments is skipped. A type `peel` gives again within one bound is the candidate it already
+/// is: it is not peeled again, and it gets an edge from each candidate that gives it, except from
+/// itself and from a candidate below it on the way down from the bounded type. Such an edge would
+/// only close a loop among the bound's parts, which says nothing about a proof, so it is dropped: a
+/// `peel` that gives its input back, or goes round in a circle, ends, and makes no loop of its own.
+/// One that keeps giving larger types never ends.
 ///
 /// Paths are compared as written: no prefix is trimmed. So `self::Stmt` does not reach a node for
 /// `Stmt`, and listing `self::Tr` does not list `Tr`.

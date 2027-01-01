@@ -100,41 +100,41 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   replaced by the node's premises and one bound for each node the impl's node has an edge to: an
   `in_module = false` node's bound as written, or an `in_module = true` node's self type and trait
   as written (`analyze_items` makes such an edge only for a bound spelled as them, and a hand-built
-  graph should too). Each bound has the trait and the module's own node types spelled bare,
-  wherever they are in it (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`); nothing
-  is put in or taken out. A bound written with `Self` is written with the impl's type in its place,
-  as the graph holds it (`Box<Self>: Tr` in `impl Tr for List` is `Box<List>: Tr`), so the ranked
-  engine takes a cycle through `Box<Self>`, on which it overflows in a plain module. A `Self` in a
-  header's trait arguments is written as its self type (`impl Tr<Stmt> for Stmt`). Each bound is
-  located at the `where` of the impl it is written into (its self type when it has none), so a
-  diagnostic about it points into that impl, not at the impl whose header it was copied from. Only nodes with `in_module = true` are matched to impls, since an
-  `in_module = false` node can have the same header. The impl's own where clause is not read. Then
-  the plain engine runs. A node type is the module's own, and spelled by its last segment, when it
-  is written bare or `self::X`, or through a module of this module's name to a type the module
-  declares (`crate::ast::Expr<S>` in a `mod ast` with its own `struct Expr`). Any other path is left
-  as written, in the header and in every bound, so `impl Tr for crate::other::Leaf` stays an impl
-  for `crate::other::Leaf` even in a module with a `Leaf` of its own (spelled `Leaf`, it would have
-  moved to that type). The engines read a type spelled by path as no cycle member and emit its impl
-  as written: right off a cycle and for a wrapper on one (`::std::boxed::Box<T>`), while a cycle
-  through an impl for another module's type fails with `E0275`, as in a plain module. Limits: two
-  node types spelled bare with one last segment (`Stmt` and `self::Stmt`), and a bare spelling that
-  would name a type parameter of the impl it is written into, are compile errors. A node's trait
-  must be routed by its last segment (`#[decycle] trait` or `#[decycle] use`), and that name must be
-  the trait: the module's own trait for a path to the module's own item, or a `#[decycle] use` of
-  the same path (`#[decycle] use ::syan::Parse;` for `::syan::Parse<A>`). Otherwise it is a compile
-  error that says so; two node traits with one last segment are a compile error too. Premises are
-  copied as written. A bound on a type parameter is copied as
-  written too, so one that spells a node's trait by path
-  (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked engine
-  fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the node
-  types a bound names, so a bound on a projection that names none (`<Alias as Proj>::Y: Tr`, with
-  `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph (`E0275`);
-  `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header (one per `#[cfg]`, say) are one node
-  each, and take the nodes of that header in order; two or more such nodes and another number of
-  such impls are a compile error. A malformed hand-built graph (a node with an empty type or trait,
-  an `in_module = true` node whose type is not a path) is a compile error too. Each such error comes with the module as given, its `#[decycle]`
-  markers taken, so code that uses the module's items gets no follow-on `E0432`. There is no
-  `module = path` form.
+  graph should too). Each bound has the trait and the module's own node types spelled bare, wherever
+  they are in it (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`); nothing is put in
+  or taken out. A bound written with `Self` is written with the impl's type in its place, as the
+  graph holds it (`Box<Self>: Tr` in `impl Tr for List` is `Box<List>: Tr`), so the ranked engine
+  takes a cycle through `Box<Self>`, on which it overflows in a plain module. A `Self` in a header's
+  trait arguments is written as its self type (`impl Tr<Stmt> for Stmt`). Each bound is located at
+  the `where` of the impl it is written into (its self type when it has none), so a diagnostic about
+  it points into that impl, not at the impl whose header it was copied from. Only nodes with
+  `in_module = true` are matched to impls, since an `in_module = false` node can have the same
+  header. The impl's own where clause is not read. Then the plain engine runs. A node type is the
+  module's own, and spelled by its last segment, when it is written bare or `self::X`, or through a
+  module of this module's name to a type the module declares (`crate::ast::Expr<S>` in a `mod ast`
+  with its own `struct Expr`). Any other path is left as written, in the header and in every bound,
+  so `impl Tr for crate::other::Leaf` stays an impl for `crate::other::Leaf` even in a module with a
+  `Leaf` of its own (spelled `Leaf`, it would have moved to that type). The engines read a type
+  spelled by path as no cycle member and emit its impl as written: right off a cycle and for a
+  wrapper on one (`::std::boxed::Box<T>`), while a cycle through an impl for another module's type
+  fails with `E0275`, as in a plain module. Limits: two node types spelled bare with one last
+  segment (`Stmt` and `self::Stmt`), and a bare spelling that would name a type parameter of the
+  impl it is written into, are compile errors. A node's trait must be routed by its last segment
+  (`#[decycle] trait` or `#[decycle] use`), and that name must be the trait: the module's own trait
+  for a path to the module's own item, or a `#[decycle] use` of the same path
+  (`#[decycle] use ::syan::Parse;` for `::syan::Parse<A>`). Otherwise it is a compile error that
+  says so; two node traits with one last segment are a compile error too. Premises are copied as
+  written. A bound on a type parameter is copied as written too, so one that spells a node's trait
+  by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read as an opt-out, and the ranked
+  engine fails with `E0275`; spell such a bound bare (`T: Tr`). The engines read the cycle from the
+  node types a bound names, so a bound on a projection that names none (`<Alias as Proj>::Y: Tr`,
+  with `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph
+  (`E0275`); `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header (one per `#[cfg]`, say) are
+  one node each, and take the nodes of that header in order; two or more such nodes and another
+  number of such impls are a compile error. A malformed hand-built graph (a node with an empty type
+  or trait, an `in_module = true` node whose type is not a path) is a compile error too. Each such
+  error comes with the module as given, its `#[decycle]` markers taken, so code that uses the
+  module's items gets no follow-on `E0432`. There is no `module = path` form.
 
 ### Fixed
 

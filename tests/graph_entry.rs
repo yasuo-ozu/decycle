@@ -873,8 +873,8 @@ fn structural_reads_self_as_the_impls_type_in_every_place() {
 /// `Self` in a header's trait arguments is that header's self type: `Stmt: Tr<Self>` in
 /// `impl Tr<Stmt> for Expr` is `Stmt: Tr<Expr>`, which `impl Tr<Self> for Stmt` (`Stmt: Tr<Stmt>`)
 /// does not implement; an impl outside the module does. It used to reach that header, and the
-/// invented cycle failed to compile (`E0277`). The rebuild writes the header `impl Tr<Stmt> for Stmt`,
-/// as the engines do not read `Self` there.
+/// invented cycle failed to compile (`E0277`). The rebuild writes the header
+/// `impl Tr<Stmt> for Stmt`, as the engines do not read `Self` there.
 macro_rules! self_header {
     ($m:ident, $bridge:ident) => {
         #[expand_bridge::$bridge(crate::generic_tr::Tr)]
@@ -999,9 +999,9 @@ pub mod outer {
 }
 
 /// Cycle bounds with an associated-type constraint (`Out = u8`), on a node type and peeled. The
-/// rebuild copies them with the constraint, and both engines take them. The ranked engine needs
-/// the methods to return `Self::Out`, as the trait spells it: one that returns `u8` is rejected even
-/// in a plain module (`E0053`), whatever the head of the bound.
+/// rebuild copies them with the constraint, and both engines take them. The ranked engine needs the
+/// methods to return `Self::Out`, as the trait spells it: one that returns `u8` is rejected even in
+/// a plain module (`E0053`), whatever the head of the bound.
 macro_rules! assoc_constraint {
     ($m:ident, $bridge:ident) => {
         #[expand_bridge::$bridge(crate::outer::Tr)]
@@ -1685,7 +1685,10 @@ fn ranked_rejects_recurse_level_zero() {
     for out in outputs {
         let out = out.to_string();
         assert!(
-            out.contains("recurse_level must be at least 1: at level 0 the delegating impl would dispatch straight to the rank floor"),
+            out.contains(
+                "recurse_level must be at least 1: at level 0 the delegating impl would dispatch \
+                 straight to the rank floor"
+            ),
             "{out}"
         );
         assert!(out.contains("pub struct List"), "{out}");

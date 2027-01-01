@@ -1174,8 +1174,9 @@ fn self_inside_a_type_reaches_a_header_with_the_impls_type() {
     );
 }
 
-/// A whole `Self: TrB` in `impl TrA for Expr` is `Expr: TrB`, a candidate like any other: it reaches
-/// `impl TrB for Expr`, and the two impls are a cycle through two traits. It used to be a premise.
+/// A whole `Self: TrB` in `impl TrA for Expr` is `Expr: TrB`, a candidate like any other: it
+/// reaches `impl TrB for Expr`, and the two impls are a cycle through two traits. It used to be a
+/// premise.
 #[test]
 fn a_whole_self_bound_reaches_the_impls_of_its_trait() {
     let m: syn::ItemMod = parse_quote! {
@@ -1726,9 +1727,9 @@ fn a_peel_that_gives_its_input_back_makes_no_loops() {
 }
 
 /// Within one impl, `peel` is called once per path, and a path it returns again is not looked at
-/// again, so a `peel` that goes round in a circle still ends. An edge back to a part on the way down
-/// from the bounded type is dropped: `Ring<B>` gives `Ring<A>`, but below `Ring<A>: Tr` that is no
-/// edge (it used to be `5 -> 4`). A path with no segments is left out.
+/// again, so a `peel` that goes round in a circle still ends. An edge back to a part on the way
+/// down from the bounded type is dropped: `Ring<B>` gives `Ring<A>`, but below `Ring<A>: Tr` that
+/// is no edge (it used to be `5 -> 4`). A path with no segments is left out.
 #[test]
 fn peel_is_called_once_per_path_within_an_impl() {
     let m: syn::ItemMod = parse_quote! {

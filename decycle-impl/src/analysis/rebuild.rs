@@ -302,7 +302,8 @@ struct Scope {
     /// The idents of the module's own structs, enums, unions and type aliases.
     types: HashSet<Ident>,
     /// Each name a routed trait has here: `None` for the module's own `#[decycle] trait`, or the
-    /// path a `#[decycle] use` binds it to (`crate::outer::Tr` for `#[decycle] use crate::outer::Tr;`).
+    /// path a `#[decycle] use` binds it to (`crate::outer::Tr` for
+    /// `#[decycle] use crate::outer::Tr;`).
     routes: HashMap<Ident, Option<Path>>,
 }
 
@@ -403,8 +404,8 @@ impl Scope {
         Err(syn::Error::new(
             path.span(),
             format!(
-                "decycle: the trait `{}` of the graph would be spelled `{name}` in this module, but \
-                 `{name}` here is {here}; route the trait by its own path: \
+                "decycle: the trait `{}` of the graph would be spelled `{name}` in this module, \
+                 but `{name}` here is {here}; route the trait by its own path: \
                  `#[decycle] use {};`",
                 PathKey::from_ref(path),
                 written(&bare)

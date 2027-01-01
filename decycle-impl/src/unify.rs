@@ -703,8 +703,8 @@ impl VisitMut for Apply<'_> {
 
 /// Whether the paths `a` and the paths `b`, pairwise, can be made equal by one substitution of the
 /// generic parameters of both sides: `a_params` are the parameters `a` is written in, and
-/// `b_params` those of `b`. For `analysis::analyze_items`: a bound of one impl (its bounded type and
-/// trait) against the header of another.
+/// `b_params` those of `b`. For `analysis::analyze_items`: a bound of one impl (its bounded type
+/// and trait) against the header of another.
 ///
 /// This is first-order unification. The two sides' parameters are renamed apart first, so a `T` of
 /// one side is not the `T` of the other, nor a type named `T`. Type and const parameters are

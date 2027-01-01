@@ -8,7 +8,7 @@
 
 use super::items::{node_header, Graph, ObligationNode, PathKey, SelfIs};
 use crate::written::written;
-use proc_macro2::{Ident, Span};
+use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -57,7 +57,10 @@ use template_quote::{quote, ToTokens};
 /// `#[decycle] use ::syan::Parse;`). Otherwise it is an error.
 ///
 /// For an edge to an `in_module = false` node, the bound is the node as the graph holds it. For an
-/// edge to an `in_module = true` node, it is that impl's self type and trait.
+/// edge to an `in_module = true` node, it is that impl's self type and trait. Each bound is
+/// located in the impl it is written into, at its `where` (its self type when it has none), so a
+/// diagnostic about it points there, not at the impl whose header it was copied from. Only the
+/// location moves: names in it resolve as before.
 /// [`analyze_items`](super::analyze_items) makes such an edge only for a bound spelled as that self
 /// type and trait, token for token, so the bound comes out as written. A caller who builds a graph
 /// by hand should add an edge to an `in_module = true` node only for such a bound, too. The self
@@ -219,6 +222,11 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             unreachable!("matched only impls")
         };
         let mut respell = Respell::new(&bare_types, &im.generics);
+        // Where this impl's bounds are located: at its `where`, or its self type. A bound toward
+        // an `in_module = true` node is that impl's header, its tokens and their locations too,
+        // so a diagnostic about the bound would point at that other impl.
+        let where_token = im.generics.where_clause.as_ref().map(|w| w.where_token);
+        let here = where_token.map_or_else(|| im.self_ty.span(), |w| w.span);
         let (_, self_path) = node_header(im).expect("matched only node headers");
         let mut self_path = Type::Path(TypePath {
             qself: None,
@@ -246,7 +254,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
         let bounds: Vec<WherePredicate> = edges
             .iter()
             .filter(|(from, _, ())| *from == n)
-            .map(|(_, to, ())| respell.bound(&nodes[*to]))
+            .map(|(_, to, ())| located_at(&respell.bound(&nodes[*to]), here))
             .collect();
         respell.done()?;
         let premises = nodes[n].generics.where_clause.iter();
@@ -257,11 +265,34 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             }
         }
         im.generics.where_clause = (!predicates.is_empty()).then(|| WhereClause {
-            where_token: Default::default(),
+            where_token: where_token.unwrap_or_default(),
             predicates: predicates.into_iter().collect(),
         });
     }
     Ok(module)
+}
+
+/// `pred` with each token located at `here`, its name resolution kept (`Span::located_at`): a
+/// diagnostic about it points at `here`, and `$crate` or a macro's hygiene still resolve as before.
+fn located_at(pred: &WherePredicate, here: Span) -> WherePredicate {
+    fn relocate(stream: TokenStream, here: Span) -> TokenStream {
+        stream
+            .into_iter()
+            .map(|tt| match tt {
+                TokenTree::Group(group) => {
+                    let mut moved = Group::new(group.delimiter(), relocate(group.stream(), here));
+                    moved.set_span(group.span().located_at(here));
+                    TokenTree::Group(moved)
+                }
+                mut tt => {
+                    tt.set_span(tt.span().located_at(here));
+                    tt
+                }
+            })
+            .collect()
+    }
+    syn::parse2(relocate(pred.to_token_stream(), here))
+        .expect("a where predicate parses again after its tokens are moved")
 }
 
 /// What names mean in the module, as far as the rebuild needs: its name, the types it declares,
@@ -432,7 +463,7 @@ pub(crate) fn with_module_as_given(
     err: syn::Error,
     module: ItemMod,
     decycle: &Path,
-) -> proc_macro2::TokenStream {
+) -> TokenStream {
     let err = err.to_compile_error();
     let module = crate::markers::without_markers(module, decycle);
     quote! { #err #module }

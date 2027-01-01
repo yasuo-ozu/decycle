@@ -1591,6 +1591,48 @@ fn structural_takes_impls_with_one_header_under_cfg() {
     check_cfg_alternatives!(cfg_alternatives_structural);
 }
 
+/// Each bound the rebuild writes into an impl is located in that impl, at its `where`: the bridge
+/// fails to expand otherwise. `Stmt: Tr` toward `impl Tr for Stmt` is written from that impl's
+/// header, and used to keep its locations, so a diagnostic about the bound in `Expr`'s impl pointed
+/// at `Stmt`'s impl.
+#[expand_bridge::structural_with_graph_checking_locations(crate::boxed::Tr)]
+pub mod bound_locations {
+    #[decycle]
+    use crate::boxed::Tr;
+
+    pub struct Expr(pub Stmt, pub Box<Leaf>);
+    pub struct Stmt;
+    pub struct Leaf;
+
+    impl crate::boxed::Tr for Stmt {
+        fn depth(&self) -> usize {
+            1
+        }
+    }
+
+    impl crate::boxed::Tr for Leaf {
+        fn depth(&self) -> usize {
+            2
+        }
+    }
+
+    impl crate::boxed::Tr for Expr
+    where
+        Stmt: crate::boxed::Tr,
+        Box<Leaf>: crate::boxed::Tr,
+    {
+        fn depth(&self) -> usize {
+            self.0.depth() + self.1.depth()
+        }
+    }
+}
+
+#[test]
+fn bounds_are_located_in_the_impl_they_are_written_into() {
+    use bound_locations::{Expr, Leaf, Stmt};
+    assert_eq!(crate::boxed::Tr::depth(&Expr(Stmt, Box::new(Leaf))), 3);
+}
+
 /// `recurse_level = 0` is a compile error from both ranked entry points, as from the attribute.
 /// They used to take it: the module compiled, and a call that reached the floor panicked at run
 /// time. The module comes out as given, its markers taken, so code that uses its items gets no

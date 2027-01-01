@@ -96,7 +96,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   is put in or taken out. A bound written with `Self` is written with the impl's type in its place,
   as the graph holds it (`Box<Self>: Tr` in `impl Tr for List` is `Box<List>: Tr`), so the ranked
   engine takes a cycle through `Box<Self>`, on which it overflows in a plain module. A `Self` in a
-  header's trait arguments is written as its self type (`impl Tr<Stmt> for Stmt`). Only nodes with `in_module = true` are matched to impls, since an
+  header's trait arguments is written as its self type (`impl Tr<Stmt> for Stmt`). Each bound is
+  located at the `where` of the impl it is written into (its self type when it has none), so a
+  diagnostic about it points into that impl, not at the impl whose header it was copied from. Only nodes with `in_module = true` are matched to impls, since an
   `in_module = false` node can have the same header. The impl's own where clause is not read. Then
   the plain engine runs. A node type is the module's own, and spelled by its last segment, when it
   is written bare or `self::X`, or through a module of this module's name to a type the module

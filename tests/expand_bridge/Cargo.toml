@@ -12,6 +12,8 @@ path = "lib.rs"
 decycle-impl = { path = "../../decycle-impl" }
 # `#[proc_macro_error]` expands to paths rooted at a crate literally named `proc_macro_error`.
 proc-macro-error = { version = "1.0", default-features = false }
+# To print a bound in a message.
+quote = "1.0"
 
 [dependencies.syn]
 version = "2.0"

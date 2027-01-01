@@ -506,8 +506,10 @@ pub fn process_module_at(
 /// written: `analyze_items` makes such an edge only for a bound spelled as them. Either way the
 /// trait is spelled bare, and so is each of the module's own node types, wherever it is in the bound
 /// (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`): no argument is put in or taken
-/// out. The impl's own where clause is not read. A node with `in_module = false` is never matched to
-/// an impl, even when it has the header of one, and other items stay as written.
+/// out. Each bound is located at the impl's `where` (its self type when it has none), so a
+/// diagnostic about it points into that impl. The impl's own where clause is not read. A node with
+/// `in_module = false` is never matched to an impl, even when it has the header of one, and other
+/// items stay as written.
 ///
 /// A node type is one of the module's own, and spelled bare, when it is written bare or `self::X`,
 /// or through a module of this module's name to a type the module declares (`crate::ast::Expr<S>`

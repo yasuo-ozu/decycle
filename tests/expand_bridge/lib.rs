@@ -76,3 +76,69 @@ pub fn structural_with_graph(attr: TokenStream, input: TokenStream) -> TokenStre
     decycle_impl::structural::process_module_with_graph(module, &graph, &parse_quote!(::decycle))
         .into()
 }
+
+/// `structural_with_graph`, on a module with no cycle (the engine passes the rewritten module
+/// through), which also checks where each bound of the rewritten impls is located: the first token
+/// of its bounded type and of each of its traits must be on a line of the impl it is written into.
+/// If one is not, the expansion is a compile error that says which. A bound copied from another
+/// impl's header used to keep that header's locations, so a diagnostic about it pointed there.
+#[proc_macro_attribute]
+#[proc_macro_error]
+pub fn structural_with_graph_checking_locations(
+    attr: TokenStream,
+    input: TokenStream,
+) -> TokenStream {
+    use syn::spanned::Spanned;
+    let module = parse_macro_input!(input as ItemMod);
+    let graph = match graph_of(attr, &module) {
+        Ok(graph) => graph,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let out = decycle_impl::structural::process_module_with_graph(
+        module.clone(),
+        &graph,
+        &parse_quote!(::decycle),
+    );
+    let rewritten: ItemMod = match syn::parse2(out.clone()) {
+        Ok(m) => m,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let impls = |m: &ItemMod| -> Vec<syn::ItemImpl> {
+        let items = m.content.as_ref().map_or(&[][..], |(_, items)| items);
+        items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Impl(im) => Some(im.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    for (given, written) in impls(&module).iter().zip(impls(&rewritten)) {
+        let first = given.impl_token.span.unwrap().line();
+        let last = given.brace_token.span.close().unwrap().line();
+        let Some(where_clause) = &written.generics.where_clause else {
+            continue;
+        };
+        for pred in &where_clause.predicates {
+            let syn::WherePredicate::Type(pt) = pred else {
+                continue;
+            };
+            let spans =
+                std::iter::once(pt.bounded_ty.span()).chain(pt.bounds.iter().map(|b| b.span()));
+            for span in spans {
+                let line = span.unwrap().line();
+                if line < first || line > last {
+                    let message = format!(
+                        "the bound `{}` of the impl on lines {first} to {last} is located on \
+                         line {line}",
+                        quote::ToTokens::to_token_stream(pred)
+                    );
+                    return syn::Error::new(given.impl_token.span, message)
+                        .to_compile_error()
+                        .into();
+                }
+            }
+        }
+    }
+    out.into()
+}

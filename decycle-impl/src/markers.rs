@@ -86,3 +86,21 @@ pub(crate) fn check_submodule(module: &ItemMod, decycle_crate: &Ident) {
     }
     Visitor { decycle_crate }.visit_item_mod(module);
 }
+
+/// `module` with the `#[decycle]` markers taken off its direct items (traits, trait aliases, `use`s
+/// and nested modules), for emitting it as given next to an error. Nothing is checked, so this
+/// never aborts. Left on, each marker would add a "cannot find attribute `decycle`" error.
+pub(crate) fn without_markers(mut module: ItemMod, decycle: &syn::Path) -> ItemMod {
+    let decycle_crate = decycle.segments.first().map(|s| &s.ident);
+    for item in module.content.iter_mut().flat_map(|(_, items)| items) {
+        let attrs = match item {
+            Item::Trait(ItemTrait { attrs, .. })
+            | Item::TraitAlias(ItemTraitAlias { attrs, .. })
+            | Item::Use(ItemUse { attrs, .. })
+            | Item::Mod(ItemMod { attrs, .. }) => attrs,
+            _ => continue,
+        };
+        attrs.retain(|a| !crate::names_decycle_attribute(a, decycle_crate));
+    }
+    module
+}

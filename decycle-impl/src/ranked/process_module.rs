@@ -439,10 +439,24 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
         .collect()
 }
 
+/// The error for `recurse_level = 0`, which every ranked entry point gives, the attribute too.
+const RECURSE_LEVEL_ZERO: &str = "recurse_level must be at least 1: at level 0 the delegating \
+     impl would dispatch straight to the rank floor";
+
+/// The output for `recurse_level = 0`: the error, and `module` as given, its markers taken, so that
+/// code that uses its items gets no follow-on errors. Given level 0, the engine would compile, and
+/// panic at the floor on the first call.
+fn recurse_level_zero(module: ItemMod, decycle: &Path) -> TokenStream {
+    let err = syn::Error::new(Span::call_site(), RECURSE_LEVEL_ZERO).to_compile_error();
+    let module = crate::markers::without_markers(module, decycle);
+    quote! { #err #module }
+}
+
 /// Apply the ranked `#[decycle]` transformation to `module`, programmatically.
 ///
 /// `decycle` is the path to the decycle crate; its first segment is used to recognise
-/// `#[<crate>::decycle]` on inner items. `recurse_level` sets the compile-time depth.
+/// `#[<crate>::decycle]` on inner items. `recurse_level` sets the compile-time depth, and must be
+/// at least 1: with 0 the result is a compile error, with the module as given (its markers taken).
 /// `support_infinite_cycle` picks the runtime re-entry registry (unbounded depth) over a fixed
 /// floor. For macro authors; most users should use the attribute.
 pub fn process_module(
@@ -523,6 +537,9 @@ pub fn process_module_with_graph(
     recurse_level: usize,
     support_infinite_cycle: bool,
 ) -> TokenStream {
+    if recurse_level == 0 {
+        return recurse_level_zero(module, decycle);
+    }
     match crate::analysis::rebuild(module, graph, decycle) {
         Ok(module) => process_module(module, decycle, recurse_level, support_infinite_cycle),
         Err(e) => e.to_compile_error(),
@@ -536,6 +553,9 @@ fn process_module_inner(
     recurse_level: usize,
     support_infinite_cycle: bool,
 ) -> TokenStream {
+    if recurse_level == 0 {
+        return recurse_level_zero(module, decycle);
+    }
     // Under `module = path`, the cycle is solved on the module as written, and re-emitted items
     // are qualified only on output.
     let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));

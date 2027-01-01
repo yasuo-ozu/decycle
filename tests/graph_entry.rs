@@ -1193,3 +1193,39 @@ fn ranked_takes_a_cycle_through_a_bound_on_a_qualified_path() {
 fn structural_takes_a_cycle_through_a_bound_on_a_qualified_path() {
     check_projection!(projection_structural);
 }
+
+/// `recurse_level = 0` is a compile error from both ranked entry points, as from the attribute.
+/// They used to take it: the module compiled, and a call that reached the floor panicked at run
+/// time. The module comes out as given, its markers taken, so code that uses its items gets no
+/// follow-on errors.
+#[test]
+fn ranked_rejects_recurse_level_zero() {
+    use decycle::analysis::{analyze_items, peel_generic_args, PathKey};
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            #[decycle]
+            use crate::outer::Tr;
+
+            pub struct List(pub Option<Box<List>>);
+
+            impl crate::outer::Tr for List where List: crate::outer::Tr {}
+        }
+    };
+    let decycle: syn::Path = syn::parse_quote!(::decycle);
+    let traits = [PathKey::new(syn::parse_quote!(crate::outer::Tr))].into();
+    let items = &module.content.as_ref().unwrap().1;
+    let graph = analyze_items(items, &traits, peel_generic_args);
+    let outputs = [
+        decycle::ranked::process_module_with_graph(module.clone(), &graph, &decycle, 0, true),
+        decycle::ranked::process_module(module.clone(), &decycle, 0, true),
+    ];
+    for out in outputs {
+        let out = out.to_string();
+        assert!(
+            out.contains("recurse_level must be at least 1: at level 0 the delegating impl would dispatch straight to the rank floor"),
+            "{out}"
+        );
+        assert!(out.contains("pub struct List"), "{out}");
+        assert!(!out.contains("decycle ]"), "{out}");
+    }
+}

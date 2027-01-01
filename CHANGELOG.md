@@ -97,6 +97,14 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   trait, an `in_module = true` node whose type is not a path, two `in_module = true` nodes with one
   header) is a compile error. There is no `module = path` form.
 
+### Fixed
+
+- **`ranked::process_module`, `ranked::process_module_at` and `process_module_with_graph` reject
+  `recurse_level = 0`**, with the error the attribute gives ("recurse_level must be at least 1").
+  Only the attribute checked it, so a wrapper macro that passed 0 got a module that compiled and
+  panicked at run time, at the floor. The error now comes with the module as given (its markers
+  taken), and its hint is part of the message.
+
 ## [0.9.1] — 2026-12-27
 
 ### Fixed

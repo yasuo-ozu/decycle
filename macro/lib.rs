@@ -240,14 +240,8 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                 None => process_module_structural(module, &decycle_path),
             }
         } else {
+            // The engine rejects `recurse_level = 0` itself, for its programmatic callers too.
             let recurse_level = args.recurse_level.unwrap_or(10);
-            if recurse_level == 0 {
-                abort!(
-                    Span::call_site(),
-                    "recurse_level must be at least 1";
-                    hint = "at level 0 the delegating impl would dispatch straight to the rank floor"
-                )
-            }
             let support_infinite_cycle = args.support_infinite_cycle.unwrap_or(true);
             match module_path {
                 Some(module_path) => process_module_at(

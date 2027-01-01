@@ -681,6 +681,9 @@ fn process_module_inner(
     // needs are stripped. Reported after `set_dummy` installs the stripped module; otherwise the
     // fallback adds a spurious "cannot find attribute `decycle`".
     let growth = crate::growth::check_value_generic_growth(&module, decycle);
+    // A bound on a cycle member's associated type: no engine can break it either. Read before the
+    // markers are taken, and reported after the dummy is installed, as growth is.
+    let projections = crate::member_projection::check(&module, decycle);
     let contents = &mut module
         .content
         .as_mut()
@@ -727,6 +730,20 @@ fn process_module_inner(
     });
     if let Err(e) = growth {
         abort!(e.span(), "{}", e);
+    }
+    if !projections.rejected.is_empty() {
+        // The fallback has neither the rejected bounds nor the cyclic ones, so its impls do not
+        // lead back to each other, and the errors stand alone.
+        proc_macro_error::set_dummy(quote! {
+            #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
+                #(for content in projections.quiet(contents)) { #{qualify(&content)} }
+                #path_check
+            }
+        });
+        for r in &projections.rejected {
+            emit_error!(r.at, "{}", r.message; help = "{}", r.help);
+        }
+        abort_if_dirty();
     }
     for item in contents.iter() {
         match item {

@@ -669,6 +669,24 @@ related bounds into one flat set, which removes the loop at the type level.
     first, so rustc does not overflow. But past the floor, its frames cannot state the bound the
     chain opts out of, so they cannot register the floor's re-entry fn. That is an error too (see
     "Side bounds of the impls a frame reaches"), unless `support_infinite_cycle = false`.
+- **Bounds on a member's associated type** (both engines): a bound such as
+  `<Stmt<S> as Tr<A>>::Error: Into<String>` is an error when `Stmt`'s impl of `Tr` leads back to
+  the impl with the bound. To prove it, rustc normalizes the projection through `Stmt`'s impl,
+  which needs the bound again, and overflows (`E0275`). Bound the associated type on the trait
+  (`type Error: Into<String>;`), or give its type in the bound on the member
+  (`Stmt<S>: Tr<A, Error = String>`):
+
+  ```text
+  error: decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt`,
+         whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot
+         prove such a bound (E0275)
+           = help: bound the associated type on the trait (`type Error: Into<String>;`), or give
+             its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)
+  ```
+
+  A bound on the impl's own associated type (`Self::Error: Into<String>`) is an error too. A bound
+  on a projection of a type parameter (`T::Out: Clone`), or of a type whose impl does not lead back,
+  is left as written.
 - **Trait** (outside a module):
   - `#[decycle::decycle(decycle = path)]` announces the trait with
     [`#[announce]`](https://docs.rs/announce)

@@ -162,6 +162,131 @@ pub(crate) fn strip_parens(ty: &Type) -> &Type {
     }
 }
 
+/// `tokens` as a user would write them (`<Stmt<S> as Tr<A>>::Error: Into<String>`), without the
+/// token spacing, for an error message.
+pub(crate) fn shown(tokens: &proc_macro2::TokenStream) -> String {
+    shown_as(tokens, &|ident| ident.to_string())
+}
+
+/// `shown`, with each ident spelled as `name` gives it.
+pub(crate) fn shown_as(tokens: &proc_macro2::TokenStream, name: &dyn Fn(&str) -> String) -> String {
+    let mut out = String::new();
+    render(tokens.clone(), name, &mut out, &mut Last::Start);
+    out.trim_end().to_string()
+}
+
+fn render(
+    tokens: proc_macro2::TokenStream,
+    name: &dyn Fn(&str) -> String,
+    out: &mut String,
+    last: &mut Last,
+) {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    for tt in tokens {
+        match tt {
+            TokenTree::Ident(i) => {
+                if *last == Last::Word {
+                    out.push(' ');
+                }
+                out.push_str(&name(&i.to_string()));
+                *last = Last::Word;
+            }
+            TokenTree::Literal(l) => {
+                if *last == Last::Word {
+                    out.push(' ');
+                }
+                out.push_str(&l.to_string());
+                *last = Last::Word;
+            }
+            TokenTree::Group(g) => {
+                let (open, close) = match g.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::Brace => ("{ ", " }"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                *last = if open.is_empty() { *last } else { Last::Open };
+                render(g.stream(), name, out, last);
+                out.push_str(close);
+                if !close.is_empty() {
+                    *last = Last::Word;
+                }
+            }
+            TokenTree::Punct(p) => {
+                let c = p.as_char();
+                let joint = p.spacing() == Spacing::Joint;
+                match (c, *last) {
+                    // The second `:` of `::`, or the `>` of `->`.
+                    (':', Last::Colon) => {
+                        out.push(':');
+                        *last = Last::Open;
+                    }
+                    ('>', Last::Minus) => {
+                        out.push_str("> ");
+                        *last = Last::Spaced;
+                    }
+                    (':', _) if joint => {
+                        out.push(':');
+                        *last = Last::Colon;
+                    }
+                    ('-', _) if joint => {
+                        if *last == Last::Word {
+                            out.push(' ');
+                        }
+                        out.push('-');
+                        *last = Last::Minus;
+                    }
+                    (':' | ',' | ';', _) => {
+                        out.push(c);
+                        out.push(' ');
+                        *last = Last::Spaced;
+                    }
+                    ('+' | '=', _) => {
+                        if *last == Last::Word {
+                            out.push(' ');
+                        }
+                        out.push(c);
+                        out.push(' ');
+                        *last = Last::Spaced;
+                    }
+                    ('<', _) => {
+                        out.push('<');
+                        *last = Last::Open;
+                    }
+                    ('>', _) => {
+                        out.push('>');
+                        *last = Last::Word;
+                    }
+                    _ => {
+                        if *last == Last::Word {
+                            out.push(' ');
+                        }
+                        out.push(c);
+                        *last = Last::Open;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What `render` printed last, for the spacing of what follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Start,
+    /// An ident, literal, closing delimiter or `>`: a word follows after a space.
+    Word,
+    /// An opening delimiter, `<`, `::`, `&` or `'`: what follows is tight.
+    Open,
+    /// `, `, `: `, ` + ` and the like, already followed by a space.
+    Spaced,
+    /// The first `:` of `::`.
+    Colon,
+    /// The `-` of `->`.
+    Minus,
+}
+
 /// One name a `use` tree binds: `use a::T;` binds `T`, `use a::T as R;` binds `R` (for `T`), and a
 /// glob `use a::*;` binds no name of its own.
 pub(crate) enum UseLeaf<'a> {

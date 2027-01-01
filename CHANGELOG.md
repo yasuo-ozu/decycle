@@ -197,6 +197,24 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   (`Stmt(..).run(a, d)`) and a call through the type (`Stmt::<S>::run(a, d)`) also still go to the
   ranked twin: decycle cannot tell from the syntax which trait they call. Write the qualified path
   there.
+- **A bound on a cycle member's associated type is a decycle error, on both engines.** Take
+  `trait Tr<A> { type Error; .. }` and
+  `impl<A, S> Tr<A> for Expr<S> where Stmt<S>: Tr<A>, <Stmt<S> as Tr<A>>::Error: Into<String>`, on
+  a cycle with `impl<A, S> Tr<A> for Stmt<S> where Expr<S>: Tr<A>`. To prove the bound, rustc
+  normalizes the projection through `Stmt`'s impl, which leads back to it, so both engines failed
+  with `E0275`, naming generated items. The ranked engine also gave `E0576` for the bare spelling,
+  and on nightly it did not finish. No engine can prove such a bound, so decycle now reports it at
+  the bound, with the two ways to write it:
+
+  ```text
+  error: decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt`, whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot prove such a bound (E0275)
+           = help: bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)
+  ```
+
+  This holds for the trait named by its path (`<Stmt<S> as crate::Tr<A>>::Error`), for the
+  projection in a bound's argument (`String: From<<Stmt<S> as Tr<A>>::Error>`), and for a bound on
+  the impl's own associated type (`Self::Error: Into<String>`), which fails without decycle too.
+  After the errors, the module is emitted without its cyclic bounds, so no `E0275` follows them.
 
 ## [0.9.2] — 2027-01-02
 

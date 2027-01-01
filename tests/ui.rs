@@ -4506,6 +4506,342 @@ mod growth {
     }
 }
 
+/// Bounds on a cycle member's associated type, such as `<Stmt<S> as Tr<A>>::Error: Into<String>`.
+/// To prove one, rustc normalizes the projection through the member's impl, which leads back to the
+/// impl stating the bound, and overflows (`E0275`). Both engines reject such a bound first, with the
+/// two ways to write it. The ranked engine with the bare spelling also gave `E0576`, and on nightly
+/// it did not finish.
+mod member_projection {
+    use subcrate::subcrate;
+
+    // The bare spelling.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt`, whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)",
+        should_error = "decycle: this bound names `<Expr<S> as Tr<A>>::Error`, an associated type of `Expr`, whose impl of `Tr` leads back to this impl (`Stmt` → `Expr` → `Stmt`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Expr<S>: Tr<A, Error = String>`)",
+        should_spanned = "<Stmt<S> as Tr<A>>::Error: Into<String>",
+        should_not_error = "overflow evaluating",
+        error_count = 2
+    )]
+    mod ranked_member_projection {
+        #[decycle::decycle]
+        pub trait Tr<A>: ::core::marker::Sized {
+            type Error;
+            fn run(a: &A, depth: u32) -> ::core::result::Result<Self, Self::Error>;
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            use super::Tr;
+            use ::core::marker::PhantomData;
+            pub struct Expr<S>(pub PhantomData<S>);
+            pub struct Stmt<S>(pub PhantomData<S>);
+
+            impl<A, S> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A>,
+                <Stmt<S> as Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Stmt<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Expr(PhantomData))
+                }
+            }
+
+            impl<A, S> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+                <Expr<S> as Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Expr<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Stmt(PhantomData))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same on the structural engine.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt`, whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)",
+        should_error = "decycle: this bound names `<Expr<S> as Tr<A>>::Error`, an associated type of `Expr`, whose impl of `Tr` leads back to this impl (`Stmt` → `Expr` → `Stmt`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Expr<S>: Tr<A, Error = String>`)",
+        should_spanned = "<Stmt<S> as Tr<A>>::Error: Into<String>",
+        should_not_error = "overflow evaluating",
+        error_count = 2
+    )]
+    mod structural_member_projection {
+        #[decycle::decycle]
+        pub trait Tr<A>: ::core::marker::Sized {
+            type Error;
+            fn run(a: &A, depth: u32) -> ::core::result::Result<Self, Self::Error>;
+        }
+
+        #[decycle::decycle(structural)]
+        pub mod m {
+            #[decycle]
+            use super::Tr;
+            use ::core::marker::PhantomData;
+            pub struct Expr<S>(pub PhantomData<S>);
+            pub struct Stmt<S>(pub PhantomData<S>);
+
+            impl<A, S> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A>,
+                <Stmt<S> as Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Stmt<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Expr(PhantomData))
+                }
+            }
+
+            impl<A, S> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+                <Expr<S> as Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Expr<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Stmt(PhantomData))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The trait named by its path: the same projection, so the same loop.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this bound names `<Stmt<S> as crate::Tr<A>>::Error`, an associated type of `Stmt`, whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)",
+        should_error = "decycle: this bound names `<Expr<S> as crate::Tr<A>>::Error`, an associated type of `Expr`, whose impl of `Tr` leads back to this impl (`Stmt` → `Expr` → `Stmt`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Expr<S>: Tr<A, Error = String>`)",
+        should_spanned = "<Stmt<S> as crate::Tr<A>>::Error: Into<String>",
+        should_not_error = "overflow evaluating",
+        error_count = 2
+    )]
+    mod ranked_member_projection_by_path {
+        #[decycle::decycle]
+        pub trait Tr<A>: ::core::marker::Sized {
+            type Error;
+            fn run(a: &A, depth: u32) -> ::core::result::Result<Self, Self::Error>;
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            use super::Tr;
+            use ::core::marker::PhantomData;
+            pub struct Expr<S>(pub PhantomData<S>);
+            pub struct Stmt<S>(pub PhantomData<S>);
+
+            impl<A, S> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A>,
+                <Stmt<S> as crate::Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Stmt<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Expr(PhantomData))
+                }
+            }
+
+            impl<A, S> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+                <Expr<S> as crate::Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Expr<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Stmt(PhantomData))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same on the structural engine.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this bound names `<Stmt<S> as crate::Tr<A>>::Error`, an associated type of `Stmt`, whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)",
+        should_error = "decycle: this bound names `<Expr<S> as crate::Tr<A>>::Error`, an associated type of `Expr`, whose impl of `Tr` leads back to this impl (`Stmt` → `Expr` → `Stmt`): rustc cannot prove such a bound (E0275)",
+        should_error = "bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Expr<S>: Tr<A, Error = String>`)",
+        should_spanned = "<Stmt<S> as crate::Tr<A>>::Error: Into<String>",
+        should_not_error = "overflow evaluating",
+        error_count = 2
+    )]
+    mod structural_member_projection_by_path {
+        #[decycle::decycle]
+        pub trait Tr<A>: ::core::marker::Sized {
+            type Error;
+            fn run(a: &A, depth: u32) -> ::core::result::Result<Self, Self::Error>;
+        }
+
+        #[decycle::decycle(structural)]
+        pub mod m {
+            #[decycle]
+            use super::Tr;
+            use ::core::marker::PhantomData;
+            pub struct Expr<S>(pub PhantomData<S>);
+            pub struct Stmt<S>(pub PhantomData<S>);
+
+            impl<A, S> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A>,
+                <Stmt<S> as crate::Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Stmt<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Expr(PhantomData))
+                }
+            }
+
+            impl<A, S> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+                <Expr<S> as crate::Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(a: &A, d: u32) -> Result<Self, String> {
+                    if d > 0 {
+                        <Expr<S> as crate::Tr<A>>::run(a, d - 1)
+                            .map_err(|e| -> String { e.into() })?;
+                    }
+                    Ok(Stmt(PhantomData))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A bound on the impl's own associated type overflows without decycle too. The help names the
+    // type the impl gives it.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this bound names `Self::Error`, an associated type of this impl itself: rustc cannot prove such a bound (E0275)",
+        should_error = "write the type this impl gives it, `String`, instead, or bound the associated type on the trait (`type Error: Into<String>;`)",
+        should_spanned = "Self::Error: Into<String>",
+        should_not_error = "overflow evaluating",
+        error_count = 1
+    )]
+    mod ranked_own_projection {
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                type Error;
+                fn run(&self, d: u32) -> Result<u32, Self::Error>;
+            }
+            pub struct A;
+            pub struct B;
+            impl Tr for A
+            where
+                B: Tr,
+                Self::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    Ok(d)
+                }
+            }
+            impl Tr for B
+            where
+                A: Tr,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    Ok(d)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same on the structural engine, spelled `<Self as Tr>::Error`, in a bound's argument.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this bound names `<Self as Tr>::Error`, an associated type of this impl itself: rustc cannot prove such a bound (E0275)",
+        should_error = "write the type this impl gives it, `String`, instead, or bound the associated type on the trait (`type Error: ..;`)",
+        should_spanned = "String: From<<Self as Tr>::Error>",
+        should_not_error = "overflow evaluating",
+        error_count = 1
+    )]
+    mod structural_own_projection {
+        #[decycle::decycle(structural)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                type Error;
+                fn run(&self, d: u32) -> Result<u32, Self::Error>;
+            }
+            pub struct A;
+            pub struct B;
+            impl Tr for A
+            where
+                B: Tr,
+                String: From<<Self as Tr>::Error>,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    Ok(d)
+                }
+            }
+            impl Tr for B
+            where
+                A: Tr,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    Ok(d)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+}
+
 /// Runs past the floor that would find no re-entry fn. Each of these compiled, and then panicked
 /// there ("re-entry fn not registered before the floor was reached"). The shapes that now run are
 /// in `tests/ranked_floor_coverage.rs`.
@@ -4996,6 +5332,110 @@ mod pass {
 
         #[test]
         fn compiles() {}
+    }
+
+    // A bound on the associated type of a type whose impl does not lead back to the impl stating
+    // it is not rejected (the `member_projection` group): `Leaf`'s impl has no bound.
+    mod structural_projection_on_acyclic_member {
+        use decycle::decycle;
+
+        #[decycle(structural)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                type Error;
+                fn run(&self, d: u32) -> Result<u32, Self::Error>;
+            }
+            pub struct A;
+            pub struct B;
+            pub struct Leaf;
+            impl Tr for Leaf {
+                type Error = &'static str;
+                fn run(&self, d: u32) -> Result<u32, &'static str> {
+                    Ok(d)
+                }
+            }
+            impl Tr for A
+            where
+                B: Tr,
+                Leaf: Tr,
+                <Leaf as Tr>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    if d == 0 {
+                        return Leaf.run(0).map_err(Into::into);
+                    }
+                    Ok(B.run(d - 1)? + 1)
+                }
+            }
+            impl Tr for B
+            where
+                A: Tr,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    A.run(d)
+                }
+            }
+        }
+
+        #[test]
+        fn runs() {
+            use m::Tr;
+            assert_eq!(m::A.run(40), Ok(40));
+        }
+    }
+
+    // The same when the member's impl names the impl stating the bound only through a tuple whose
+    // impl needs nothing of its parts: `Stmt`'s impl does not lead back to `Expr`'s.
+    mod structural_projection_through_a_wrapper_that_needs_nothing {
+        use decycle::decycle;
+
+        #[decycle(structural)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                type Error;
+                fn run(&self, d: u32) -> Result<u32, Self::Error>;
+            }
+            pub struct Expr;
+            pub struct Stmt;
+            impl<X, Y> Tr for (X, Y) {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    Ok(d)
+                }
+            }
+            impl Tr for Expr
+            where
+                Stmt: Tr,
+                <Stmt as Tr>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(&self, d: u32) -> Result<u32, String> {
+                    if d == 0 {
+                        return Ok(0);
+                    }
+                    Ok(<Stmt as Tr>::run(&Stmt, d - 1).map_err(Into::<String>::into)? + 1)
+                }
+            }
+            impl Tr for Stmt
+            where
+                (Expr, u8): Tr,
+            {
+                type Error = &'static str;
+                fn run(&self, d: u32) -> Result<u32, &'static str> {
+                    <(Expr, u8) as Tr>::run(&(Expr, 0u8), d).map_err(|_| "tuple")
+                }
+            }
+        }
+
+        #[test]
+        fn runs() {
+            use m::Tr;
+            assert_eq!(m::Expr.run(3), Ok(3));
+        }
     }
 
     // With no cycle, `#[decycle(structural)]` emits the module as it is, with no error. The ranked

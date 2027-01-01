@@ -33,6 +33,8 @@ mod graph;
 mod names;
 // Rejects a cyclic method that calls itself at a growing type (`S`, then `&mut S`, ...).
 mod growth;
+// Rejects a bound on a cycle member's associated type (`<Stmt as Tr>::Error: Into<String>`).
+mod member_projection;
 // The checks of a module's `#[decycle]` markers.
 mod markers;
 // Carrying a cycle's premises along its bounds, across traits.

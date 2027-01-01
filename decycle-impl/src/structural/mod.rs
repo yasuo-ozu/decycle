@@ -140,6 +140,32 @@ fn expand(
     // as a monomorphisation limit that names generated internals.
     crate::growth::check_value_generic_growth(&module, decycle)?;
 
+    // A bound on a cycle member's associated type: no engine can break it either. The fallback
+    // has neither the rejected bounds nor the cyclic ones, so its impls do not lead back to each
+    // other, and the errors stand alone.
+    let projections = crate::member_projection::check(&module, decycle);
+    if !projections.rejected.is_empty() {
+        let errors = projections.rejected.iter().map(|r| {
+            syn::Error::new_spanned(&r.at, format!("{}\n\nhelp: {}", r.message, r.help))
+                .to_compile_error()
+        });
+        let mut quiet = module.clone();
+        if let Some((_, items)) = &mut quiet.content {
+            *items = projections.quiet(items);
+            for item in items.iter_mut() {
+                let attrs = match item {
+                    Item::Trait(t) => &mut t.attrs,
+                    Item::TraitAlias(a) => &mut a.attrs,
+                    Item::Use(u) => &mut u.attrs,
+                    _ => continue,
+                };
+                attrs.retain(|a| !crate::is_decycle_attribute(a, &decycle_crate));
+            }
+        }
+        let quiet = as_written(quiet, scope);
+        return Ok(quote! { #(for e in errors) { #e } #quiet });
+    }
+
     // Hash the module before any change, so the nonce is stable.
     let nonce = make_nonce(&module.to_token_stream());
 

@@ -19,6 +19,7 @@
 //! nothing at run time.
 
 pub(crate) mod announced;
+pub(crate) mod graph;
 pub(crate) mod rules;
 pub(crate) mod solve;
 #[cfg(test)]

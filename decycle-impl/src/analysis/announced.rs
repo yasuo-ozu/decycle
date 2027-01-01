@@ -2,9 +2,12 @@
 //! traits it works on, with their rules, and the announced types, with their impls.
 
 use proc_macro2::{Ident, TokenStream};
+use std::collections::HashSet;
 use std::fmt;
 use syn::spanned::Spanned;
 use syn::{Item, ItemImpl, Path};
+
+use super::{Graph, PathKey};
 
 use crate::full_resolve::announced::{check_relative, check_relative_rules, parse_impls_meta};
 pub use crate::full_resolve::rules::Rule;
@@ -229,4 +232,79 @@ pub(crate) fn read_input(
         types: types.into_iter().map(|(_, ty)| ty).collect(),
         ..announced
     })
+}
+
+/// The obligation graph of `items` for the traits in `traits`, with each bound followed through
+/// the impls of `items`, the rules of the traits and the impls of the announced types of
+/// `announced`, the way `#[decycle(full_resolve)]` follows it, in place of the `peel` of
+/// [`analyze_items`](super::analyze_items).
+///
+/// The graph has the nodes and edges of [`analyze_items`](super::analyze_items), read the same
+/// way: one `in_module = true` node for each impl of a listed trait for a path type, in item
+/// order, with its premises in the where clause of its `generics`, and `in_module = false` nodes
+/// for the obligations its where bounds lead to. Paths are compared as written, `Self` in a bound
+/// is the impl's type, a bound under one `for<..>` holds it in
+/// [`binder`](super::ObligationNode::binder) (its lifetimes fixed names), and within one impl one
+/// obligation (`binder`, `ty` and `trait_path`) is one node. Nothing is peeled.
+///
+/// # Following a bound
+///
+/// Each where bound of an impl, on a listed trait, is followed, and what it leads to after it:
+///
+/// - through the impls of `items` whose headers it reaches, as in `analyze_items` (the same type
+///   and trait as [`PathKey`]s, and headers that unify): an edge to the `in_module = true` node of
+///   each. The first of them, in item order, that it matches one way (the bound an instance of the
+///   header) fills in the impl's predicates, with the impl's parameters put in from the match:
+///   `Wrap<Stmt>: Tr` reaching `impl<T: Tr> Tr for Wrap<T>` also has an edge to `Stmt: Tr`, which
+///   reaches `Stmt`'s node. An impl with no generic parameters fills in nothing: its node has the
+///   edges. Neither does one whose header only unifies with the bound (a more general bound,
+///   `A: Tr<V>` toward `impl<T> Tr<Vec<T>> for A`), which gets just the edge;
+/// - else through the first rule of its trait that matches it ([`AnnouncedTrait::rules`]), or
+///   else the first impl of an announced type that does ([`AnnouncedType::impls`]), which fill in
+///   their predicates the same way, and have no node. So a bound on a type that is not a path
+///   (`[Stmt; 2]: Tr`, `(Stmt, u8): Tr`) is followed through the rules that match it.
+///
+/// A filled-in predicate that something matches is an `in_module = false` node too, with the
+/// edges that match gives it. One that nothing matches, or that names another trait
+/// (`Stmt: Clone`, from `impl<T: Clone> Tr for Wrap<T>`), is a leaf: it goes in the where clause of
+/// the `generics` of the `in_module = false` node that needs it, with the lifetime bounds of the
+/// impl or rule that fills it in. So the where clause of an `in_module = false` node holds the
+/// leaves its resolution needs, where `analyze_items` leaves it `None`. The implicit `T: Sized` of
+/// each parameter of a filled-in impl and of each type metavariable of a rule is a leaf too,
+/// left out where it holds whatever the parameters are (on a reference, a primitive or standard
+/// container, a sized type of `items`, a sized parameter of the impl). A where bound that nothing
+/// matches is a premise of its impl, as in `analyze_items`.
+///
+/// These are not followed, and are leaves or premises: a bound on another trait, one under two
+/// `for<..>`, one with an associated-type constraint (`Tr<Out = u8>`), and one on an associated
+/// type (`T::Out`, `<T as Tr>::Out`). A predicate under a `for<..>` of the bound it fills in, and
+/// that names one of its lifetimes, is under it too (`for<'r> &'r u8: Clone`). Only where bounds
+/// are read: an inline bound stays in the node's `generics`, as in `analyze_items`.
+///
+/// An `in_module = false` node is trimmed as in `analyze_items`: one with no binder and no
+/// leaves, whose only edge goes to an `in_module = true` node with the same `ty` and `trait_path`,
+/// token for token, gives that node its place. A filled-in `Stmt: Tr` toward `impl Tr for Stmt`
+/// is such a node, and the edge goes to `Stmt`'s node.
+///
+/// # Traits
+///
+/// The rules of an [`AnnouncedTrait`] are read for a listed path that ends in its
+/// [`local`](AnnouncedTrait::local) name. A listed trait with no entry in `announced` has no
+/// rules. Rules and announced impls name a trait by a path that ends in the name of its definition
+/// ([`original`](AnnouncedTrait::original)) or in `local`, as in `#[decycle(full_resolve)]`. A
+/// predicate they fill in names it by the shortest listed path that ends in `local` (then the
+/// first as written), and a trait that no listed path ends in is not followed.
+///
+/// # Errors
+///
+/// As in `#[decycle(full_resolve)]`: a bound that comes back on a bigger type each time
+/// (`G<T>` needs `G<W<T>>`) is an error at that type, and so are the bounds of one impl that reach
+/// more than 1000 obligations, at the impl's self type.
+pub fn analyze_announced<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    traits: &HashSet<PathKey>,
+    announced: &Announced,
+) -> syn::Result<Graph> {
+    let items: Vec<&Item> = items.into_iter().collect();
+    crate::full_resolve::graph::analyze(&items, traits, announced).map_err(Failure::into_syn)
 }

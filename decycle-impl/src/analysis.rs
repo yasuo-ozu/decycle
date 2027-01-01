@@ -37,12 +37,6 @@
 //! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
 //! graph, and solve the cycle it describes, not the one the module's spelling describes.
 //!
-//! [`Announced`] is what a `#[decycle(full_resolve)]` module reads from the announcements of the
-//! items it uses: the traits it works on, with their rules ([`AnnouncedTrait`], [`Rule`]), and the
-//! announced types, with their impls ([`AnnouncedType`]). [`fetch_announced`] starts the announce
-//! chain that fetches them for a macro of your own, and [`read_announced`] reads them where the
-//! chain ends. It can also be built by hand.
-//!
 //! ```text
 //! mod ast {
 //!     #[decycle] use crate::p::Tr;
@@ -64,6 +58,39 @@
 //! and node 3 has the edge to node 1. `Expr: crate::p::Tr<Vec<A>>` has another trait than node
 //! 0, so it is kept.
 //!
+//! # A graph from announce data
+//!
+//! [`analyze_announced`] builds the same kind of graph with no `peel`. It follows each where bound
+//! the way `#[decycle(full_resolve)]` does: through the impls of the module whose headers it
+//! reaches (an edge to each), filling in the predicates of a generic one that it matches one way,
+//! or else through a rule of its trait or an impl of an announced type. What nothing matches is a
+//! leaf, kept in the where clause of the `in_module = false` node that needs it (or a premise of
+//! the impl that writes it):
+//!
+//! ```text
+//! impl<T: Tr> Tr for Wrap<T> {}
+//! impl<T: Clone> Tr for Pair<T> {}
+//! impl Tr for Stmt where Wrap<Stmt>: Tr, Pair<Stmt>: Tr {}
+//!
+//! nodes:  0: in_module = true   <T: Tr> Wrap<T>: Tr
+//!         1: in_module = true   <T: Clone> Pair<T>: Tr
+//!         2: in_module = true   Stmt: Tr
+//!         3: in_module = false  Wrap<Stmt>: Tr
+//!         4: in_module = false  Pair<Stmt>: Tr                  where Stmt: Clone
+//! edges:  2 -> 3 -> 0,  3 -> 2
+//!         2 -> 4 -> 1
+//! ```
+//!
+//! `Wrap<Stmt>: Tr` fills in `Stmt: Tr` from `Wrap`'s impl, which is trimmed into node 2: a cycle
+//! `2 -> 3 -> 2`. `Pair<Stmt>: Tr` fills in `Stmt: Clone`, a leaf: no cycle goes through it.
+//!
+//! The rules and the announced types come from an [`Announced`]: what a
+//! `#[decycle(full_resolve)]` module reads from the announcements of the items it uses, the traits
+//! it works on with their rules ([`AnnouncedTrait`], [`Rule`]), and the announced types with
+//! their impls ([`AnnouncedType`]). [`fetch_announced`] starts the announce chain that fetches
+//! them for a macro of your own, and [`read_announced`] reads them where the chain ends. It can
+//! also be built by hand.
+//!
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
 //! find the cycle members for its growth check. That one is internal.
 
@@ -73,9 +100,11 @@ mod rebuild;
 
 pub(crate) use announced::read_input;
 pub use announced::{
-    fetch_announced, read_announced, Announced, AnnouncedTrait, AnnouncedType, Rule,
+    analyze_announced, fetch_announced, read_announced, Announced, AnnouncedTrait, AnnouncedType,
+    Rule,
 };
 pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
+pub(crate) use items::{header_matches, same_tokens, NodeImpl, SelfIs};
 pub(crate) use rebuild::rebuild;
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;

@@ -202,6 +202,25 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     them keeps the `for<..>`, renamed in an impl with a lifetime of that name, and a bound that it
     states already is dropped (rustc finds the two ambiguous). A bound under two `for<..>` is left
     as written.
+- **`decycle::analysis::analyze_announced(items, &traits, &announced)`**: the graph of
+  `analyze_items`, built the way `#[decycle(full_resolve)]` follows bounds instead of with a
+  `peel`. Each where bound of an impl of a listed trait goes to the `in_module = true` node of each
+  impl whose header it reaches, and the first of them that it matches one way fills in its
+  predicates, with the impl's parameters put in: `Wrap<Stmt>: Tr` toward
+  `impl<T: Tr> Tr for Wrap<T>` also has an edge to `Stmt: Tr`, which reaches `Stmt`'s node. An impl
+  with no parameters fills in nothing (its node has the edges), and neither does one whose header
+  only unifies with the bound. A bound that reaches no impl is followed through the first rule of
+  its trait, or else impl of an announced type, that matches it. A filled-in predicate that nothing
+  matches, or on another trait (`Stmt: Clone`), is a leaf, kept in the where clause of the
+  `in_module = false` node that needs it. The rest is as in `analyze_items`: premises, `Self` read
+  as the impl's type, `for<..>` binders, trimming. A bound that grows without end, and an impl whose
+  bounds reach more than 1000 obligations, are an error (`syn::Result`).
+- **`decycle::analysis::Announced`**, with `AnnouncedTrait`, `AnnouncedType` and `Rule`: what a
+  `#[decycle(full_resolve)]` module reads at the end of its announce chain (the traits it works on,
+  with their rules, and the announced types, with their impls), as public data. `fetch_announced`
+  starts such a chain for a macro of one's own, and `read_announced` reads its end, with the checks
+  of the engine (rules, announced impls, relative paths), and gives back the tokens passed along.
+  `Rule::parse` reads `decycle::rules(..)`, so the data can also be built by hand.
 - The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.
 
 ### Fixed

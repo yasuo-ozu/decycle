@@ -39,7 +39,7 @@ use syn::{
 use template_quote::{quote, ToTokens};
 
 use super::Failure;
-use crate::analysis::{AnnouncedTrait, AnnouncedType};
+use crate::analysis::{AnnouncedTrait, AnnouncedType, PathKey};
 use crate::names::strip_parens;
 use crate::unify::{Apply, Matcher, Params, Reading};
 
@@ -163,7 +163,7 @@ pub(crate) fn split_predicates<'a>(
 }
 
 /// The type `ident`.
-fn ident_type(ident: &Ident) -> Type {
+pub(crate) fn ident_type(ident: &Ident) -> Type {
     Type::Path(TypePath {
         qself: None,
         path: crate::ident_to_path(ident),
@@ -239,7 +239,7 @@ fn implicit_sized(generics: &Generics) -> Vec<TraitPred> {
 }
 
 /// Whether `pred` is `X: Sized`, by the name of the trait.
-fn is_sized_pred(pred: &TraitPred) -> bool {
+pub(crate) fn is_sized_pred(pred: &TraitPred) -> bool {
     pred.binder.is_none()
         && pred.bound_binder.is_none()
         && pred
@@ -348,12 +348,12 @@ fn last_args(path: &Path) -> PathArguments {
 
 /// An obligation of the graph: a trait bound, named as the module names it.
 #[derive(Clone)]
-struct Obligation {
-    pred: TraitPred,
+pub(crate) struct Obligation {
+    pub(crate) pred: TraitPred,
     /// The trait of the module that it names, if any.
-    working: Option<usize>,
+    pub(crate) working: Option<usize>,
     /// What obligations are compared by.
-    key: String,
+    pub(crate) key: String,
     /// The part of `key` that names the trait.
     trait_key: String,
 }
@@ -371,21 +371,40 @@ struct Candidate {
 }
 
 /// What proves an obligation: the obligations it needs, and the lifetime bounds beside them.
-struct Proof {
-    children: Vec<Obligation>,
-    sides: Vec<WherePredicate>,
+#[derive(Default)]
+pub(crate) struct Proof {
+    pub(crate) children: Vec<Obligation>,
+    pub(crate) sides: Vec<WherePredicate>,
     /// No predicate was left out: a bound on an associated type that cannot be written, which rustc
     /// checks where the impl is used.
-    complete: bool,
+    pub(crate) complete: bool,
+    /// The impls of the module that the obligation reaches, by their index, in the graph of
+    /// `crate::analysis::analyze_announced`. The engine leaves it empty.
+    pub(crate) reaches: Vec<usize>,
 }
 
 /// The traits, impls and announced types of a module, to solve its impls with.
 pub(crate) struct Solver<'a> {
     traits: &'a [AnnouncedTrait],
     /// The types of the module that are sized whatever their arguments are.
-    sized_types: &'a HashSet<String>,
+    pub(crate) sized_types: &'a HashSet<String>,
     module: Vec<Candidate>,
     announced: Vec<AnnouncedMatch<'a>>,
+    /// How the graph of `crate::analysis::analyze_announced` names the traits. `None` for the
+    /// engine.
+    listed: Option<Listed>,
+}
+
+/// How the graph of `crate::analysis::analyze_announced` names the traits: by the paths it lists,
+/// as written. A trait that the module writes is one of them, and a rule or an impl of an announced
+/// type that names a trait names it by the path listed for it.
+pub(crate) struct Listed {
+    /// The paths listed.
+    pub(crate) paths: HashSet<PathKey>,
+    /// For each trait, by its index, the path a rule or an announced impl is spelled with where it
+    /// names the trait: a listed path that ends in its `local`. `None` when none is listed: the
+    /// trait is not followed.
+    pub(crate) spelled: Vec<Option<Path>>,
 }
 
 /// An announced type, as the solver matches it.
@@ -409,26 +428,30 @@ fn path_key(path: &Path) -> String {
 
 /// The graph of one impl, as it is built.
 #[derive(Default)]
-struct Builder {
-    nodes: Vec<Node>,
-    index: HashMap<String, usize>,
-    edges: Vec<(usize, usize)>,
+pub(crate) struct Builder {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) index: HashMap<String, usize>,
+    pub(crate) edges: Vec<(usize, usize)>,
     edge_set: HashSet<(usize, usize)>,
 }
 
-struct Node {
-    ob: Obligation,
+pub(crate) struct Node {
+    pub(crate) ob: Obligation,
     /// The lifetime bounds of what proved it, which a rewritten impl keeps.
-    sides: Vec<WherePredicate>,
+    pub(crate) sides: Vec<WherePredicate>,
     /// An impl or a rule matched it, and none of their predicates was left out.
     matched: bool,
+    /// Something matched it: it was followed, and proved.
+    pub(crate) proved: bool,
+    /// The impls of the module it reaches ([`Proof::reaches`]).
+    pub(crate) reaches: Vec<usize>,
     /// The node it was first reached from.
     parent: Option<usize>,
 }
 
 impl Builder {
     /// The node of `ob`, reached from `parent`, and whether it is new.
-    fn insert(&mut self, ob: Obligation, parent: Option<usize>) -> (usize, bool) {
+    pub(crate) fn insert(&mut self, ob: Obligation, parent: Option<usize>) -> (usize, bool) {
         if let Some(ix) = self.index.get(&ob.key) {
             return (*ix, false);
         }
@@ -438,12 +461,14 @@ impl Builder {
             ob,
             sides: Vec::new(),
             matched: false,
+            proved: false,
+            reaches: Vec::new(),
             parent,
         });
         (ix, true)
     }
 
-    fn edge(&mut self, from: usize, to: usize) {
+    pub(crate) fn edge(&mut self, from: usize, to: usize) {
         if self.edge_set.insert((from, to)) {
             self.edges.push((from, to));
         }
@@ -457,11 +482,41 @@ impl<'a> Solver<'a> {
         announced: &'a [AnnouncedType],
         sized_types: &'a HashSet<String>,
     ) -> Self {
+        Self::with(traits, impls, announced, sized_types, None)
+    }
+
+    /// The solver of the graph of `crate::analysis::analyze_announced`: the traits named as
+    /// `listed` says, and `impls` the impls of its `in_module = true` nodes, in order, each one an
+    /// impl of a listed trait.
+    pub(crate) fn listed(
+        traits: &'a [AnnouncedTrait],
+        impls: &[ItemImpl],
+        announced: &'a [AnnouncedType],
+        sized_types: &'a HashSet<String>,
+        listed: Listed,
+    ) -> Self {
+        let solver = Self::with(traits, impls, announced, sized_types, Some(listed));
+        assert_eq!(
+            solver.module.len(),
+            impls.len(),
+            "each impl of a node is an impl of a listed trait"
+        );
+        solver
+    }
+
+    fn with(
+        traits: &'a [AnnouncedTrait],
+        impls: &[ItemImpl],
+        announced: &'a [AnnouncedType],
+        sized_types: &'a HashSet<String>,
+        listed: Option<Listed>,
+    ) -> Self {
         let mut solver = Solver {
             traits,
             sized_types,
             module: Vec::new(),
             announced: Vec::new(),
+            listed,
         };
         solver.module = impls
             .iter()
@@ -514,8 +569,21 @@ impl<'a> Solver<'a> {
     /// The trait of the module that `path` names. The module names one by the name it writes, bare
     /// or as `self::Name`. The impls of announced types and the rules name it by any path that
     /// ends in the name of its definition (`Tr`, `crate::m::Tr`, `::krate::Tr`), or in the name
-    /// the module writes.
+    /// the module writes. In the graph of `analyze_announced`, the module names a trait by a listed
+    /// path, as written, that ends in the name it writes, and only a listed trait is one.
     pub(crate) fn trait_of(&self, path: &Path, by_module: bool) -> Option<usize> {
+        if let Some(listed) = &self.listed {
+            let ix = if by_module {
+                if !listed.paths.contains(PathKey::from_ref(path)) {
+                    return None;
+                }
+                let last = &path.segments.last()?.ident;
+                self.traits.iter().position(|t| t.local == *last)?
+            } else {
+                trait_named(self.traits, path)?
+            };
+            return listed.spelled[ix].is_some().then_some(ix);
+        }
         if by_module {
             let ident = crate::names::bare_ident(path)?;
             return self.traits.iter().position(|t| t.local == *ident);
@@ -540,21 +608,31 @@ impl<'a> Solver<'a> {
     }
 
     /// `pred` as an obligation, its trait named as the module names it. `own` is as for
-    /// [`trait_written`](Self::trait_written).
+    /// [`trait_written`](Self::trait_written). In the graph of `analyze_announced`, a trait the
+    /// module writes stays as written, and a rule or an announced impl names it by its listed path.
     /// A `for<..>` written on the bound alone is taken as the predicate's:
     /// `Leaf: for<'r> Tr<&'r u8>` is `for<'r> Leaf: Tr<&'r u8>`, one obligation.
-    fn obligation(&self, pred: &TraitPred, own: Option<usize>) -> Obligation {
+    pub(crate) fn obligation(&self, pred: &TraitPred, own: Option<usize>) -> Obligation {
         let working = self.trait_written(&pred.path, own);
         let mut pred = pred.clone();
         if pred.binder.is_none() {
             pred.binder = pred.bound_binder.take();
         }
-        if let Some(ix) = working {
+        if let (Some(ix), Some(listed)) = (working, &self.listed) {
+            if own.is_some() {
+                let mut path = listed.spelled[ix].clone().expect("a listed trait");
+                if let Some(last) = path.segments.last_mut() {
+                    last.arguments = last_args(&pred.path);
+                }
+                pred.path = path;
+            }
+        } else if let Some(ix) = working {
             let mut path = crate::ident_to_path(&self.traits[ix].local);
             path.segments[0].arguments = last_args(&pred.path);
             pred.path = path;
         }
         let trait_key = match working {
+            Some(_) if self.listed.is_some() => key(&pred.path),
             Some(ix) => format!("#{} {}", ix, key(&last_args(&pred.path))),
             None => key(&pred.path),
         };
@@ -575,7 +653,7 @@ impl<'a> Solver<'a> {
     /// Whether `ob` is followed: a bound on a trait of the module, under one `for<..>` at most,
     /// without an associated-type constraint (`Tr<Out = X>`, which a rewrite could not keep), and
     /// not on an associated type.
-    fn followed(&self, ob: &Obligation, receiver: &Params) -> bool {
+    pub(crate) fn followed(&self, ob: &Obligation, receiver: &Params) -> bool {
         ob.working.is_some()
             && ob.pred.bound_binder.is_none()
             && !has_assoc_constraint(&ob.pred.path)
@@ -592,6 +670,26 @@ impl<'a> Solver<'a> {
                 return Some(found);
             }
         }
+        self.expand_outside(ob, receiver)
+    }
+
+    /// What proves `ob` through the impl of the module at `ix` (its index among the impls the
+    /// solver was made with): its predicates, with its parameters as the match gives them. `None`
+    /// when it does not match `ob`, or a predicate names a parameter that the match leaves open.
+    pub(crate) fn expand_through(
+        &self,
+        ix: usize,
+        ob: &Obligation,
+        receiver: &Params,
+    ) -> Option<Proof> {
+        let c = &self.module[ix];
+        self.instantiate(c, &c.self_ty, ob, receiver)
+    }
+
+    /// What proves `ob` outside the module: the predicates of the first rule of the trait, or
+    /// else impl of the announced type, that matches it.
+    pub(crate) fn expand_outside(&self, ob: &Obligation, receiver: &Params) -> Option<Proof> {
+        let ix = ob.working?;
         for rule in &self.traits[ix].rules {
             let found = self.substitute(
                 &rule.params,
@@ -759,7 +857,53 @@ impl<'a> Solver<'a> {
             children,
             sides: out_sides,
             complete,
+            reaches: Vec::new(),
         })
+    }
+
+    /// Follow the nodes of `queue` in `graph`, and the nodes they lead to, through `expand`. An
+    /// error when a bound grows without end ([`check_growth`](Self::check_growth)), or when the
+    /// graph holds more than [`MAX_NODES`] obligations, at `at`, the self type of the impl.
+    pub(crate) fn explore(
+        &self,
+        graph: &mut Builder,
+        mut queue: VecDeque<usize>,
+        receiver: &Params,
+        at: &Type,
+        mut expand: impl FnMut(&Obligation) -> Option<Proof>,
+    ) -> Result<(), Failure> {
+        while let Some(ix) = queue.pop_front() {
+            if graph.nodes.len() > MAX_NODES {
+                return Err(Failure::spanned(
+                    at,
+                    format!(
+                        "decycle: the bounds of this impl reach more than {} obligations",
+                        MAX_NODES
+                    ),
+                )
+                .help("a rule or an impl may grow the types without end"));
+            }
+            let ob = graph.nodes[ix].ob.clone();
+            if !self.followed(&ob, receiver) {
+                continue;
+            }
+            self.check_growth(graph, ix)?;
+            if let Some(proof) = expand(&ob) {
+                let node = &mut graph.nodes[ix];
+                node.sides = proof.sides;
+                node.matched = proof.complete;
+                node.proved = true;
+                node.reaches = proof.reaches;
+                for child in proof.children {
+                    let (cix, new) = graph.insert(child, Some(ix));
+                    graph.edge(ix, cix);
+                    if new {
+                        queue.push_back(cix);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// An error when node `ix` is a bound that comes back on a type that grows each time: when, on
@@ -826,34 +970,9 @@ impl<'a> Solver<'a> {
                 queue.push_back(ix);
             }
         }
-        while let Some(ix) = queue.pop_front() {
-            if graph.nodes.len() > MAX_NODES {
-                return Err(Failure::spanned(
-                    &im.self_ty,
-                    format!(
-                        "decycle: the bounds of this impl reach more than {} obligations",
-                        MAX_NODES
-                    ),
-                )
-                .help("a rule or an impl may grow the types without end"));
-            }
-            let ob = graph.nodes[ix].ob.clone();
-            if !self.followed(&ob, &receiver) {
-                continue;
-            }
-            self.check_growth(&graph, ix)?;
-            if let Some(proof) = self.expand(&ob, &receiver) {
-                graph.nodes[ix].sides = proof.sides;
-                graph.nodes[ix].matched = proof.complete;
-                for child in proof.children {
-                    let (cix, new) = graph.insert(child, Some(ix));
-                    graph.edge(ix, cix);
-                    if new {
-                        queue.push_back(cix);
-                    }
-                }
-            }
-        }
+        self.explore(&mut graph, queue, &receiver, &im.self_ty, |ob| {
+            self.expand(ob, &receiver)
+        })?;
 
         // The cycles, and what each one depends on outside itself. An obligation that holds anyway
         // is left out: `X: Sized` for a type that is sized whatever the parameters are, and one
@@ -1173,7 +1292,10 @@ pub(crate) fn display(tokens: &impl ToTokens) -> String {
 /// Replace each trait bound of `generics` for which `f` gives a list by the bounds of that list.
 /// A replacing bound on the bounded type stays where the bound was; one on another type goes to
 /// the `where` clause.
-fn map_generics(generics: &mut Generics, mut f: impl FnMut(&TraitPred) -> Option<Vec<TraitPred>>) {
+pub(crate) fn map_generics(
+    generics: &mut Generics,
+    mut f: impl FnMut(&TraitPred) -> Option<Vec<TraitPred>>,
+) {
     let mut extra = Vec::new();
     for param in generics.params.iter_mut() {
         if let GenericParam::Type(tp) = param {
@@ -1249,7 +1371,7 @@ fn map_bounds(
 }
 
 /// Drop the bounds of the `where` clause that `generics` states already, and an empty `where`.
-fn dedup(generics: &mut Generics) {
+pub(crate) fn dedup(generics: &mut Generics) {
     let mut seen = HashSet::new();
     for param in generics.params.iter() {
         if let GenericParam::Type(tp) = param {

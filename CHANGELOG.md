@@ -55,6 +55,22 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   the signature names (`impl<Q> Eval for A<Q>` with `fn eval(&self, q: &Q)`, where the trait's `Q`
   is a struct), and when a method without `&self` elides its output lifetime and a trait argument
   brings a lifetime into its inputs (`fn pick(p: P, q: &u8) -> &u8` with `P = &'a str`).
+- **Ranked: a bound that names a cycle member by a path is the opt-out in every pass.** The engine
+  read the type of a bound in two ways: some passes by its last segment, others by its bare name.
+  They disagreed on a member the module does not declare. With `use crate::p1::{A, B};` in the
+  module, `impl Ts for A where crate::p1::B: Ts` was ranked as an edge, but `B`'s premises did not
+  reach `A` along it. So `A`'s frames could not register `B`'s re-entry fn, and a run past the floor
+  panicked ("re-entry fn not registered"), also at the default `recurse_level`. Now one test reads
+  the type of a bound by its bare or `self::` name only, in every pass. So `crate::p1::B` is the
+  opt-out, as documented, and a cycle through it fails to compile (`E0275`). Write `B: Ts` to keep
+  it in the cycle. An imported type whose impl does not lead back may still be bounded by its path:
+  it is a premise on the public trait, and a body calls it by the trait's path.
+  - A type the module implements but does not declare is read the same way. With
+    `impl<T: Loop> Loop for Vec<T>` in the module, `::std::vec::Vec<u8>: Loop` is a premise now,
+    not an edge. It still fails, with `E0277` (on `u8`) at the bound: the module's impl for `Vec<T>`
+    is ranked, and `u8` is outside the module. It used to be ranked by its last segment, which gave
+    the same `E0277` at the default `recurse_level`, and a panic past the floor at
+    `recurse_level = 1`. Write `Vec<u8>`, which is a cycle member.
 
 ## [0.9.2] — 2027-01-02
 

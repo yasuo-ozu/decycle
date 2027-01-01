@@ -3874,6 +3874,194 @@ mod opt_out {
 
         fn main() {}
     }
+
+    // A member the module does not declare (`use crate::p1::{A, B}`) is read by its bare name only,
+    // as one it declares is. `crate::p1::B` is the opt-out, so the cycle through it overflows. Some
+    // passes of the ranked engine used to read the path by its last segment, and others did not, so
+    // `A` did not get `B`'s premise `crate::other::Leaf: Ts`. This compiled, and a run past the
+    // floor panicked ("re-entry fn not registered"), also at the default `recurse_level`. Written
+    // `B: Ts`, it runs (`tests/ranked_bound_spelling.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "overflow evaluating the requirement `p1::B: m::Ts`"
+    )]
+    mod imported_member_by_path {
+        pub mod other {
+            pub struct Leaf;
+        }
+        pub mod p1 {
+            pub struct A;
+            pub struct B;
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            use crate::p1::{A, B};
+            #[decycle]
+            pub trait Ts {
+                fn f(&self, n: u32) -> u32;
+            }
+            impl Ts for A
+            where
+                crate::p1::B: Ts,
+            {
+                fn f(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        B.f(n - 1) + 1
+                    }
+                }
+            }
+            impl Ts for B
+            where
+                A: Ts,
+                crate::other::Leaf: Ts,
+            {
+                fn f(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        <crate::other::Leaf as crate::m::Ts>::f(&crate::other::Leaf, 0)
+                    } else {
+                        A.f(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        impl m::Ts for other::Leaf {
+            fn f(&self, _n: u32) -> u32 {
+                100
+            }
+        }
+
+        fn main() {
+            use m::Ts;
+            p1::A.f(201);
+        }
+    }
+
+    // `imported_member_by_path` at `recurse_level = 1`, with both cyclic bounds by path.
+    #[subcrate(
+        ::decycle,
+        should_error = "overflow evaluating the requirement `p1::A: m::Ts`",
+        should_error = "overflow evaluating the requirement `p1::B: m::Ts`"
+    )]
+    mod imported_members_by_path_level_1 {
+        pub mod other {
+            pub struct Leaf;
+        }
+        pub mod p1 {
+            pub struct A;
+            pub struct B;
+        }
+
+        #[decycle::decycle(recurse_level = 1)]
+        pub mod m {
+            use crate::p1::{A, B};
+            #[decycle]
+            pub trait Ts {
+                fn f(&self, n: u32) -> u32;
+            }
+            impl Ts for A
+            where
+                crate::p1::B: Ts,
+                crate::other::Leaf: Ts,
+            {
+                fn f(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        B.f(n - 1) + 1
+                    }
+                }
+            }
+            impl Ts for B
+            where
+                crate::p1::A: Ts,
+                crate::other::Leaf: Ts,
+            {
+                fn f(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        <crate::other::Leaf as crate::m::Ts>::f(&crate::other::Leaf, 0)
+                    } else {
+                        A.f(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        impl m::Ts for other::Leaf {
+            fn f(&self, _n: u32) -> u32 {
+                100
+            }
+        }
+
+        fn main() {
+            use m::Ts;
+            p1::A.f(11);
+        }
+    }
+
+    // `::std::vec::Vec<u8>` names `Vec` by its path, so it is a premise on the original trait, not
+    // an edge, though the module implements `Vec<T>`. The ranked engine used to rank it by its last
+    // segment: this compiled and panicked past the floor. As a premise, it still needs the ranked
+    // twin for `u8` (the module's `impl<T: Loop> Loop for Vec<T>` is ranked, and `u8` is outside
+    // the module), so it is `E0277` at the bound, at any `recurse_level`. Written `Vec<u8>`, it
+    // is a cycle member, the chain reaches `u8`, and it runs (`tests/ranked_bound_spelling.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "the trait bound `u8: ranked_traits",
+        should_spanned = "::std::vec::Vec<u8>: Loop"
+    )]
+    mod foreign_head_by_path {
+        #[decycle::decycle(recurse_level = 1)]
+        pub mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            impl<T: Loop> Loop for Vec<T> {
+                fn step(&self, n: u32) -> u32 {
+                    self.iter().map(|x| x.step(n)).sum()
+                }
+            }
+            impl Loop for A
+            where
+                B: Loop,
+                ::std::vec::Vec<u8>: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        3
+                    } else {
+                        B.step(n - 1) + 1
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.step(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        impl m::Loop for u8 {
+            fn step(&self, _n: u32) -> u32 {
+                *self as u32
+            }
+        }
+
+        fn main() {}
+    }
 }
 
 /// Cycles that grow, in a bound or in an instantiation.

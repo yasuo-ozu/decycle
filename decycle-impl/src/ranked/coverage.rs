@@ -69,10 +69,9 @@ pub(super) fn check(
     let mut registers: Vec<HashSet<Node>> = Vec::with_capacity(nodes.len());
     for (n, (trait_, im)) in nodes.iter().enumerate() {
         let mut out = Vec::new();
+        let params = crate::names::type_param_idents(&im.generics);
         for cb in cyclic_where_bounds(im, replacing_table) {
-            let headed =
-                crate::helper::type_head_ident(&cb.target).is_some_and(|h| heads.contains(&h));
-            if !headed && crate::names::names_bare(&cb.target, &heads) {
+            if ranked_target(&cb.target, &heads, &params) == Some(Target::Wrapper) {
                 continue; // a wrapper the module implements: its own plan registers the chain
             }
             let to = resolve(&cb.trait_ident, &cb.target, &cb.targs);

@@ -3,7 +3,8 @@
 use syn::{parse_quote, ItemImpl};
 use template_quote::quote;
 
-use super::solve::{self, AnnouncedType, WorkingTrait};
+use super::solve;
+use crate::analysis::{AnnouncedTrait, AnnouncedType};
 
 fn expand(module: syn::ItemMod) -> String {
     super::process(module, None, &parse_quote!(::decycle), false).to_string()
@@ -25,12 +26,12 @@ fn where_of(out: &str, head: &str) -> String {
     rest[..body].to_string()
 }
 
-fn working(local: &str, rules: &str, generics: syn::Generics) -> WorkingTrait {
+fn working(local: &str, rules: &str, generics: syn::Generics) -> AnnouncedTrait {
     let local = syn::Ident::new(local, proc_macro2::Span::call_site());
-    WorkingTrait {
+    AnnouncedTrait {
         original: local.clone(),
         local,
-        rules: super::rules::parse_rules(rules.parse().unwrap(), &generics),
+        rules: super::rules::parse_rules(rules.parse().unwrap(), &generics).unwrap(),
     }
 }
 
@@ -39,9 +40,11 @@ const SIZED: &[&str] = &[
     "A", "B", "C", "X", "Y", "W", "L", "Expr", "Stmt", "Foo", "Bar", "Wrap",
 ];
 
-fn solve(traits: &[WorkingTrait], announced: &[AnnouncedType], impls: &[ItemImpl]) -> String {
+fn solve(traits: &[AnnouncedTrait], announced: &[AnnouncedType], impls: &[ItemImpl]) -> String {
     let sized = SIZED.iter().map(|s| s.to_string()).collect();
-    solve::solve(traits, announced, impls, &sized).to_string()
+    solve::solve(traits, announced, impls, &sized)
+        .unwrap()
+        .to_string()
 }
 
 #[test]
@@ -228,7 +231,8 @@ fn rules_read_their_metavariables() {
     let rules = super::rules::parse_rules(
         quote!(([$t:ty; $n:expr]) => { $t: Tr<'x, K> }, (&$l:lifetime $u) => { $u: $l }),
         &generics,
-    );
+    )
+    .unwrap();
     assert_eq!(rules.len(), 2);
     assert_eq!(
         squish(&quote!(#{&rules[0].pattern}).to_string()),
@@ -305,7 +309,8 @@ fn a_raw_metavariable() {
     let rules = super::rules::parse_rules(
         quote!((Vec<$r#type:ty>) => { $r#type: Tr }),
         &parse_quote!(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         squish(&quote!(#{&rules[0].pattern}).to_string()),
         "Vec<__decycle_rule_type>"
@@ -373,7 +378,9 @@ fn a_rule_metavariable_is_sized_unless_it_says_otherwise() {
     ];
     // `B<T>` is not known to be sized with `T: ?Sized`.
     let sized = ["W"].iter().map(|s| s.to_string()).collect();
-    let out = solve::solve(&traits, &[], &impls, &sized).to_string();
+    let out = solve::solve(&traits, &[], &impls, &sized)
+        .unwrap()
+        .to_string();
     assert_eq!(
         where_of(&out, "impl<T: ?Sized> Tr for A<T>"),
         "whereB<T>:::core::marker::Sized"

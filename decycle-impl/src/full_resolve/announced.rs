@@ -3,7 +3,6 @@
 //! (`decycle::impls(..)`), which other modules read.
 
 use proc_macro2::{Span, TokenStream, TokenTree};
-use proc_macro_error::abort;
 use syn::parse::{ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -15,6 +14,7 @@ use template_quote::quote;
 
 use super::rules::Rule;
 use super::solve::generics_predicates;
+use super::Failure;
 
 /// The version of the `decycle::impls(..)` format. A module reads only the impls written in the
 /// same format.
@@ -183,9 +183,13 @@ pub(crate) fn impls_meta(impls: &[ItemImpl]) -> TokenStream {
     quote! { decycle::impls(#format, #(#heads)*) }
 }
 
-/// The impls in the arguments of a `decycle::impls(..)` `META` element. Errors are reported at
-/// `at`, the `#[decycle] use` of the type.
-pub(crate) fn parse_impls_meta(args: TokenStream, at: Span, name: &Ident) -> Vec<ItemImpl> {
+/// The impls in the arguments of a `decycle::impls(..)` `META` element. An error is at `at`, the
+/// `#[decycle] use` of the type.
+pub(crate) fn parse_impls_meta(
+    args: TokenStream,
+    at: Span,
+    name: &Ident,
+) -> Result<Vec<ItemImpl>, Failure> {
     let parser = |input: ParseStream| {
         let format: LitStr = input.parse()?;
         input.parse::<Token![,]>()?;
@@ -195,24 +199,27 @@ pub(crate) fn parse_impls_meta(args: TokenStream, at: Span, name: &Ident) -> Vec
         }
         Ok((format, impls))
     };
-    let (format, impls) = parser.parse2(args).unwrap_or_else(|e| {
-        abort!(
+    let (format, impls) = parser.parse2(args).map_err(|e| {
+        Failure::new(
             at,
-            "decycle: cannot read the impls announced with `{}`: {}",
-            name,
-            e
+            format!(
+                "decycle: cannot read the impls announced with `{}`: {}",
+                name, e
+            ),
         )
-    });
+    })?;
     if format.value() != IMPLS_FORMAT {
-        abort!(
+        return Err(Failure::new(
             at,
-            "decycle: `{}` is announced by another version of decycle (impls format `{}`; this one reads `{}`)",
-            name,
-            format.value(),
-            IMPLS_FORMAT
-        );
+            format!(
+                "decycle: `{}` is announced by another version of decycle (impls format `{}`; this one reads `{}`)",
+                name,
+                format.value(),
+                IMPLS_FORMAT
+            ),
+        ));
     }
-    impls
+    Ok(impls)
 }
 
 /// The primitive types and the types of the prelude, which the impls of an announced type may name
@@ -343,7 +350,7 @@ pub(crate) fn check_relative(
     impls: &[ItemImpl],
     is_working: impl Fn(&Path) -> bool,
     at: Span,
-) {
+) -> Result<(), Failure> {
     for im in impls {
         let Some((_, trait_path, _)) = &im.trait_ else {
             continue;
@@ -372,15 +379,18 @@ pub(crate) fn check_relative(
             paths.visit_where_predicate(&pred);
         }
         if let Some(path) = first_relative(&paths, &is_param, &is_working) {
-            abort!(
+            return Err(Failure::new(
                 at,
-                "decycle: `{}`, in the impls announced with `{}`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
-                bare(path),
-                name;
-                help = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(full_resolve)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths"
-            );
+                format!(
+                    "decycle: `{}`, in the impls announced with `{}`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+                    bare(path),
+                    name
+                ),
+            )
+            .help("write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(full_resolve)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths"));
         }
     }
+    Ok(())
 }
 
 /// Check the rules of the trait `name`, which a `#[decycle] use` at `at` brought in, as
@@ -394,7 +404,7 @@ pub(crate) fn check_relative_rules(
     rules: &[Rule],
     is_working: impl Fn(&Path) -> bool,
     at: Span,
-) {
+) -> Result<(), Failure> {
     for rule in rules {
         let mut paths = Paths::default();
         for pred in &rule.preds {
@@ -405,13 +415,16 @@ pub(crate) fn check_relative_rules(
         }
         let is_param = |ident: &Ident| rule.params.names.contains(&ident.to_string());
         if let Some(path) = first_relative(&paths, &is_param, &is_working) {
-            abort!(
+            return Err(Failure::new(
                 at,
-                "decycle: `{}`, in the rules of `{}`, is a relative path, which resolves only where the trait is defined: this module cannot follow it",
-                bare(path),
-                name;
-                help = "write it by its absolute path in the rule (`crate::defs::Helper`, `::core::fmt::Debug`)"
-            );
+                format!(
+                    "decycle: `{}`, in the rules of `{}`, is a relative path, which resolves only where the trait is defined: this module cannot follow it",
+                    bare(path),
+                    name
+                ),
+            )
+            .help("write it by its absolute path in the rule (`crate::defs::Helper`, `::core::fmt::Debug`)"));
         }
     }
+    Ok(())
 }

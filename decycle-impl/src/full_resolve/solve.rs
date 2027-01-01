@@ -17,7 +17,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
-use proc_macro_error::abort;
 use safegraph::graph::Graph as _;
 use safegraph::VecGraph;
 use syn::ext::IdentExt;
@@ -30,7 +29,8 @@ use syn::{
 };
 use template_quote::{quote, ToTokens};
 
-use super::rules::Rule;
+use super::Failure;
+use crate::analysis::{AnnouncedTrait, AnnouncedType};
 use crate::names::strip_parens;
 use crate::unify::{Apply, Matcher, Params, Reading};
 
@@ -42,25 +42,15 @@ const MAX_NODES: usize = 1000;
 /// reported as growing without end.
 const MAX_GROWTH: usize = 8;
 
-/// A trait the module works on: a `#[decycle]` trait of the module, or one that a `#[decycle] use`
-/// brings in.
-pub(crate) struct WorkingTrait {
-    /// The name the module writes it by.
-    pub(crate) local: Ident,
-    /// The name of its definition, by which the impls that announced types carry and the rules
-    /// name it.
-    pub(crate) original: Ident,
-    /// Its rules, from `decycle::rules(..)`.
-    pub(crate) rules: Vec<Rule>,
-}
-
-/// A struct, enum or union that a `#[decycle] use` brings in, with the impls that its announcement
-/// carries (`decycle::impls(..)`).
-pub(crate) struct AnnouncedType {
-    /// The name the module writes it by.
-    pub(crate) local: Ident,
-    /// The impls of the type, as its module wrote them.
-    pub(crate) impls: Vec<ItemImpl>,
+/// The trait of `traits` that `path` names, written by a rule or an impl of an announced type: the
+/// one whose definition's name `path` ends in (`Tr`, `crate::m::Tr`, `::krate::Tr`), or else the
+/// one the module names by that name.
+pub(crate) fn trait_named(traits: &[AnnouncedTrait], path: &Path) -> Option<usize> {
+    let last = &path.segments.last()?.ident;
+    traits
+        .iter()
+        .position(|t| t.original == *last)
+        .or_else(|| traits.iter().position(|t| t.local == *last))
 }
 
 /// One trait bound: `X: Tr`, also `for<'a> X: for<'b> Tr`.
@@ -382,15 +372,15 @@ struct Proof {
 
 /// The traits, impls and announced types of a module, to solve its impls with.
 pub(crate) struct Solver<'a> {
-    traits: &'a [WorkingTrait],
+    traits: &'a [AnnouncedTrait],
     /// The types of the module that are sized whatever their arguments are.
     sized_types: &'a HashSet<String>,
     module: Vec<Candidate>,
-    announced: Vec<Announced<'a>>,
+    announced: Vec<AnnouncedMatch<'a>>,
 }
 
 /// An announced type, as the solver matches it.
-struct Announced<'a> {
+struct AnnouncedMatch<'a> {
     /// The name the module writes it by.
     local: &'a Ident,
     /// The path its impls name it by, when it is not a bare name (`$crate::m::Data` from a module
@@ -453,7 +443,7 @@ impl Builder {
 
 impl<'a> Solver<'a> {
     pub(crate) fn new(
-        traits: &'a [WorkingTrait],
+        traits: &'a [AnnouncedTrait],
         impls: &[ItemImpl],
         announced: &'a [AnnouncedType],
         sized_types: &'a HashSet<String>,
@@ -470,7 +460,7 @@ impl<'a> Solver<'a> {
             .collect();
         solver.announced = announced
             .iter()
-            .map(|ty| Announced {
+            .map(|ty| AnnouncedMatch {
                 local: &ty.local,
                 path: ty
                     .impls
@@ -521,11 +511,7 @@ impl<'a> Solver<'a> {
             let ident = crate::names::bare_ident(path)?;
             return self.traits.iter().position(|t| t.local == *ident);
         }
-        let last = &path.segments.last()?.ident;
-        self.traits
-            .iter()
-            .position(|t| t.original == *last)
-            .or_else(|| self.traits.iter().position(|t| t.local == *last))
+        trait_named(self.traits, path)
     }
 
     /// The trait of the module that `path` names, written by the module (`own` is `None`), or by
@@ -722,9 +708,9 @@ impl<'a> Solver<'a> {
         })
     }
 
-    /// Abort when node `ix` is a bound that comes back on a type that grows each time: when, on the
-    /// way it was reached, the same trait was bounded on smaller types of its shape too often.
-    fn check_growth(&self, graph: &Builder, ix: usize) {
+    /// An error when node `ix` is a bound that comes back on a type that grows each time: when, on
+    /// the way it was reached, the same trait was bounded on smaller types of its shape too often.
+    fn check_growth(&self, graph: &Builder, ix: usize) -> Result<(), Failure> {
         let ob = &graph.nodes[ix].ob;
         let mut grown = 0;
         let mut at = graph.nodes[ix].parent;
@@ -736,25 +722,33 @@ impl<'a> Solver<'a> {
             at = node.parent;
         }
         if grown >= MAX_GROWTH {
-            abort!(
-                ob.pred.ty,
-                "decycle: `{}: {}` grows without end through the impls",
-                display(&ob.pred.ty),
-                display(&ob.pred.path);
-                help = "a bound that comes back on a bigger type each time never closes a cycle; bound the type itself"
-            );
+            return Err(Failure::spanned(
+                &ob.pred.ty,
+                format!(
+                    "decycle: `{}: {}` grows without end through the impls",
+                    display(&ob.pred.ty),
+                    display(&ob.pred.path)
+                ),
+            )
+            .help("a bound that comes back on a bigger type each time never closes a cycle; bound the type itself"));
         }
+        Ok(())
     }
 
     /// `im` with its `where` clause rewritten: each bound on a cycle of its graph is replaced by the
     /// bounds that the cycle depends on outside itself. `normalized` is `im` as the solver reads
-    /// it, with the elided lifetimes of its header named. An impl of a trait that the module does not work on is returned as it is.
-    pub(crate) fn rewrite(&self, im: &ItemImpl, normalized: &ItemImpl) -> ItemImpl {
+    /// it, with the elided lifetimes of its header named. An impl of a trait that the module does
+    /// not work on is returned as it is.
+    pub(crate) fn rewrite(
+        &self,
+        im: &ItemImpl,
+        normalized: &ItemImpl,
+    ) -> Result<ItemImpl, Failure> {
         let Some((None, trait_path, _)) = &normalized.trait_ else {
-            return im.clone();
+            return Ok(im.clone());
         };
         if self.trait_of(trait_path, true).is_none() {
-            return im.clone();
+            return Ok(im.clone());
         }
         let normalizer = super::Normalizer::of(&super::name_elided(im));
         let receiver = Params::of(normalized);
@@ -780,17 +774,20 @@ impl<'a> Solver<'a> {
         }
         while let Some(ix) = queue.pop_front() {
             if graph.nodes.len() > MAX_NODES {
-                abort!(
-                    im.self_ty,
-                    "decycle: the bounds of this impl reach more than {} obligations", MAX_NODES;
-                    help = "a rule or an impl may grow the types without end"
-                );
+                return Err(Failure::spanned(
+                    &im.self_ty,
+                    format!(
+                        "decycle: the bounds of this impl reach more than {} obligations",
+                        MAX_NODES
+                    ),
+                )
+                .help("a rule or an impl may grow the types without end"));
             }
             let ob = graph.nodes[ix].ob.clone();
             if !self.followed(&ob, &receiver) {
                 continue;
             }
-            self.check_growth(&graph, ix);
+            self.check_growth(&graph, ix)?;
             if let Some(proof) = self.expand(&ob, &receiver) {
                 graph.nodes[ix].sides = proof.sides;
                 graph.nodes[ix].matched = proof.complete;
@@ -911,7 +908,7 @@ impl<'a> Solver<'a> {
             out.attrs
                 .push(syn::parse_quote!(#[allow(clippy::needless_lifetimes)]));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1196,13 +1193,13 @@ pub(crate) fn module_sized_types(items: &[syn::Item]) -> HashSet<String> {
 /// The impls `impls` of a module, rewritten: the bounds on the cycles that they form, with the
 /// traits `traits` and the types `announced`, are replaced by what the cycles depend on.
 /// `sized_types` names the types of the module that are sized whatever their arguments are
-/// ([`module_sized_types`]).
+/// ([`module_sized_types`]). An error for an impl whose bounds grow without end.
 pub(crate) fn solve(
-    traits: &[WorkingTrait],
+    traits: &[AnnouncedTrait],
     announced: &[AnnouncedType],
     impls: &[ItemImpl],
     sized_types: &HashSet<String>,
-) -> TokenStream {
+) -> Result<TokenStream, Failure> {
     let normalized: Vec<ItemImpl> = impls
         .iter()
         .map(|im| super::normalized(&super::name_elided(im)))
@@ -1211,6 +1208,7 @@ pub(crate) fn solve(
     let rewritten = impls
         .iter()
         .zip(&normalized)
-        .map(|(im, normalized)| solver.rewrite(im, normalized));
-    quote! { #(#rewritten)* }
+        .map(|(im, normalized)| solver.rewrite(im, normalized))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(quote! { #(#rewritten)* })
 }

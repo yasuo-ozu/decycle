@@ -18,9 +18,9 @@
 //! itself. The output is the impls with these `where` clauses, and nothing else: no helper trait,
 //! nothing at run time.
 
-mod announced;
-mod rules;
-mod solve;
+pub(crate) mod announced;
+pub(crate) mod rules;
+pub(crate) mod solve;
 #[cfg(test)]
 mod tests;
 
@@ -32,10 +32,79 @@ use syn::visit_mut::VisitMut;
 use syn::*;
 use template_quote::{quote, ToTokens};
 
-use solve::{AnnouncedType, WorkingTrait};
+use crate::analysis::AnnouncedTrait;
 
 /// The first token of the state that the module passes to `__full_resolve`.
 const STATE_TAG: &str = "decycle-full-resolve";
+
+/// An error of the reading and solving that the engine shares with [`crate::analysis`]: a message
+/// at some tokens, and a help. The engine aborts with it ([`abort`](Self::abort)), and the API of
+/// `crate::analysis` returns it as a [`syn::Error`] ([`into_syn`](Self::into_syn)).
+pub(crate) struct Failure {
+    at: proc_macro_error::SpanRange,
+    message: String,
+    help: Option<String>,
+}
+
+impl std::fmt::Debug for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Failure")
+            .field("message", &self.message)
+            .field("help", &self.help)
+            .finish()
+    }
+}
+
+impl Failure {
+    /// The error `message` at `span`.
+    pub(crate) fn new(span: Span, message: impl Into<String>) -> Self {
+        Failure {
+            at: proc_macro_error::SpanRange::single_span(span),
+            message: message.into(),
+            help: None,
+        }
+    }
+
+    /// The error `message` at `tokens`, from the first to the last.
+    pub(crate) fn spanned(tokens: &impl ToTokens, message: impl Into<String>) -> Self {
+        let mut spans = tokens.to_token_stream().into_iter().map(|tt| tt.span());
+        let first = spans.next().unwrap_or_else(Span::call_site);
+        let last = spans.last().unwrap_or(first);
+        Failure {
+            at: proc_macro_error::SpanRange { first, last },
+            message: message.into(),
+            help: None,
+        }
+    }
+
+    /// The error with the help `help`.
+    pub(crate) fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    /// Report the error, as `abort!` does. Needs a `#[proc_macro_error]` entry point.
+    pub(crate) fn abort(self) -> ! {
+        match self.help {
+            Some(help) => abort!(self.at, "{}", self.message; help = "{}", help),
+            None => abort!(self.at, "{}", self.message),
+        }
+    }
+
+    /// The error as a [`syn::Error`], its help after the message, as `proc_macro_error` writes it
+    /// on stable.
+    pub(crate) fn into_syn(self) -> Error {
+        let message = match &self.help {
+            Some(help) => format!("{}\n\n  = help: {}\n", self.message, help),
+            None => self.message,
+        };
+        let ends: TokenStream = [self.at.first, self.at.last]
+            .into_iter()
+            .map(|span| proc_macro2::TokenTree::Ident(Ident::new("x", span)))
+            .collect();
+        Error::new_spanned(ends, message)
+    }
+}
 
 /// Apply `#[decycle(full_resolve)]` to `module`. `decycle` is the path to the decycle crate.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
@@ -58,17 +127,27 @@ struct LocalTrait {
 }
 
 impl LocalTrait {
-    fn working(&self) -> WorkingTrait {
-        WorkingTrait {
+    /// The trait, its rules read. An error at the first rule that cannot be read.
+    fn working(&self) -> std::result::Result<AnnouncedTrait, Failure> {
+        let mut rules = Vec::new();
+        for args in &self.rules {
+            rules.extend(rules::parse_rules(args.clone(), &self.generics)?);
+        }
+        Ok(AnnouncedTrait {
             local: self.ident.clone(),
             original: self.ident.clone(),
-            rules: self
-                .rules
-                .iter()
-                .flat_map(|args| rules::parse_rules(args.clone(), &self.generics))
-                .collect(),
-        }
+            rules,
+        })
     }
+}
+
+/// The traits `traits`, their rules read. Aborts at the first rule that cannot be read.
+fn working_traits(traits: &[LocalTrait]) -> Vec<AnnouncedTrait> {
+    traits
+        .iter()
+        .map(LocalTrait::working)
+        .collect::<std::result::Result<_, _>>()
+        .unwrap_or_else(|failure| failure.abort())
 }
 
 /// What the module passes to `__full_resolve` (the REST of the announce chain): its `#[decycle]`
@@ -698,9 +777,9 @@ fn process(
         ));
     }
     // Read the rules here, so that an error in them is reported once, by this expansion.
-    let working_traits: Vec<WorkingTrait> = local_traits.iter().map(LocalTrait::working).collect();
+    let working_traits = working_traits(&local_traits);
     let solved = if uses.is_empty() {
-        solve::solve(&working_traits, &[], &impls, &sized)
+        solve::solve(&working_traits, &[], &impls, &sized).unwrap_or_else(|failure| failure.abort())
     } else {
         let mut sized: Vec<&String> = sized.iter().collect();
         sized.sort();
@@ -748,80 +827,9 @@ pub fn callback(input: TokenStream) -> TokenStream {
         .collect();
     let quieted = state.impls.iter().map(|im| quiet(im, &names));
     proc_macro_error::set_dummy(quote!(#(#quieted)*));
-    let mut traits: Vec<WorkingTrait> = state.traits.iter().map(LocalTrait::working).collect();
-    // The traits that a `#[decycle] use` brought in, by their index in `traits`: their rules are
-    // written where the trait is defined.
-    let mut fetched = Vec::new();
-    let mut types = Vec::new();
-    for entry in input.entries_in_order() {
-        let at = syn::spanned::Spanned::span(&entry.key);
-        let Some(local) = entry.key.path().segments.last().map(|s| s.ident.clone()) else {
-            abort!(at, "decycle: empty path in `#[decycle] use`")
-        };
-        match entry.item() {
-            Ok(Item::Trait(item_trait)) => {
-                let rules = entry
-                    .meta
-                    .iter()
-                    .filter(|meta| rules::is_rules_meta(&meta.path))
-                    .flat_map(|meta| {
-                        rules::parse_rules(meta.args.clone().unwrap_or_default(), &item_trait.generics)
-                    })
-                    .collect();
-                fetched.push((at, traits.len()));
-                traits.push(WorkingTrait {
-                    local,
-                    original: item_trait.ident,
-                    rules,
-                });
-            }
-            Ok(Item::Struct(_) | Item::Enum(_) | Item::Union(_)) => {
-                let Some(meta) = entry
-                    .meta
-                    .iter()
-                    .find(|meta| rules::ends_with(&meta.path, "impls"))
-                else {
-                    abort!(
-                        at,
-                        "decycle: `{}` is announced without its impls", local;
-                        help = "announce the type in a `#[decycle(full_resolve)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`"
-                    )
-                };
-                let impls =
-                    announced::parse_impls_meta(meta.args.clone().unwrap_or_default(), at, &local);
-                types.push((at, AnnouncedType { local, impls }));
-            }
-            _ => abort!(
-                at,
-                "decycle: `#[decycle] use` in a `#[decycle(full_resolve)]` module brings in a trait, or a struct, enum or union announced by such a module, and `{}` is neither",
-                local
-            ),
-        }
-    }
-    let types: Vec<AnnouncedType> = {
-        let no_types = HashSet::new();
-        let solver = solve::Solver::new(&traits, &[], &[], &no_types);
-        for &(at, ix) in &fetched {
-            announced::check_relative_rules(
-                &traits[ix].local,
-                &traits[ix].rules,
-                |path| solver.trait_of(path, false).is_some(),
-                at,
-            );
-        }
-        types
-            .into_iter()
-            .map(|(at, ty)| {
-                announced::check_relative(
-                    &ty.local,
-                    &ty.impls,
-                    |path| solver.trait_of(path, false).is_some(),
-                    at,
-                );
-                ty
-            })
-            .collect()
-    };
+    let own = working_traits(&state.traits);
+    let announced = crate::analysis::read_input(&input, own).unwrap_or_else(|f| f.abort());
     let sized = state.sized.iter().map(|i| i.to_string()).collect();
-    solve::solve(&traits, &types, &state.impls, &sized)
+    solve::solve(&announced.traits, &announced.types, &state.impls, &sized)
+        .unwrap_or_else(|failure| failure.abort())
 }

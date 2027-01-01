@@ -20,7 +20,6 @@
 use std::collections::HashSet;
 
 use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
-use proc_macro_error::abort;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
@@ -30,6 +29,7 @@ use syn::{
 };
 
 use super::solve::{maybe_sized_types, sized_pred, split_predicates, TraitPred};
+use super::Failure;
 use crate::unify::Params;
 
 /// Whether a `META` element of an announced trait holds its rules: `decycle::rules(..)`. The path
@@ -44,9 +44,12 @@ pub(crate) fn ends_with(path: &Path, last: &str) -> bool {
     n >= 2 && path.segments[n - 2].ident == "decycle" && path.segments[n - 1].ident == last
 }
 
-/// One rule of a trait, ready to match: the pattern and the predicates, with the metavariables
-/// and the parameters of the trait as variables.
-pub(crate) struct Rule {
+/// One rule of a trait, `(<pattern>) => { <predicates> }`, ready to match: the pattern and the
+/// predicates, with the metavariables and the parameters of the trait as variables.
+///
+/// [`Rule::parse`] reads the rules of a trait from the arguments of its `decycle::rules(..)`.
+#[derive(Clone)]
+pub struct Rule {
     /// The variables: the metavariables of the pattern and the generic parameters of the trait.
     pub(crate) params: Params,
     /// The pattern, with each metavariable spelled as an ident of its own.
@@ -90,33 +93,65 @@ impl Parse for RawRules {
     }
 }
 
-/// The rules in the arguments of `decycle::rules(..)`, for a trait with generics `generics`.
-/// Aborts at the part that cannot be read.
-pub(crate) fn parse_rules(args: TokenStream, generics: &Generics) -> Vec<Rule> {
-    let RawRules(raw) = RawRules::parse
-        .parse2(args)
-        .unwrap_or_else(|e| abort!(e.span(), "decycle: invalid `decycle::rules`: {}", e));
+impl Rule {
+    /// The rules in `args`, the arguments of `decycle::rules(..)`:
+    /// `(<pattern>) => { <predicates> }, ...`, for a trait with the generics `trait_generics`,
+    /// whose parameters the predicates may name. An error at the first part that cannot be read.
+    pub fn parse(args: TokenStream, trait_generics: &Generics) -> syn::Result<Vec<Rule>> {
+        parse_rules(args, trait_generics).map_err(Failure::into_syn)
+    }
+}
+
+impl std::fmt::Debug for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let preds: Vec<String> = self
+            .preds
+            .iter()
+            .map(|pred| crate::written::written(&pred.to_predicate()))
+            .chain(self.sides.iter().map(crate::written::written))
+            .collect();
+        f.debug_struct("Rule")
+            .field("pattern", &crate::written::written(&self.pattern))
+            .field("predicates", &preds)
+            .finish()
+    }
+}
+
+/// The rules in the arguments of `decycle::rules(..)`, for a trait with generics `generics`. An
+/// error at the part that cannot be read.
+pub(crate) fn parse_rules(args: TokenStream, generics: &Generics) -> Result<Vec<Rule>, Failure> {
+    let RawRules(raw) = RawRules::parse.parse2(args).map_err(|e| {
+        Failure::new(
+            e.span(),
+            format!("decycle: invalid `decycle::rules`: {}", e),
+        )
+    })?;
     raw.into_iter()
         .map(|(pattern, preds)| rule(pattern, preds, generics))
         .collect()
 }
 
-fn rule(pattern: TokenStream, preds: TokenStream, generics: &Generics) -> Rule {
+fn rule(pattern: TokenStream, preds: TokenStream, generics: &Generics) -> Result<Rule, Failure> {
     let mut vars = Vec::new();
-    let pattern_tokens = replace_metavariables(pattern.clone(), &mut vars, true);
-    let preds_tokens = replace_metavariables(preds, &mut vars, false);
-    reject_self(&pattern_tokens);
-    reject_self(&preds_tokens);
-    let pattern_ty: Type = syn::parse2(pattern_tokens).unwrap_or_else(|e| {
-        abort!(
-            pattern,
-            "decycle: the pattern of a rule must be a type: {}", e;
-            help = "write the type with metavariables, as `Vec<$t:ty>` or `($a:ty, $b:ty)`"
+    let pattern_tokens = replace_metavariables(pattern.clone(), &mut vars, true)?;
+    let preds_tokens = replace_metavariables(preds, &mut vars, false)?;
+    reject_self(&pattern_tokens)?;
+    reject_self(&preds_tokens)?;
+    let pattern_ty: Type = syn::parse2(pattern_tokens).map_err(|e| {
+        Failure::spanned(
+            &pattern,
+            format!("decycle: the pattern of a rule must be a type: {}", e),
         )
-    });
+        .help("write the type with metavariables, as `Vec<$t:ty>` or `($a:ty, $b:ty)`")
+    })?;
     let preds: Punctuated<WherePredicate, Token![,]> = Punctuated::parse_terminated
         .parse2(preds_tokens)
-        .unwrap_or_else(|e| abort!(e.span(), "decycle: invalid predicates of a rule: {}", e));
+        .map_err(|e| {
+            Failure::new(
+                e.span(),
+                format!("decycle: invalid predicates of a rule: {}", e),
+            )
+        })?;
     let mut params = Params {
         names: HashSet::new(),
         consts: HashSet::new(),
@@ -173,29 +208,30 @@ fn rule(pattern: TokenStream, preds: TokenStream, generics: &Generics) -> Rule {
             preds.push(sized_pred(ident_type(&name)));
         }
     }
-    Rule {
+    Ok(Rule {
         params,
         pattern: pattern_ty,
         trait_args,
         preds,
         sides,
-    }
+    })
 }
 
-/// Abort at a `Self` in `tokens`. A rule is read in the impls of other types, where `Self` is
+/// An error at a `Self` in `tokens`. A rule is read in the impls of other types, where `Self` is
 /// that impl's own type, not the type of the pattern.
-fn reject_self(tokens: &TokenStream) {
+fn reject_self(tokens: &TokenStream) -> Result<(), Failure> {
     for tt in tokens.clone() {
         match tt {
-            TokenTree::Ident(ident) if ident == "Self" => abort!(
-                ident,
-                "decycle: a rule cannot name `Self`";
-                help = "name the type by the pattern and its metavariables, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`"
-            ),
-            TokenTree::Group(group) => reject_self(&group.stream()),
+            TokenTree::Ident(ident) if ident == "Self" => {
+                return Err(Failure::new(ident.span(), "decycle: a rule cannot name `Self`").help(
+                    "name the type by the pattern and its metavariables, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`",
+                ))
+            }
+            TokenTree::Group(group) => reject_self(&group.stream())?,
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// The type `ident`.
@@ -235,7 +271,7 @@ fn replace_metavariables(
     tokens: TokenStream,
     vars: &mut Vec<(Ident, Kind)>,
     in_pattern: bool,
-) -> TokenStream {
+) -> Result<TokenStream, Failure> {
     let mut out = Vec::new();
     let mut iter = tokens.into_iter().peekable();
     while let Some(tt) = iter.next() {
@@ -243,28 +279,42 @@ fn replace_metavariables(
             TokenTree::Punct(p) if p.as_char() == '$' => {
                 let name = match iter.next() {
                     Some(TokenTree::Ident(name)) => name,
-                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => abort!(
-                        g,
-                        "decycle: repetitions are not supported in a rule";
-                        help = "write one rule for each shape, as `($a:ty, $b:ty)` and `($a:ty, $b:ty, $c:ty)`"
-                    ),
-                    _ => abort!(p, "decycle: expected the name of a metavariable after `$`"),
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                        return Err(Failure::spanned(
+                            &g,
+                            "decycle: repetitions are not supported in a rule",
+                        )
+                        .help("write one rule for each shape, as `($a:ty, $b:ty)` and `($a:ty, $b:ty, $c:ty)`"))
+                    }
+                    _ => {
+                        return Err(Failure::new(
+                            p.span(),
+                            "decycle: expected the name of a metavariable after `$`",
+                        ))
+                    }
                 };
                 let kind = if in_pattern {
-                    let kind = fragment(&mut iter).unwrap_or(Kind::Type);
+                    let kind = fragment(&mut iter)?.unwrap_or(Kind::Type);
                     if vars.iter().any(|(n, _)| *n == name) {
-                        abort!(name, "decycle: `${}` is bound twice in the pattern", name);
+                        return Err(Failure::new(
+                            name.span(),
+                            format!("decycle: `${}` is bound twice in the pattern", name),
+                        ));
                     }
                     vars.push((name.clone(), kind));
                     kind
                 } else {
                     match vars.iter().find(|(n, _)| *n == name) {
                         Some((_, kind)) => *kind,
-                        None => abort!(
-                            name,
-                            "decycle: `${}` is not bound by the pattern of the rule",
-                            name
-                        ),
+                        None => {
+                            return Err(Failure::new(
+                                name.span(),
+                                format!(
+                                    "decycle: `${}` is not bound by the pattern of the rule",
+                                    name
+                                ),
+                            ))
+                        }
                     }
                 };
                 match kind {
@@ -275,7 +325,7 @@ fn replace_metavariables(
             TokenTree::Group(g) => {
                 let mut group = Group::new(
                     g.delimiter(),
-                    replace_metavariables(g.stream(), vars, in_pattern),
+                    replace_metavariables(g.stream(), vars, in_pattern)?,
                 );
                 group.set_span(g.span());
                 out.push(TokenTree::Group(group));
@@ -283,31 +333,40 @@ fn replace_metavariables(
             other => out.push(other),
         }
     }
-    out.into_iter().collect()
+    Ok(out.into_iter().collect())
 }
 
 /// The fragment specifier after a metavariable of a pattern (`:ty`), if there is one.
-fn fragment(iter: &mut std::iter::Peekable<proc_macro2::token_stream::IntoIter>) -> Option<Kind> {
+fn fragment(
+    iter: &mut std::iter::Peekable<proc_macro2::token_stream::IntoIter>,
+) -> Result<Option<Kind>, Failure> {
     match iter.peek() {
         Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Alone => {}
-        _ => return None,
+        _ => return Ok(None),
     }
     let colon = iter.next();
     let spec = match iter.next() {
         Some(TokenTree::Ident(spec)) => spec,
-        _ => abort!(
-            colon.map_or_else(Span::call_site, |c| c.span()),
-            "decycle: expected a fragment specifier after `:`"
-        ),
+        _ => {
+            return Err(Failure::new(
+                colon.map_or_else(Span::call_site, |c| c.span()),
+                "decycle: expected a fragment specifier after `:`",
+            ))
+        }
     };
-    Some(match spec.to_string().as_str() {
+    Ok(Some(match spec.to_string().as_str() {
         "ty" => Kind::Type,
         "lifetime" => Kind::Lifetime,
         "expr" => Kind::Const,
-        other => abort!(
-            spec,
-            "decycle: `:{}` is not supported in the pattern of a rule", other;
-            help = "use `$x:ty` for a type, `$x:lifetime` for a lifetime, or `$x:expr` for a const value"
-        ),
-    })
+        other => return Err(Failure::new(
+            spec.span(),
+            format!(
+                "decycle: `:{}` is not supported in the pattern of a rule",
+                other
+            ),
+        )
+        .help(
+            "use `$x:ty` for a type, `$x:lifetime` for a lifetime, or `$x:expr` for a const value",
+        )),
+    }))
 }

@@ -37,6 +37,12 @@
 //! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
 //! graph, and solve the cycle it describes, not the one the module's spelling describes.
 //!
+//! [`Announced`] is what a `#[decycle(full_resolve)]` module reads from the announcements of the
+//! items it uses: the traits it works on, with their rules ([`AnnouncedTrait`], [`Rule`]), and the
+//! announced types, with their impls ([`AnnouncedType`]). [`fetch_announced`] starts the announce
+//! chain that fetches them for a macro of your own, and [`read_announced`] reads them where the
+//! chain ends. It can also be built by hand.
+//!
 //! ```text
 //! mod ast {
 //!     #[decycle] use crate::p::Tr;
@@ -61,9 +67,14 @@
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
 //! find the cycle members for its growth check. That one is internal.
 
+mod announced;
 mod items;
 mod rebuild;
 
+pub(crate) use announced::read_input;
+pub use announced::{
+    fetch_announced, read_announced, Announced, AnnouncedTrait, AnnouncedType, Rule,
+};
 pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
 pub(crate) use rebuild::rebuild;
 /// The graph crate [`Graph`] is built with, to read it.

@@ -472,3 +472,52 @@ fn a_cfg_inside_cfg_attr_is_a_condition() {
     assert!(rest.is_none());
     assert!(super::cfg_condition(&parse_quote!(cfg_attr(unix, allow(dead_code)))).is_none());
 }
+
+/// A bound under `for<..>` is followed, its lifetimes fixed names. A predicate of the impl it
+/// reaches that names one of them takes the `for<..>`; one that does not, does not. Carried into
+/// `Sub`'s impl, which declares `'r`, the `for<'r>` is renamed: it would shadow it (`E0496`). There
+/// it states `&'r u8: Clone` already, which is dropped: rustc finds the two ambiguous (`E0283`).
+#[test]
+fn a_bound_under_for_is_followed() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<A> { fn f(&self); }
+            pub struct List; pub struct Sub<'r>(&'r u8);
+            impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A> { fn f(&self) {} }
+            impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A>, &'r u8: Clone { fn f(&self) {} }
+        }
+    });
+    assert_eq!(
+        where_of(&out, "impl<A> Tr<A> for List"),
+        "wherefor<'r>&'ru8:Clone"
+    );
+    assert_eq!(
+        where_of(&out, "impl<'r, A> Tr<A> for Sub<'r>"),
+        "wherefor<'r1>&'r1u8:Clone"
+    );
+}
+
+/// `B: for<'r> Tr<&'r u8>` is `for<'r> B: Tr<&'r u8>`, on a cycle with `for<'r> A: Tr<&'r u8>`.
+/// `B`'s own bound `A: Tr<&'y u8>` leads to that cycle, but is not on it: it stays. A bound under
+/// two `for<..>` is left as written.
+#[test]
+fn a_for_on_the_bound_is_the_predicates() {
+    let out = expand(parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<A> { fn f(&self); }
+            pub struct A; pub struct B; pub struct C;
+            impl<'x> Tr<&'x u8> for A where B: for<'r> Tr<&'r u8> { fn f(&self) {} }
+            impl<'y> Tr<&'y u8> for B where A: Tr<&'y u8> { fn f(&self) {} }
+            impl Tr<&'static u8> for C where for<'r> B: for<'s> Tr<&'r u8> { fn f(&self) {} }
+        }
+    });
+    assert_eq!(where_of(&out, "impl<'x> Tr<&'x u8> for A"), "");
+    assert_eq!(
+        where_of(&out, "impl<'y> Tr<&'y u8> for B"),
+        "whereA:Tr<&'yu8>"
+    );
+    assert_eq!(
+        where_of(&out, "impl Tr<&'static u8> for C"),
+        "wherefor<'r>B:for<'s>Tr<&'ru8>"
+    );
+}

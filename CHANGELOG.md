@@ -195,6 +195,13 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `support_infinite_cycle`, nor written on a trait.
   - New hidden macro `decycle::__full_resolve`: the end of the announce chain that fetches what the
     `#[decycle] use` items of such a module name.
+  - A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is
+    followed like any other, its lifetimes read as fixed names, so a cycle through one is broken
+    (`impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A>` with
+    `impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A>`). A bound the cycle needs that names one of
+    them keeps the `for<..>`, renamed in an impl with a lifetime of that name, and a bound that it
+    states already is dropped (rustc finds the two ambiguous). A bound under two `for<..>` is left
+    as written.
 - The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.
 
 ### Fixed

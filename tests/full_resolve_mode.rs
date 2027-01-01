@@ -1506,3 +1506,47 @@ fn elided_lifetime_named() {
     assert_eq!((&foo).look(), 4);
     assert_eq!(Wrap(&foo).look(), 5);
 }
+
+// ----- bounds under for<..> ----------------------------------------------------------------------
+
+/// `List` needs `Sub<'r>` for every `'r`, and `Sub<'r>` needs `List`: a cycle through a bound under
+/// `for<'r>`, which rustc alone cannot prove (`E0275`).
+#[decycle::decycle(full_resolve)]
+mod hrtb {
+    #[decycle]
+    pub trait Tr<A> {
+        fn depth(&self) -> usize;
+    }
+
+    pub struct List(pub Option<Box<Sub<'static>>>);
+    pub struct Sub<'r>(pub &'r List);
+
+    impl<A> Tr<A> for List
+    where
+        for<'r> Sub<'r>: Tr<A>,
+    {
+        fn depth(&self) -> usize {
+            self.0
+                .as_ref()
+                .map_or(0, |s| 1 + <Sub<'_> as Tr<A>>::depth(s))
+        }
+    }
+
+    impl<'r, A> Tr<A> for Sub<'r>
+    where
+        List: Tr<A>,
+    {
+        fn depth(&self) -> usize {
+            1 + <List as Tr<A>>::depth(self.0)
+        }
+    }
+}
+
+#[test]
+fn a_cycle_through_a_bound_under_for() {
+    use hrtb::{List, Sub, Tr};
+    static EMPTY: List = List(None);
+    let list = List(Some(Box::new(Sub(&EMPTY))));
+    assert_eq!(<List as Tr<u8>>::depth(&list), 2);
+    assert_eq!(<Sub<'_> as Tr<()>>::depth(&Sub(&list)), 3);
+}

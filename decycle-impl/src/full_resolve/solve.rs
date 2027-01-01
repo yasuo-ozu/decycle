@@ -7,7 +7,16 @@
 //! parameters replaced as the match gives them, are the bound's own edges. A type parameter of an
 //! impl that is not `?Sized`, and a type metavariable of a rule without `$t: ?Sized`, has the
 //! implicit premise `T: Sized`, which is one of these edges too. A bound that nothing matches is a
-//! leaf. So is a bound on another trait, on an associated type, or under `for<..>`.
+//! leaf. So is a bound on another trait, on an associated type, or under two `for<..>` (on the
+//! predicate and on the bound, `E0316` in rustc).
+//!
+//! A bound under one `for<..>` (`for<'r> Sub<'r>: Tr`, or `Leaf: for<'r> Tr<&'r u8>`) is followed
+//! like any other. The lifetimes it binds are fixed names: `for<'r> Sub<'r>` matches
+//! `impl<'a> Tr for Sub<'a>`, but not `impl Tr for Sub<'static>`. A predicate of what matches it
+//! that names one of them is under that `for<..>` too, with the lifetimes it names
+//! (`for<'r> &'r u8: Clone`), and one without them is not (`List: Tr`). A predicate that has a
+//! `for<..>` of its own besides, and a lifetime bound that names one of them, cannot be written so:
+//! they are left to rustc.
 //!
 //! The bounds on a cycle of this graph are what rustc cannot prove (`E0275`). Each of them, where
 //! the impl writes it, is replaced by the bounds that the cycle depends on outside itself: the
@@ -532,9 +541,14 @@ impl<'a> Solver<'a> {
 
     /// `pred` as an obligation, its trait named as the module names it. `own` is as for
     /// [`trait_written`](Self::trait_written).
+    /// A `for<..>` written on the bound alone is taken as the predicate's:
+    /// `Leaf: for<'r> Tr<&'r u8>` is `for<'r> Leaf: Tr<&'r u8>`, one obligation.
     fn obligation(&self, pred: &TraitPred, own: Option<usize>) -> Obligation {
         let working = self.trait_written(&pred.path, own);
         let mut pred = pred.clone();
+        if pred.binder.is_none() {
+            pred.binder = pred.bound_binder.take();
+        }
         if let Some(ix) = working {
             let mut path = crate::ident_to_path(&self.traits[ix].local);
             path.segments[0].arguments = last_args(&pred.path);
@@ -558,12 +572,11 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// Whether `ob` is followed: a bound on a trait of the module, not under `for<..>`, without an
-    /// associated-type constraint (`Tr<Out = X>`, which a rewrite could not keep), and not on an
-    /// associated type.
+    /// Whether `ob` is followed: a bound on a trait of the module, under one `for<..>` at most,
+    /// without an associated-type constraint (`Tr<Out = X>`, which a rewrite could not keep), and
+    /// not on an associated type.
     fn followed(&self, ob: &Obligation, receiver: &Params) -> bool {
         ob.working.is_some()
-            && ob.pred.binder.is_none()
             && ob.pred.bound_binder.is_none()
             && !has_assoc_constraint(&ob.pred.path)
             && !is_projection(&ob.pred.ty, receiver)
@@ -663,6 +676,9 @@ impl<'a> Solver<'a> {
             return None;
         }
         let subst = matcher.subst;
+        // The lifetimes that the `for<..>` of `ob` binds: fixed names, which the match may have put
+        // in the predicates.
+        let bound_names = binder_names(ob.pred.binder.as_ref());
         let mut children = Vec::new();
         let mut complete = true;
         for original in preds {
@@ -689,6 +705,37 @@ impl<'a> Solver<'a> {
                 }
                 return None;
             }
+            // A `for<..>` of the predicate's own must not bind a name that the receiver or `ob`'s
+            // `for<..>` has: it would shadow it.
+            let taken: HashSet<String> = receiver
+                .lifetimes
+                .iter()
+                .chain(&bound_names)
+                .cloned()
+                .collect();
+            rename_apart(&mut pred, &taken);
+            if pred.binder.is_none() {
+                pred.binder = pred.bound_binder.take();
+            }
+            let names = lifetime_names(&pred.to_predicate());
+            let named: Vec<&str> = bound_names
+                .iter()
+                .filter(|name| names.contains(*name))
+                .map(String::as_str)
+                .collect();
+            if let (false, Some(binder)) = (named.is_empty(), &ob.pred.binder) {
+                if pred.bound_binder.is_some() {
+                    // Under two `for<..>` already: left to rustc.
+                    complete = false;
+                    continue;
+                }
+                // Under `ob`'s `for<..>`, with its own lifetimes after those.
+                let mut under = binder_of(binder, &named);
+                if let Some(own) = pred.binder.take() {
+                    under.lifetimes.extend(own.lifetimes);
+                }
+                pred.binder = Some(under);
+            }
             children.push(self.obligation(&pred, own));
         }
         let mut out_sides = Vec::new();
@@ -697,9 +744,16 @@ impl<'a> Solver<'a> {
             replace_self.visit_where_predicate_mut(&mut side);
             let mut apply = Apply::new(&subst, params, receiver, Reading::Premises);
             apply.visit_where_predicate_mut(&mut side);
-            if !apply.failed && !mentions_self(&side) {
-                out_sides.push(side);
+            if apply.failed || mentions_self(&side) {
+                continue;
             }
+            // A lifetime bound has no `for<..>` to put a name of `ob`'s under.
+            let names = lifetime_names(&side);
+            if bound_names.iter().any(|n| names.contains(n)) {
+                complete = false;
+                continue;
+            }
+            out_sides.push(side);
         }
         Some(Proof {
             children,
@@ -901,6 +955,7 @@ impl<'a> Solver<'a> {
             out.generics.make_where_clause().predicates.extend(sides);
         }
         dedup(&mut out.generics);
+        drop_instances(&mut out.generics);
         // A bound that names an elided lifetime of the header needs it named. The impl is the same
         // (`impl<'a> Tr for &'a Foo` is `impl Tr for &Foo`), which clippy points out.
         if key(&out.generics.where_clause).contains(super::ELIDED) {
@@ -924,6 +979,100 @@ fn respell(self_ty: &Type, path: &Path) -> Option<Type> {
     let mut path = path.clone();
     path.segments.last_mut()?.arguments = own.segments.last()?.arguments.clone();
     Some(Type::Path(TypePath { qself: None, path }))
+}
+
+/// The names of the lifetimes that `binder` binds (`'r`).
+fn binder_names(binder: Option<&BoundLifetimes>) -> Vec<String> {
+    binder
+        .into_iter()
+        .flat_map(|b| &b.lifetimes)
+        .filter_map(|param| match param {
+            GenericParam::Lifetime(l) => Some(l.lifetime.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `binder` with only the lifetimes named `names`.
+fn binder_of(binder: &BoundLifetimes, names: &[&str]) -> BoundLifetimes {
+    let mut binder = binder.clone();
+    binder.lifetimes = std::mem::take(&mut binder.lifetimes)
+        .into_iter()
+        .filter(|param| {
+            matches!(param, GenericParam::Lifetime(l) if names.contains(&l.lifetime.to_string().as_str()))
+        })
+        .collect();
+    binder
+}
+
+/// `pred` with each lifetime that a `for<..>` of its own binds renamed where `taken` has its name:
+/// `'r` is `'r1` (or `'r2`, ..), a name that neither `taken` nor `pred` has. The `for<..>` of the
+/// predicate binds its names in all of it, and the one of the bound in the trait only.
+fn rename_apart(pred: &mut TraitPred, taken: &HashSet<String>) {
+    struct Rename(HashMap<String, syn::Lifetime>);
+    impl VisitMut for Rename {
+        fn visit_lifetime_mut(&mut self, lt: &mut syn::Lifetime) {
+            if let Some(new) = self.0.get(&lt.to_string()) {
+                *lt = syn::Lifetime::new(&new.to_string(), lt.span());
+            }
+        }
+    }
+    let mut used = lifetime_names(&pred.to_predicate());
+    used.extend(taken.iter().cloned());
+    let mut fresh = |binder: &BoundLifetimes| {
+        let mut renames = HashMap::new();
+        for name in binder_names(Some(binder)) {
+            if taken.contains(&name) {
+                let new = (1..)
+                    .map(|k| format!("{}{}", name, k))
+                    .find(|new| !used.contains(new))
+                    .expect("a free name");
+                used.insert(new.clone());
+                renames.insert(
+                    name,
+                    syn::Lifetime::new(&new, proc_macro2::Span::call_site()),
+                );
+            }
+        }
+        Rename(renames)
+    };
+    if let Some(binder) = &pred.binder {
+        let mut rename = fresh(binder);
+        if !rename.0.is_empty() {
+            rename.visit_bound_lifetimes_mut(pred.binder.as_mut().expect("checked above"));
+            rename.visit_type_mut(&mut pred.ty);
+            rename.visit_path_mut(&mut pred.path);
+        }
+    }
+    if let Some(binder) = &pred.bound_binder {
+        let mut rename = fresh(binder);
+        if !rename.0.is_empty() {
+            rename.visit_bound_lifetimes_mut(pred.bound_binder.as_mut().expect("checked above"));
+            rename.visit_path_mut(&mut pred.path);
+        }
+    }
+}
+
+/// The names of the lifetimes that `tokens` name, where they bind them too (`'r`).
+fn lifetime_names(tokens: &impl ToTokens) -> HashSet<String> {
+    fn walk(tokens: TokenStream, out: &mut HashSet<String>) {
+        let mut iter = tokens.into_iter().peekable();
+        while let Some(tt) = iter.next() {
+            match tt {
+                TokenTree::Punct(p) if p.as_char() == '\'' => {
+                    if let Some(TokenTree::Ident(ident)) = iter.peek() {
+                        out.insert(format!("'{}", ident));
+                        iter.next();
+                    }
+                }
+                TokenTree::Group(group) => walk(group.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk(tokens.to_token_stream(), &mut out);
+    out
 }
 
 /// Whether `tokens` name `Self` (as in `Self::E`, which is left once `Self` the type is replaced).
@@ -1138,6 +1287,100 @@ fn dedup(generics: &mut Generics) {
         if wc.predicates.is_empty() {
             generics.where_clause = None;
         }
+    }
+}
+
+/// Drop each trait bound of `generics` that a bound under `for<..>` in its `where` clause states
+/// already: `&'r u8: Show` beside `for<'x> &'x u8: Show`, or a second `for<'y> &'y u8: Show`. rustc
+/// finds the two ambiguous (`E0283`). A cycle's bound carried into an impl that writes an instance
+/// of it gives such a pair.
+pub(crate) fn drop_instances(generics: &mut Generics) {
+    let Some(wc) = &generics.where_clause else {
+        return;
+    };
+    // The bounds under a `for<..>` of the predicate, in order.
+    let general: Vec<TraitPred> = split_predicates(wc.predicates.iter())
+        .0
+        .into_iter()
+        .filter(|pred| pred.binder.is_some() && pred.bound_binder.is_none())
+        .collect();
+    if general.is_empty() {
+        return;
+    }
+    let receiver = Params::of_params(&generics.params);
+    // Whether one of the first `upto` of `general` states `ty: path`.
+    let stated = |ty: &Type, path: &Path, upto: usize| {
+        general[..upto].iter().any(|g| {
+            let vars = Params::of_params(
+                g.binder
+                    .iter()
+                    .flat_map(|b| &b.lifetimes)
+                    .filter(|p| matches!(p, GenericParam::Lifetime(_))),
+            );
+            let mut matcher = Matcher::new(&vars, &receiver, Reading::Premises);
+            let as_type = |path: &Path| {
+                Type::Path(TypePath {
+                    qself: None,
+                    path: path.clone(),
+                })
+            };
+            matcher.ty(&g.ty, ty) && matcher.ty(&as_type(&g.path), &as_type(path))
+        })
+    };
+    let mut seen = 0;
+    for param in generics.params.iter_mut() {
+        if let GenericParam::Type(tp) = param {
+            let ty = ident_type(&tp.ident);
+            tp.bounds = std::mem::take(&mut tp.bounds)
+                .into_iter()
+                .filter(|bound| match bound {
+                    TypeParamBound::Trait(tb)
+                        if tb.lifetimes.is_none()
+                            && matches!(tb.modifier, TraitBoundModifier::None) =>
+                    {
+                        !stated(&ty, &tb.path, general.len())
+                    }
+                    _ => true,
+                })
+                .collect();
+            if tp.bounds.is_empty() {
+                tp.colon_token = None;
+            }
+        }
+    }
+    let wc = generics.where_clause.as_mut().expect("checked above");
+    let mut preds = Punctuated::<WherePredicate, Token![,]>::new();
+    for pred in std::mem::take(&mut wc.predicates) {
+        let WherePredicate::Type(mut pt) = pred else {
+            preds.push(pred);
+            continue;
+        };
+        let under = pt.lifetimes.is_some();
+        pt.bounds = std::mem::take(&mut pt.bounds)
+            .into_iter()
+            .filter(|bound| match bound {
+                TypeParamBound::Trait(tb) if matches!(tb.modifier, TraitBoundModifier::None) => {
+                    if tb.lifetimes.is_some() {
+                        return true;
+                    }
+                    // One under `for<..>` is stated only by one before it.
+                    let upto = if under { seen } else { general.len() };
+                    let keep = !stated(&pt.bounded_ty, &tb.path, upto);
+                    if under {
+                        seen += 1;
+                    }
+                    keep
+                }
+                _ => true,
+            })
+            .collect();
+        if !pt.bounds.is_empty() {
+            preds.push(WherePredicate::Type(pt));
+        }
+    }
+    wc.predicates = preds;
+    if wc.predicates.is_empty() {
+        generics.where_clause = None;
     }
 }
 

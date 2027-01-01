@@ -711,9 +711,17 @@ parameters taken from the bound. This works across crates.
 ### What is left to rustc
 
 These bounds are kept as written: a bound on another trait, a bound that no impl, rule or announced
-type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), a bound under
-`for<'a>`, and a bound with an associated-type constraint (`Tr<Out = u8>`). rustc proves each of
-them. If one of them closes a cycle, rustc reports `E0275`.
+type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), a bound under two
+`for<..>` (on the predicate and on the bound), and a bound with an associated-type constraint
+(`Tr<Out = u8>`). rustc proves each of them. If one of them closes a cycle, rustc reports `E0275`.
+
+A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is followed
+like any other. The lifetimes it binds are fixed names: `for<'r> Sub<'r>` matches
+`impl<'a, A> Tr<A> for Sub<'a>`, but not `impl<A> Tr<A> for Sub<'static>`. A bound that the cycle
+needs and that names one of them keeps the `for<..>` (`for<'r> &'r u8: Show`), with the lifetime
+renamed in an impl that has one of that name (`for<'r1> &'r1 u8: Show` in
+`impl<'r> .. for Sub<'r>`). A bound that such a bound states already is dropped (`&'r u8: Show`
+beside `for<'r1> &'r1 u8: Show`): rustc finds the two ambiguous (`E0283`).
 
 A trait or type spelled by a path (`crate::m::Size`) is the opt-out, as in the other engines. An
 impl under `#[cfg(..)]` (also inside `#[cfg_attr(..)]`) takes part only where it exists. A bound

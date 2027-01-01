@@ -2,9 +2,7 @@
 //! nodes, edges and premises of the graph.
 
 use decycle::analysis::safegraph::graph::Graph as _;
-use decycle::analysis::{
-    analyze_items, peel_generic_args, Graph, NodeKind, ObligationNode, PathKey,
-};
+use decycle::analysis::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
 use quote::ToTokens;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -85,10 +83,7 @@ fn nodes(g: &Graph) -> Vec<String> {
         .0
         .iter()
         .map(|n| {
-            let kind = match n.kind {
-                NodeKind::Impl => "impl",
-                NodeKind::Bound => "bound",
-            };
+            let kind = if n.in_module { "impl" } else { "bound" };
             format!("{kind} {} : {}", tokens(&n.ty), tokens(&n.trait_path))
         })
         .collect()
@@ -480,7 +475,7 @@ fn a_bound_spelled_as_its_own_impls_header_is_a_self_loop() {
 
 /// A bound node that is left can have exactly an impl node's header: `Wrap<Stmt>: Tr` reaches
 /// `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it is kept, with the generics (none), self
-/// type and trait of that impl. Only `kind` tells the two nodes apart.
+/// type and trait of that impl. Only `in_module` tells the two nodes apart.
 #[test]
 fn a_bound_node_can_have_an_impl_nodes_header() {
     let m: syn::ItemMod = parse_quote! {
@@ -511,10 +506,7 @@ fn a_bound_node_can_have_an_impl_nodes_header() {
         )
     };
     assert_eq!(header(&all[3]), header(&all[0]));
-    assert_eq!(
-        (all[0].kind, all[3].kind),
-        (NodeKind::Impl, NodeKind::Bound)
-    );
+    assert_eq!((all[0].in_module, all[3].in_module), (true, false));
 }
 
 /// A bound on a wrapper is peeled into a chain of bound nodes, one per path type on the way down,
@@ -549,7 +541,7 @@ fn a_bound_is_peeled_into_a_chain() {
     );
     let (all, _) = decompose(&g);
     for bound in &all[3..6] {
-        assert_eq!(bound.kind, NodeKind::Bound);
+        assert!(!bound.in_module);
         assert_eq!(tokens(&bound.generics), "< S , A >");
         assert!(bound.generics.where_clause.is_none());
     }
@@ -875,7 +867,7 @@ fn an_impl_node_holds_its_impls_header() {
     };
     let g = graph(&m, &[parse_quote!(self::Parse)]);
     let node = &decompose(&g).0[0];
-    assert_eq!(node.kind, NodeKind::Impl);
+    assert!(node.in_module);
     assert_eq!(
         tokens(&node.generics),
         "< 'a , S : Clone , const N : usize >"

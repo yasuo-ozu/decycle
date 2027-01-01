@@ -6,7 +6,7 @@
 //! graph alone. It reads the impl headers, to find each node's impl, but never an impl's own where
 //! clause.
 
-use super::items::{node_header, Graph, NodeKind, ObligationNode, PathKey};
+use super::items::{node_header, Graph, ObligationNode, PathKey};
 use proc_macro2::{Ident, Span};
 use std::collections::{HashMap, HashSet};
 use syn::punctuated::Punctuated;
@@ -22,7 +22,7 @@ use template_quote::ToTokens;
 /// - the header's trait and self type are spelled bare: their last segment, arguments kept, and
 ///   each type in the arguments that names an impl node's type spelled bare too;
 /// - the where clause is replaced by the node's where clause (its premises), and one bound for
-///   each node the impl node has an edge to, of either kind. The bound is that node's
+///   each node the impl node has an edge to, impl node or bound node. The bound is that node's
 ///   `ty: trait_path` as written, with the trait spelled bare, and each type in it that names an
 ///   impl node's type spelled bare too. So a header and a bound toward it spell a node type alike,
 ///   wherever it is (`Wrap<Leaf>` in both, never `Wrap<crate::m::Leaf>` in one). Bounds are not
@@ -36,8 +36,8 @@ use template_quote::ToTokens;
 /// the impl in them (`T` in `impl<T> Tr for List<T>`) means nothing in another impl.
 ///
 /// An impl is an impl node's impl when its whole header (generic parameters, self type and trait)
-/// is the node's, token for token. Only impl nodes are matched, by `kind`: a bound node can have
-/// the same header. Other items are left as written.
+/// is the node's, token for token. Only impl nodes are matched, by `in_module`: a bound node can
+/// have the same header. Other items are left as written.
 ///
 /// An error if a node has an empty self type or trait, if two impl nodes have one whole header, if
 /// two impl node types or two impl node traits have the same last segment (they would be spelled
@@ -59,12 +59,7 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
             }
         }
     }
-    let impls = || {
-        nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.kind == NodeKind::Impl)
-    };
+    let impls = || nodes.iter().enumerate().filter(|(_, n)| n.in_module);
 
     let mut by_header: HashMap<String, usize> = HashMap::new();
     // Each impl node's type spelled bare: its last segment.

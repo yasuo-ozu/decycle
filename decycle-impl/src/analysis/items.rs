@@ -124,22 +124,45 @@ impl fmt::Debug for PathKey {
 /// One node of the graph [`analyze_items`] returns: an impl of a listed trait, or an obligation that
 /// a where bound of such an impl asks for.
 ///
-/// An [`Impl`](NodeKind::Impl) node is one impl. Its `generics`, `ty` and `trait_path` are the
-/// impl's header as written: `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. The where clause
-/// of its `generics` holds the impl's premises.
+/// An impl node (`in_module: true`) is one impl of the module. Its `generics`, `ty` and
+/// `trait_path` are the impl's header as written:
+/// `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. The where clause of its `generics` holds
+/// the impl's premises.
 ///
-/// A [`Bound`](NodeKind::Bound) node is one obligation, `ty: trait_path`: a whole bound as written
+/// A bound node (`in_module: false`) is one obligation, `ty: trait_path`: a whole bound as written
 /// (`Vec<Box<Stmt<S>>>: Parse<A>`), or a part peeled from one with the bound's trait
 /// (`Stmt<S>: Parse<A>`). Its `generics` are those of the impl the bound is on, so the names in it
 /// can be read. An obligation with the `ty` and `trait_path` of the one impl node it leads to, and
 /// no other edge, is no node: [`analyze_items`] trims it, and the edge goes to that impl node.
 ///
-/// A bound node that is left can still have exactly an impl node's header: the same generic
-/// parameters, `ty` and `trait_path`. So only `kind` says which nodes are impls. See [`NodeKind`].
+/// A bound node that is left can still have exactly an impl node's header. A bound node spelled as
+/// an impl node's type and trait is trimmed when it leads to that impl node alone, but one that
+/// also leads on, through a part peeled from it, is kept. Its generics are those of the impl the
+/// bound is on, so when those are the target impl's too (here both have none), its generic
+/// parameters, `ty` and `trait_path` are all the impl node's:
+///
+/// ```text
+/// impl Tr for Wrap<Stmt> {}
+/// impl Tr for Stmt {}
+/// impl Tr for Expr where Wrap<Stmt>: Tr {}
+///
+/// 0: impl   Wrap<Stmt>: Tr
+/// 1: impl   Stmt: Tr
+/// 2: impl   Expr: Tr
+/// 3: bound  Wrap<Stmt>: Tr   (reaches 0, and 1 through its part `Stmt: Tr`, so it is kept)
+/// edges: 2 -> 3, 3 -> 0, 3 -> 1
+/// ```
+///
+/// Nodes 0 and 3 are both `impl Tr for Wrap<Stmt>`. So only `in_module` says which nodes are
+/// impls. `process_module_with_graph` finds each impl node's impl by its header, so it takes the
+/// impl nodes by `in_module`: were node 3 taken as an impl, the impl `Wrap<Stmt>: Tr` would get
+/// node 3's edges as its where clause, or the two nodes would be two impl nodes with one header.
 #[derive(Clone)]
 pub struct ObligationNode {
-    /// Whether the node is an impl or a bound. The header alone does not tell: see [`NodeKind`].
-    pub kind: NodeKind,
+    /// `true` for an impl node: the node is an impl in the module. `false` for a bound node: an
+    /// obligation that a where bound of such an impl asks for. The header alone does not tell the
+    /// two apart (see above).
+    pub in_module: bool,
     /// The generic parameters, inline bounds kept: an impl node's own (`<S, A: Copy>`), or those of
     /// the impl that a bound node's bound is on.
     ///
@@ -158,43 +181,11 @@ pub struct ObligationNode {
     pub trait_path: Path,
 }
 
-/// What an [`ObligationNode`] stands for.
-///
-/// The header does not tell an impl node from a bound node. A bound node spelled as an impl node's
-/// type and trait is trimmed when it leads to that impl node alone. One that also leads on, through
-/// a part peeled from it, is kept. Its generics are those of the impl the bound is on, so when
-/// those are the target impl's too (here both have none), it has exactly the impl node's header:
-///
-/// ```text
-/// impl Tr for Wrap<Stmt> {}
-/// impl Tr for Stmt {}
-/// impl Tr for Expr where Wrap<Stmt>: Tr {}
-///
-/// 0: impl   Wrap<Stmt>: Tr
-/// 1: impl   Stmt: Tr
-/// 2: impl   Expr: Tr
-/// 3: bound  Wrap<Stmt>: Tr   (reaches 0, and 1 through its part `Stmt: Tr`, so it is kept)
-/// edges: 2 -> 3, 3 -> 0, 3 -> 1
-/// ```
-///
-/// Nodes 0 and 3 are both `impl Tr for Wrap<Stmt>`. `process_module_with_graph` finds each impl
-/// node's impl by its header, so it takes the impl nodes by `kind`: were node 3 taken as an impl,
-/// the impl `Wrap<Stmt>: Tr` would get node 3's edges as its where clause, or the two nodes would
-/// be two impl nodes with one header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum NodeKind {
-    /// An impl of a listed trait.
-    Impl,
-    /// An obligation that a where bound of an impl asks for: the whole bound, or a part peeled
-    /// from it.
-    Bound,
-}
-
 impl fmt::Debug for ObligationNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let where_clause = &self.generics.where_clause;
         f.debug_struct("ObligationNode")
-            .field("kind", &self.kind)
+            .field("in_module", &self.in_module)
             .field("generics", &self.generics.to_token_stream().to_string())
             .field("where_clause", &where_clause.to_token_stream().to_string())
             .field("ty", &self.ty.to_token_stream().to_string())
@@ -209,7 +200,7 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 
 /// The obligation graph of `items`, for the traits in `traits`, peeling bounded types with `peel`.
 ///
-/// Each impl of a listed trait for a path type is an [`Impl`](NodeKind::Impl) node, one per impl.
+/// Each impl of a listed trait for a path type is an impl node (`in_module: true`), one per impl.
 /// So two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>` for `A`) are two
 /// nodes, each with its own premises. A trait is listed when its path, as written in the impl,
 /// equals one of `traits` as a [`PathKey`]. An impl whose self type is not a path (`&T`,
@@ -217,7 +208,7 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// impl (`impl !Tr for A`) is no node either.
 ///
 /// Each where bound of an impl node that reaches an impl node becomes a chain of
-/// [`Bound`](NodeKind::Bound) nodes. `peel` decides which types a bound looks at. The candidates
+/// bound nodes (`in_module: false`). `peel` decides which types a bound looks at. The candidates
 /// of a bound are the path of its bounded type, then the paths `peel` returns for it, then the
 /// paths `peel` returns for each of those, and so on. [`peel_generic_args`] gives the path types
 /// inside the generic arguments, at any depth: `Vec<Box<Stmt<S>>>`, then `Box<Stmt<S>>`, then
@@ -411,7 +402,7 @@ pub fn analyze_items<'a>(
                     generics.make_where_clause().predicates.extend(premises);
                 }
                 ctx.insert_node(ObligationNode {
-                    kind: NodeKind::Impl,
+                    in_module: true,
                     generics,
                     ty: im.ty.as_ref().clone(),
                     trait_path: im.trait_path.as_ref().clone(),
@@ -425,7 +416,7 @@ pub fn analyze_items<'a>(
             .map(|((i, ty, trait_path), trimmed)| {
                 trimmed.is_none().then(|| {
                     ctx.insert_node(ObligationNode {
-                        kind: NodeKind::Bound,
+                        in_module: false,
                         generics: Generics {
                             where_clause: None,
                             ..impls[i].generics.clone()

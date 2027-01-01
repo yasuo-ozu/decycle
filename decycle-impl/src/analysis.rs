@@ -2,7 +2,8 @@
 //! an engine.
 //!
 //! [`analyze_items`] reads impls, a list of traits, and a `peel` closure, and returns a [`Graph`]
-//! of [`ObligationNode`]s. There are two kinds of node ([`NodeKind`]):
+//! of [`ObligationNode`]s. There are two kinds of node, told apart by
+//! [`in_module`](ObligationNode::in_module):
 //! - an impl node for each impl of a listed trait: its header, with the where predicates that are
 //!   not part of the cycle (its premises);
 //! - bound nodes for each where bound that reaches an impl node: the whole bound as written, and
@@ -17,8 +18,8 @@
 //! has: given the path of a type, it returns the paths of the types inside it to look at next.
 //! [`peel_generic_args`] gives the path types in the generic arguments.
 //!
-//! A bound node that is kept can have an impl node's whole header (see [`NodeKind`]), so the kind
-//! of a node, not its header, says whether it is an impl.
+//! A bound node that is kept can have an impl node's whole header (see [`ObligationNode`]), so
+//! `in_module`, not the header, says whether a node is an impl.
 //!
 //! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. No
 //! prefix is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled
@@ -54,7 +55,7 @@
 mod items;
 mod rebuild;
 
-pub use items::{analyze_items, peel_generic_args, Graph, NodeKind, ObligationNode, PathKey};
+pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
 pub(crate) use rebuild::rebuild;
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;

@@ -6,9 +6,7 @@
 //! to be unused), and the tests see the rewrite itself.
 
 use decycle::analysis::safegraph::graph::Graph as _;
-use decycle::analysis::{
-    analyze_items, peel_generic_args, Graph, NodeKind, ObligationNode, PathKey,
-};
+use decycle::analysis::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
 use quote::ToTokens;
 use std::collections::HashSet;
 use syn::{parse_quote, ItemMod, Path};
@@ -37,9 +35,13 @@ fn rewritten(module: ItemMod, listed: &[Path]) -> String {
     expanded(&module.clone(), module, listed)
 }
 
-fn node(kind: NodeKind, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
+/// `in_module` of an impl node and of a bound node.
+const IMPL: bool = true;
+const BOUND: bool = false;
+
+fn node(in_module: bool, generics: syn::Generics, ty: Path, trait_path: Path) -> ObligationNode {
     ObligationNode {
-        kind,
+        in_module,
         generics,
         ty,
         trait_path,
@@ -418,13 +420,13 @@ fn only_an_impl_nodes_whole_header_is_matched() {
     let g = hand_built(
         vec![
             node(
-                NodeKind::Impl,
+                IMPL,
                 parse_quote!(<U>),
                 parse_quote!(Expr<U>),
                 parse_quote!(crate::m::Tr),
             ),
             node(
-                NodeKind::Bound,
+                BOUND,
                 Default::default(),
                 parse_quote!(Stmt),
                 parse_quote!(crate::m::Tr),
@@ -458,7 +460,7 @@ fn a_malformed_graph_is_an_error() {
             }
         }
     };
-    let impl_node = |ty: Path| node(NodeKind::Impl, Default::default(), ty, parse_quote!(Tr));
+    let impl_node = |ty: Path| node(IMPL, Default::default(), ty, parse_quote!(Tr));
     let cases = [
         (
             hand_built(vec![impl_node(empty_path())], &[]),
@@ -469,12 +471,7 @@ fn a_malformed_graph_is_an_error() {
             hand_built(
                 vec![
                     impl_node(parse_quote!(Expr)),
-                    node(
-                        NodeKind::Bound,
-                        Default::default(),
-                        parse_quote!(Stmt),
-                        empty_path(),
-                    ),
+                    node(BOUND, Default::default(), parse_quote!(Stmt), empty_path()),
                 ],
                 &[(0, 1)],
             ),
@@ -510,25 +507,25 @@ fn a_hand_built_bound_node_is_copied_as_written() {
     let g = hand_built(
         vec![
             node(
-                NodeKind::Impl,
+                IMPL,
                 parse_quote!(<A>),
                 parse_quote!(Expr),
                 parse_quote!(crate::m::Tr<A>),
             ),
             node(
-                NodeKind::Impl,
+                IMPL,
                 Default::default(),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
             ),
             node(
-                NodeKind::Bound,
+                BOUND,
                 parse_quote!(<A>),
                 parse_quote!(Pair<crate::m::Stmt, A>),
                 parse_quote!(crate::m::Tr<Vec<crate::m::Stmt>>),
             ),
             node(
-                NodeKind::Bound,
+                BOUND,
                 parse_quote!(<A>),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
@@ -565,25 +562,25 @@ fn an_edge_to_an_impl_node_writes_its_type_and_trait() {
     let g = hand_built(
         vec![
             node(
-                NodeKind::Impl,
+                IMPL,
                 parse_quote!(<A>),
                 parse_quote!(Expr),
                 parse_quote!(crate::m::Tr<A>),
             ),
             node(
-                NodeKind::Impl,
+                IMPL,
                 Default::default(),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
             ),
             node(
-                NodeKind::Bound,
+                BOUND,
                 parse_quote!(<A>),
                 parse_quote!(crate::m::Stmt),
                 parse_quote!(crate::m::Tr<u8>),
             ),
             node(
-                NodeKind::Impl,
+                IMPL,
                 Default::default(),
                 parse_quote!(Leaf),
                 parse_quote!(crate::m::Tr<u16>),
@@ -628,8 +625,8 @@ fn a_self_loop_writes_the_impls_own_header() {
 }
 
 /// `Wrap<Stmt>: Tr` reaches `impl Tr for Wrap<Stmt>`, and `Stmt` by peeling, so it stays a bound
-/// node, with that impl's whole header. The rebuild matches the impl to the impl node, by `kind`:
-/// it gets the impl node's premise (`u8: Copy`), not the bound node's edges.
+/// node, with that impl's whole header. The rebuild matches the impl to the impl node, by
+/// `in_module`: it gets the impl node's premise (`u8: Copy`), not the bound node's edges.
 #[test]
 fn an_impl_is_matched_to_the_impl_node_not_a_bound_node_with_its_header() {
     let m: ItemMod = parse_quote! {
@@ -660,10 +657,7 @@ fn an_impl_is_matched_to_the_impl_node_not_a_bound_node_with_its_header() {
     };
     assert_eq!(nodes.len(), 4);
     assert_eq!(header(&nodes[0]), header(&nodes[3]));
-    assert_eq!(
-        (nodes[0].kind, nodes[3].kind),
-        (NodeKind::Impl, NodeKind::Bound)
-    );
+    assert_eq!((nodes[0].in_module, nodes[3].in_module), (IMPL, BOUND));
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr {}

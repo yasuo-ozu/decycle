@@ -10,8 +10,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 - **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
   `api` feature). `analyze_items(items, &traits, peel)` takes impls, a set of trait paths, and a
   `peel` closure, and returns a `Graph` (a `safegraph::VecGraph`; `analysis::safegraph` is
-  re-exported to read it). Its nodes are `ObligationNode`s, each with a `kind` (`NodeKind::Impl`
-  or `NodeKind::Bound`), `generics`, `ty` and `trait_path`. Its edges carry no data.
+  re-exported to read it). Its nodes are `ObligationNode`s, each with `in_module` (`true` for an
+  impl of the module, `false` for a bound), `generics`, `ty` and `trait_path`. Its edges carry no
+  data.
   - An impl node for each impl of a listed trait, one per impl: the impl's header as written. The
     where clause of its `generics` holds only the predicates that are not part of the cycle (its
     premises). Two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>` for `A`) are
@@ -30,7 +31,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `Stmt<S>: Parse<A>` toward `impl<S2, A2> Parse<A2> for Stmt<S2>`, `Stmt: Tr<Out = u8>`, or a
     part `Self`. So is one that reaches two impl nodes. A kept bound node can still have an impl
     node's whole header (`Wrap<Stmt>: Tr`, which reaches `impl Tr for Wrap<Stmt>` and, through
-    `Stmt`, `impl Tr for Stmt`), so a node's `kind`, not its header, says whether it is an impl.
+    `Stmt`, `impl Tr for Stmt`), so a node's `in_module`, not its header, says whether it is an
+    impl.
   - `peel` decides the parts: given the path of a type, it returns the paths of the types inside
     it to look at next. `peel_generic_args` gives the path types in the generic arguments
     (`Vec<Box<Stmt>>` gives `Box<Stmt>`), so every path type inside a type is looked at. A closure
@@ -57,7 +59,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   each node the impl node has an edge to: a bound node's bound as written, or an impl node's self
   type and trait as written (`analyze_items` makes such an edge only for a bound spelled as them,
   and a hand-built graph should too). Each bound has the trait and node types spelled bare;
-  nothing is put in or taken out. Impl nodes are told from bound nodes by `kind`, since a bound
+  nothing is put in or taken out. Impl nodes are told from bound nodes by `in_module`, since a bound
   node can have the same header. The impl's own where clause is not read. Then the plain engine
   runs. Limits: a node's type must be nameable in the module by its last segment (two node types
   with one last segment are a compile error), and a node's trait must be routed there by its last

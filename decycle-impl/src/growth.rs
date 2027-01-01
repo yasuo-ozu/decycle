@@ -89,8 +89,10 @@ pub(crate) fn check_value_generic_growth(module: &ItemMod, decycle: &Path) -> sy
         if im.trait_.is_none() {
             continue;
         }
-        // A qualified-self type (`<Q as P>::Out`) is no member, whatever its last segment.
-        if !crate::helper::type_head_ident(&im.self_ty)
+        // Only a bare or `self::` self type names a member, as in the member set. A path
+        // (`crate::other::Out`) or a qualified-self type (`<Q as P>::Out`) is no member, whatever
+        // its last segment.
+        if !crate::names::local_type_head_ident(&im.self_ty)
             .is_some_and(|id| cyclic.contains(&id.to_string()))
         {
             continue;

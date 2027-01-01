@@ -3,6 +3,17 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The growth check reads an impl's self type as the engines do.** An impl for a type outside the
+  module whose last segment is a member's name (`impl Eval for crate::other::Out` beside a member
+  `Out`) was checked as the member's impl. If its method reborrowed its by-value generic into the
+  cycle's method, both engines rejected the module with decycle's "reborrows" error, followed by
+  `E0275` errors. That impl is not part of the cycle, so it is no longer checked. An impl for `Out`
+  or `self::Out` is still checked.
+
 ## [0.9.2] — 2027-01-02
 
 ### Added

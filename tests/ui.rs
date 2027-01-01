@@ -3994,6 +3994,71 @@ mod growth {
         fn main() {}
     }
 
+    // A member's impl spelled `self::B` is still checked: only a bare or `self::` self type names a
+    // member. (A path such as `crate::other::B` is not one; see `tests/growth_qself_target.rs`.)
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
+        should_spanned = "&mut src"
+    )]
+    mod value_generic_growth_self_path {
+        use decycle::decycle;
+
+        pub trait Src {
+            fn tick(&mut self) -> u32;
+        }
+        impl Src for u32 {
+            fn tick(&mut self) -> u32 {
+                *self
+            }
+        }
+        impl<T: Src + ?Sized> Src for &mut T {
+            fn tick(&mut self) -> u32 {
+                (**self).tick()
+            }
+        }
+
+        #[decycle(structural)]
+        mod m {
+            use super::Src;
+
+            #[decycle]
+            pub trait Eval {
+                fn eval<S: Src>(src: S, depth: u32) -> u32;
+            }
+
+            pub struct A;
+            pub struct B;
+
+            impl Eval for A
+            where
+                B: Eval,
+            {
+                fn eval<S: Src>(src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        0
+                    } else {
+                        <B as Eval>::eval(src, depth - 1)
+                    }
+                }
+            }
+
+            impl Eval for self::B
+            where
+                A: Eval,
+            {
+                fn eval<S: Src>(mut src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        return src.tick();
+                    }
+                    <A as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // The shape found in the wild: syan's `#[derive(Parse)]` output before its commit `1e7255c`.
     // The generic is an `impl Trait` argument, and the reborrowed binding is a local made from it,
     // which is why `growth.rs` follows taint through `let`. A call like `erase(&mut s)` is

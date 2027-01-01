@@ -1,12 +1,14 @@
-//! `process_module_with_graph` in both engines: the cycle comes from `analysis::analyze_items`, not
-//! from how the module spells it.
+//! `process_module_with_graph` in the three engines: the cycle comes from `analysis::analyze_items`
+//! (or `analysis::analyze_announced`, for the full-resolve engine), not from how the module spells
+//! it.
 //!
 //! Every module here spells its traits by path, in impl headers and in bounds, as generated code
 //! does: a trait outside the module by its full path (`crate::boxed::Tr`), and the module's own
 //! trait and types as `self::X`, the only path to them that the rebuild takes for them. The plain
 //! engines read such a module as "no cycle" (a path is the opt-out), so it would overflow
 //! (`E0275`). `expand_bridge::ranked_with_graph(..)` and `expand_bridge::structural_with_graph(..)`
-//! build the graph for the listed traits and expand the module with it.
+//! build the graph for the listed traits and expand the module with it. The full-resolve tests are
+//! at the end.
 
 #![allow(dead_code)]
 
@@ -1989,4 +1991,599 @@ fn ranked_rejects_recurse_level_zero() {
         assert!(out.contains("pub struct List"), "{out}");
         assert!(!out.contains("decycle ]"), "{out}");
     }
+}
+
+// ----- full_resolve::process_module_with_graph ----------------------------------------------------
+//
+// The six cases of a wrapper on a cycle, each module spelling its trait by path, as a derive
+// would. `expand_bridge::full_resolve_with_graph(..)` builds the graph with `analyze_announced`
+// and expands the module with `full_resolve::process_module_with_graph`; `full_resolve_fetching`
+// first fetches the rules and announced types that the graph follows bounds through.
+
+/// Case 1: a generic wrapper in the module, on a cycle through its parameter.
+#[expand_bridge::full_resolve_with_graph(crate::fr_case1::Tr)]
+pub mod fr_case1 {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Wrap<T>(pub T);
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl<T: crate::fr_case1::Tr> crate::fr_case1::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fr_case1::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fr_case1::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case1_a_wrapper_in_the_module() {
+    use fr_case1::{Stmt, Tr, Wrap};
+    let s = Stmt(Some(Box::new(Wrap(Stmt(Some(Box::new(Wrap(Stmt(None)))))))));
+    assert_eq!(s.count(), 5);
+    assert_eq!(Wrap(s).count(), 6);
+}
+
+/// Case 1 with `Wrap` outside the module: the rule of `FrRuleTr` for `Wrap<$t>` says what its impl
+/// needs.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules((FrWrap<$t:ty>) => { $t: FrRuleTr })
+)]
+pub trait FrRuleTr {
+    fn count(&self) -> usize;
+}
+
+pub struct FrWrap<T>(pub T);
+
+impl<T: FrRuleTr> FrRuleTr for FrWrap<T> {
+    fn count(&self) -> usize {
+        1 + self.0.count()
+    }
+}
+
+#[expand_bridge::full_resolve_fetching(crate::FrRuleTr; FrRuleTr)]
+pub mod fr_case1_rule {
+    use super::FrWrap;
+    pub struct Stmt(pub Option<Box<FrWrap<Stmt>>>);
+
+    impl crate::FrRuleTr for Stmt
+    where
+        FrWrap<Stmt>: crate::FrRuleTr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| crate::FrRuleTr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case1_through_a_rule() {
+    use fr_case1_rule::Stmt;
+    let s = Stmt(Some(Box::new(FrWrap(Stmt(None)))));
+    assert_eq!(FrRuleTr::count(&s), 3);
+    assert_eq!(FrRuleTr::count(&FrWrap(s)), 4);
+}
+
+/// Case 1 with `Wrap` an announced type of a `#[decycle(full_resolve)]` module, which carries its
+/// impl.
+#[decycle::decycle]
+pub trait FrAnnTr {
+    fn count(&self) -> usize;
+}
+
+#[decycle::decycle(full_resolve)]
+pub mod fr_wraps {
+    #[decycle]
+    use super::FrAnnTr;
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Wrap<T>(pub T);
+    impl<T: FrAnnTr> FrAnnTr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[expand_bridge::full_resolve_fetching(crate::FrAnnTr; FrAnnTr, fr_wraps::Wrap)]
+pub mod fr_case1_announced {
+    use super::fr_wraps::Wrap;
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl crate::FrAnnTr for Stmt
+    where
+        Wrap<Stmt>: crate::FrAnnTr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| crate::FrAnnTr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case1_through_an_announced_type() {
+    use fr_case1_announced::Stmt;
+    use fr_wraps::Wrap;
+    let s = Stmt(Some(Box::new(Wrap(Stmt(None)))));
+    assert_eq!(FrAnnTr::count(&s), 3);
+    assert_eq!(FrAnnTr::count(&Wrap(s)), 4);
+}
+
+/// Case 2: the wrapper needs another trait. No cycle: the bound stays.
+#[expand_bridge::full_resolve_with_graph(crate::fr_case2::Tr)]
+pub mod fr_case2 {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    #[derive(Clone)]
+    pub struct Wrap<T>(pub T);
+    #[derive(Clone)]
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl<T: Clone> crate::fr_case2::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            let _copy: T = self.0.clone();
+            1
+        }
+    }
+    impl crate::fr_case2::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fr_case2::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case2_a_leaf_on_another_trait() {
+    use fr_case2::{Stmt, Tr, Wrap};
+    let s = Stmt(Some(Box::new(Wrap(Stmt(None)))));
+    assert_eq!(s.count(), 2);
+    assert_eq!(Wrap(s).count(), 1);
+}
+
+/// Cases 3a and 3b: a pair with a leaf `u8: Tr`, without and with a cycle through `T`.
+macro_rules! fr_pair {
+    ($m:ident, $($t_bound:tt)*) => {
+        #[expand_bridge::full_resolve_with_graph(crate::$m::Tr)]
+        pub mod $m {
+            pub trait Tr {
+                fn count(&self) -> usize;
+            }
+            pub struct Pair<T, U>(pub T, pub U);
+            pub struct Stmt(pub Option<Box<Pair<Stmt, u8>>>);
+
+            impl crate::$m::Tr for u8 {
+                fn count(&self) -> usize {
+                    *self as usize
+                }
+            }
+            impl<T $($t_bound)*> crate::$m::Tr for Pair<T, u8>
+            where
+                u8: crate::$m::Tr,
+            {
+                fn count(&self) -> usize {
+                    1 + fr_pair!(@first self $($t_bound)*) + self.1.count()
+                }
+            }
+            impl crate::$m::Tr for Stmt
+            where
+                Pair<Stmt, u8>: crate::$m::Tr,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |p| Tr::count(&**p))
+                }
+            }
+        }
+    };
+    (@first $self:ident) => { 0 };
+    (@first $self:ident : $($rest:tt)*) => { $self.0.count() };
+}
+
+fr_pair!(fr_case3a,);
+fr_pair!(fr_case3b, : crate::fr_case3b::Tr);
+
+#[test]
+fn full_resolve_case3_a_pair_with_a_leaf() {
+    {
+        use fr_case3a::{Pair, Stmt, Tr};
+        let s = Stmt(Some(Box::new(Pair(Stmt(None), 100))));
+        assert_eq!(s.count(), 102);
+        assert_eq!(Pair(s, 7u8).count(), 8);
+    }
+    {
+        use fr_case3b::{Pair, Stmt, Tr};
+        let s = Stmt(Some(Box::new(Pair(
+            Stmt(Some(Box::new(Pair(Stmt(None), 10)))),
+            100,
+        ))));
+        assert_eq!(s.count(), 115);
+        assert_eq!(Pair(s, 7u8).count(), 123);
+    }
+}
+
+/// Case 4: one generic impl used twice, only its `Stmt` use on the cycle: the other bound stays.
+#[expand_bridge::full_resolve_with_graph(crate::fr_case4::Tr)]
+pub mod fr_case4 {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Wrap<T>(pub T);
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>, pub Wrap<u8>);
+
+    impl crate::fr_case4::Tr for u8 {
+        fn count(&self) -> usize {
+            *self as usize
+        }
+    }
+    impl<T: crate::fr_case4::Tr> crate::fr_case4::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fr_case4::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fr_case4::Tr,
+        Wrap<u8>: crate::fr_case4::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w)) + self.1.count()
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case4_one_use_on_the_cycle() {
+    use fr_case4::{Stmt, Tr, Wrap};
+    let s = Stmt(Some(Box::new(Wrap(Stmt(None, Wrap(10))))), Wrap(100));
+    assert_eq!(s.count(), 115);
+    assert_eq!(Wrap(s).count(), 116);
+    assert_eq!(Wrap(5u8).count(), 6);
+}
+
+/// Case 4 with `Wrap` and the leaf impl outside the module, through a rule.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules((FrWrap4<$t:ty>) => { $t: FrRuleTr4 })
+)]
+pub trait FrRuleTr4 {
+    fn count(&self) -> usize;
+}
+
+pub struct FrWrap4<T>(pub T);
+
+impl<T: FrRuleTr4> FrRuleTr4 for FrWrap4<T> {
+    fn count(&self) -> usize {
+        1 + self.0.count()
+    }
+}
+
+impl FrRuleTr4 for u8 {
+    fn count(&self) -> usize {
+        *self as usize
+    }
+}
+
+#[expand_bridge::full_resolve_fetching(crate::FrRuleTr4; FrRuleTr4)]
+pub mod fr_case4_rule {
+    use super::FrWrap4;
+    pub struct Stmt(pub Option<Box<FrWrap4<Stmt>>>, pub FrWrap4<u8>);
+
+    impl crate::FrRuleTr4 for Stmt
+    where
+        FrWrap4<Stmt>: crate::FrRuleTr4,
+        FrWrap4<u8>: crate::FrRuleTr4,
+    {
+        fn count(&self) -> usize {
+            use crate::FrRuleTr4;
+            1 + self.0.as_ref().map_or(0, |w| FrRuleTr4::count(&**w)) + self.1.count()
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case4_through_a_rule() {
+    use fr_case4_rule::Stmt;
+    let s = Stmt(
+        Some(Box::new(FrWrap4(Stmt(None, FrWrap4(10))))),
+        FrWrap4(100),
+    );
+    assert_eq!(FrRuleTr4::count(&s), 115);
+    assert_eq!(FrRuleTr4::count(&FrWrap4(s)), 116);
+}
+
+/// Case 5: a bound more general than the header it reaches.
+#[expand_bridge::full_resolve_with_graph(crate::fr_case5::Tr)]
+pub mod fr_case5 {
+    pub trait Tr<V> {
+        fn count(&self) -> usize;
+    }
+    pub struct X(pub Option<Box<A>>);
+    pub struct A(pub Option<Box<X>>);
+
+    impl<V> crate::fr_case5::Tr<V> for X
+    where
+        A: crate::fr_case5::Tr<V>,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |a| <A as Tr<V>>::count(a))
+        }
+    }
+    impl<T> crate::fr_case5::Tr<Vec<T>> for A
+    where
+        X: crate::fr_case5::Tr<Vec<T>>,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |x| <X as Tr<Vec<T>>>::count(x))
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case5_a_more_general_bound() {
+    use fr_case5::{Tr, A, X};
+    fn need<T: Tr<Vec<u8>>>(t: &T) -> usize {
+        t.count()
+    }
+    let x = X(Some(Box::new(A(Some(Box::new(X(Some(Box::new(A(
+        None,
+    ))))))))));
+    assert_eq!(need(&x), 4);
+    assert_eq!(need(&A(Some(Box::new(x)))), 5);
+}
+
+/// Case 6: a bound that grows without end is an error of the graph.
+pub mod fr_case6 {
+    #[expand_bridge::full_resolve_graph_error(crate::fr_case6::m::Tr)]
+    pub mod m {
+        pub trait Tr {}
+        pub struct G<T>(pub T);
+        pub struct W<T>(pub T);
+        impl crate::fr_case6::m::Tr for u8 {}
+        impl<T> crate::fr_case6::m::Tr for G<T> where G<W<T>>: crate::fr_case6::m::Tr {}
+    }
+}
+
+#[test]
+fn full_resolve_case6_a_growing_bound_is_an_error() {
+    assert!(
+        fr_case6::GRAPH_ERROR.starts_with(
+            "decycle: `G<W<W<W<W<W<W<W<W<T>>>>>>>>>: crate::fr_case6::m::Tr` grows without end"
+        ),
+        "{}",
+        fr_case6::GRAPH_ERROR
+    );
+}
+
+/// With a graph of `analyze_items`, case 1 works too: the bound on the cycle needs nothing that
+/// the graph does not show.
+#[expand_bridge::full_resolve_with_peeled_graph(crate::fr_peeled::Tr)]
+pub mod fr_peeled {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Wrap<T>(pub T);
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl<T: crate::fr_peeled::Tr> crate::fr_peeled::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fr_peeled::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fr_peeled::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn full_resolve_takes_a_graph_of_analyze_items() {
+    use fr_peeled::{Stmt, Tr, Wrap};
+    assert_eq!(Stmt(Some(Box::new(Wrap(Stmt(None))))).count(), 3);
+}
+
+/// Case 1 through a bound under `for<..>`: `List` needs `Sub<'r>` for every `'r`, and each
+/// `Sub<'r>` needs `List` and `&'r u8: Show`.
+pub trait FrShow {
+    fn show(&self) -> usize;
+}
+
+impl FrShow for &u8 {
+    fn show(&self) -> usize {
+        **self as usize
+    }
+}
+
+#[expand_bridge::full_resolve_with_graph(crate::fr_hrtb::Tr)]
+pub mod fr_hrtb {
+    use crate::FrShow;
+    pub trait Tr<A> {
+        fn count(&self) -> usize;
+    }
+    pub struct List(pub u8, pub Option<Box<List>>);
+    pub struct Sub<'r>(pub &'r List);
+
+    impl<A> crate::fr_hrtb::Tr<A> for List
+    where
+        for<'r> Sub<'r>: crate::fr_hrtb::Tr<A>,
+    {
+        fn count(&self) -> usize {
+            self.1
+                .as_ref()
+                .map_or(0, |l| <Sub<'_> as Tr<A>>::count(&Sub(l)))
+        }
+    }
+    impl<'r, A> crate::fr_hrtb::Tr<A> for Sub<'r>
+    where
+        List: crate::fr_hrtb::Tr<A>,
+        &'r u8: FrShow,
+    {
+        fn count(&self) -> usize {
+            (&self.0 .0).show() + <List as Tr<A>>::count(self.0)
+        }
+    }
+}
+
+#[test]
+fn full_resolve_case1_through_a_bound_under_for() {
+    use fr_hrtb::{List, Tr};
+    let list = List(1, Some(Box::new(List(2, Some(Box::new(List(3, None)))))));
+    assert_eq!(<List as Tr<()>>::count(&list), 5);
+}
+
+/// The impls of `module` after `full_resolve::process_module_with_graph`, over the graph of
+/// `analyze_announced` (`announced`) or `analyze_items`, for the trait `Tr`: each as
+/// `self type => where clause`, squished.
+fn full_resolve_where_clauses(module: &syn::ItemMod, announced: bool) -> Vec<String> {
+    use decycle::analysis::{analyze_announced, analyze_items, peel_generic_args, PathKey};
+    let traits = [PathKey::new(syn::parse_quote!(Tr))].into();
+    let items = &module.content.as_ref().unwrap().1;
+    let graph = if announced {
+        analyze_announced(items, &traits, &Default::default()).unwrap()
+    } else {
+        analyze_items(items, &traits, peel_generic_args)
+    };
+    let out = decycle::full_resolve::process_module_with_graph(
+        module.clone(),
+        &graph,
+        &syn::parse_quote!(::decycle),
+    );
+    let out: syn::ItemMod = syn::parse2(out).unwrap();
+    let squish = |t: &dyn quote::ToTokens| -> String {
+        t.to_token_stream().to_string().split_whitespace().collect()
+    };
+    out.content
+        .unwrap()
+        .1
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Impl(im) => Some(format!(
+                "{} => {}",
+                squish(&im.self_ty),
+                squish(&im.generics.where_clause)
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Only a bound on a cycle is replaced, where the impl writes it, by what the cycle needs: the
+/// leaves of its nodes (`Stmt: Clone`, from `Wrap`'s impl), and the bounds that leave it
+/// (`Wrap<u8>: Tr`, which the impl states already). `u8: Tr` holds, and is not written.
+#[test]
+fn full_resolve_replaces_a_bound_on_a_cycle_by_what_the_cycle_needs() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            #[decycle]
+            pub trait Tr {}
+            pub struct Wrap<T>(pub T);
+            pub struct Stmt;
+            impl Tr for u8 {}
+            impl<T: Tr + Clone> Tr for Wrap<T> {}
+            impl Tr for Stmt where Wrap<Stmt>: Tr, Wrap<u8>: Tr, Stmt: Default {}
+        }
+    };
+    assert_eq!(
+        full_resolve_where_clauses(&module, true),
+        [
+            "u8 => ",
+            "Wrap<T> => ",
+            "Stmt => whereStmt:Clone,Wrap<u8>:Tr,Stmt:Default",
+        ]
+    );
+}
+
+/// A cycle through a bound under `for<'r>`: the leaf it needs keeps the `for<..>`, renamed in the
+/// impl that has a `'r`, where the bound it states already is dropped.
+#[test]
+fn full_resolve_writes_a_leaf_under_for() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct List;
+            pub struct Sub<'r>(&'r u8);
+            impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A> {}
+            impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A>, &'r u8: Show {}
+        }
+    };
+    assert_eq!(
+        full_resolve_where_clauses(&module, true),
+        [
+            "List => wherefor<'r>&'ru8:Show",
+            "Sub<'r> => wherefor<'r1>&'r1u8:Show",
+        ]
+    );
+}
+
+/// A graph of `analyze_items` stores no leaves, and fills in nothing through a generic impl: the
+/// `Stmt<S>: Clone` that `Wrap`'s impl needs is missing, where the graph of `analyze_announced`
+/// has it. rustc would report the impl (`E0277`).
+#[test]
+fn full_resolve_with_a_graph_of_analyze_items_misses_leaves() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct Wrap<T>(pub T);
+            pub struct Stmt<S>(pub S);
+            impl<T: Tr + Clone> Tr for Wrap<T> {}
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr {}
+        }
+    };
+    assert_eq!(
+        full_resolve_where_clauses(&module, true),
+        ["Wrap<T> => ", "Stmt<S> => whereStmt<S>:Clone"]
+    );
+    assert_eq!(
+        full_resolve_where_clauses(&module, false),
+        ["Wrap<T> => ", "Stmt<S> => "]
+    );
+}
+
+/// A malformed graph is a compile error, with the module as given, its markers taken.
+#[test]
+fn full_resolve_rejects_a_malformed_graph() {
+    use decycle::analysis::safegraph::graph::Graph as _;
+    use decycle::analysis::{Graph, ObligationNode};
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            #[decycle]
+            pub trait Tr {}
+            pub struct List;
+            impl Tr for List {}
+        }
+    };
+    let mut graph = Graph::default();
+    graph.scope_mut(|mut ctx| {
+        ctx.insert_node(ObligationNode {
+            in_module: true,
+            generics: Default::default(),
+            ty: syn::parse_quote!(&List),
+            trait_path: syn::parse_quote!(Tr),
+            binder: None,
+        })
+        .unwrap();
+    });
+    let out = decycle::full_resolve::process_module_with_graph(
+        module,
+        &graph,
+        &syn::parse_quote!(::decycle),
+    )
+    .to_string();
+    assert!(out.contains("which is not a path"), "{out}");
+    assert!(out.contains("pub struct List"), "{out}");
+    assert!(!out.contains("decycle ]"), "{out}");
 }

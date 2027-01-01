@@ -29,7 +29,7 @@ All features are on by default. A normal `std` user needs none of these flags.
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
 | `std` | on | Drops the re-entry registry, a `thread_local!` map. The ranked engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The structural engine is not affected. |
-| `api` | on | Drops `decycle::{ranked, structural}`, the engines' entry points for macro authors. `no_std` needs it off. |
+| `api` | on | Drops `decycle::{ranked, structural, full_resolve, analysis}`, the engines' entry points for macro authors. `no_std` needs it off. |
 | `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
 
 **`no_std` needs `default-features = false`.** With the default features, `api` pulls
@@ -746,6 +746,71 @@ Limits:
   types in one module.
 - The graph of one impl may hold at most 1000 obligations. An impl whose bounds reach more is an
   error at its self type.
+
+### From a graph
+
+For macro authors, `decycle::full_resolve::process_module_with_graph(module, &graph, &decycle)`
+(feature `api`) rewrites a module from a `decycle::analysis::Graph`, not from its `#[decycle]`
+markers, as the other engines' `process_module_with_graph` do. So the module may spell its traits
+and types by any path, as generated code does.
+
+`decycle::analysis::analyze_announced(items, &traits, &announced)` builds that graph the way this
+engine follows bounds. A bound on a listed trait goes to the node of each impl of `items` whose
+header it reaches, and the first of them that it matches fills in that impl's predicates
+(`Wrap<Stmt>: Tr` toward `impl<T: Tr> Tr for Wrap<T>` leads to `Stmt: Tr`). A bound that reaches no
+impl is followed through the rules and the announced types of `announced`. What nothing matches
+(`Stmt: Clone`) is a leaf, kept in the where clause of the node that needs it. Bounds that grow
+without end, and more than 1000 obligations for one impl, are an error.
+
+The rewrite finds the impl of each `in_module = true` node by its whole header. Each bound of it on
+a cycle of what that impl sees of the graph is replaced, where the impl writes it, by the premises
+and leaves of the cycle and the bounds that leave it, as this engine does. The output is the module
+without its markers, and these impls: nothing at run time. A graph of `analyze_items` keeps no
+leaves, so a leaf that it does not show (the `T: Clone` of `impl<T: Clone> Tr for Wrap<T>`) is
+missing from the impl. rustc then reports the impl that needs it: a compile error, never a wrong
+program.
+
+`announced` is a `decycle::analysis::Announced`: the traits, with their rules, and the announced
+types, with their impls. A macro of your own fetches them the way a `#[decycle(full_resolve)]`
+module does. `fetch_announced(paths, end, rest)` emits the announce chain that fetches what `paths`
+name and ends in your function-like proc macro `end`, with `rest` passed along. There,
+`read_announced(input, own)` gives the data, checked as this engine checks it, and `rest`. The data
+can be built by hand too (`Rule::parse` reads `decycle::rules(..)`).
+
+```rust,ignore
+use proc_macro::TokenStream;
+use syn::parse_quote;
+
+#[proc_macro_attribute]
+pub fn my_engine(_: TokenStream, input: TokenStream) -> TokenStream {
+    let module: syn::ItemMod = syn::parse(input).unwrap();
+    // .. generate the impls of `module`, with `crate::ast::Size` spelled by its path ..
+    decycle::analysis::fetch_announced(
+        [parse_quote!(crate::defs::Size), parse_quote!(crate::trees::Tree)],
+        parse_quote!(::my_macros::__my_end),
+        quote::quote!(#module),
+    )
+    .into()
+}
+
+#[proc_macro]
+pub fn __my_end(input: TokenStream) -> TokenStream {
+    use decycle::analysis::{analyze_announced, read_announced, PathKey};
+    let (announced, rest) = match read_announced(input.into(), Vec::new()) {
+        Ok(read) => read,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let module: syn::ItemMod = syn::parse2(rest).unwrap();
+    let items = &module.content.as_ref().unwrap().1;
+    let traits = [PathKey::new(parse_quote!(crate::ast::Size))].into();
+    let decycle = parse_quote!(::decycle);
+    match analyze_announced(items, &traits, &announced) {
+        Ok(graph) => decycle::full_resolve::process_module_with_graph(module, &graph, &decycle)
+            .into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+```
 
 ## Attribute Arguments
 

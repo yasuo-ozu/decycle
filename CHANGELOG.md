@@ -221,6 +221,18 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   starts such a chain for a macro of one's own, and `read_announced` reads its end, with the checks
   of the engine (rules, announced impls, relative paths), and gives back the tokens passed along.
   `Rule::parse` reads `decycle::rules(..)`, so the data can also be built by hand.
+- **`decycle::full_resolve`** (feature `api`), with `process_module`, `process_module_at` and
+  **`process_module_with_graph(module, &graph, &decycle)`**, which rewrites a module from a
+  `Graph` the way `#[decycle(full_resolve)]` rewrites it, not from its markers. The impl of each
+  `in_module = true` node is found by its whole header, as in the other engines. It sees the nodes
+  reached from its node, not through the node of another impl with generic parameters (what such
+  an impl gives is filled in, in the impl's own terms), and an impl with no parameters is seen
+  through. Each of its bounds on a cycle of that view is replaced, where the impl writes it, by the
+  premises and leaves of the cycle and the bounds that leave it, to nodes that do not hold. No
+  spelling changes: the output is the module without its markers, and these impls, with nothing at
+  run time. With a graph of `analyze_items`, which keeps no leaves, a leaf the graph does not show
+  is missing from the rewritten impl, and rustc reports the impl (a compile error, never a wrong
+  program). A malformed graph is a compile error, with the module as given.
 - The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.
 
 ### Fixed

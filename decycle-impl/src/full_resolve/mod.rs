@@ -5,18 +5,23 @@
 //!
 //! - the impls of the module;
 //! - the rules of a trait, `#[announce(meta = decycle::rules((<pattern>) => { <predicates> }))]`
-//!   on its definition ([`rules`]);
+//!   on its definition;
 //! - the impls of an announced type, which a `#[decycle(full_resolve)]` module adds to the
-//!   announcement of each of its announced structs, enums and unions (`decycle::impls(..)`,
-//!   [`announced`]).
+//!   announcement of each of its announced structs, enums and unions (`decycle::impls(..)`).
 //!
 //! The module marks the traits it works on as the other engines do (`#[decycle] trait`,
 //! `#[decycle] use`). A `#[decycle] use` may also bring in an announced type, whose impls the
 //! module then follows. The definitions of what the `#[decycle] use` items name are fetched with
-//! one announce chain, which ends in `decycle::__full_resolve` ([`callback`]). It solves the impls
-//! ([`solve`]): each bound on a cycle is replaced by the bounds that the cycle depends on outside
-//! itself. The output is the impls with these `where` clauses, and nothing else: no helper trait,
-//! nothing at run time.
+//! one announce chain, which ends in `decycle::__full_resolve`. It solves the impls: each bound on
+//! a cycle is replaced by the bounds that the cycle depends on outside itself. The output is the
+//! impls with these `where` clauses, and nothing else: no helper trait, nothing at run time.
+//!
+//! [`process_module_with_graph`] rewrites a module from a [`Graph`](crate::analysis::Graph)
+//! instead, as the other engines' `process_module_with_graph` do. A graph of
+//! [`analyze_announced`](crate::analysis::analyze_announced) follows the bounds the way this
+//! engine does, from announce data that a macro of one's own fetches
+//! ([`fetch_announced`](crate::analysis::fetch_announced),
+//! [`read_announced`](crate::analysis::read_announced)).
 
 pub(crate) mod announced;
 pub(crate) mod graph;
@@ -107,7 +112,10 @@ impl Failure {
     }
 }
 
-/// Apply `#[decycle(full_resolve)]` to `module`. `decycle` is the path to the decycle crate.
+/// Apply `#[decycle(full_resolve)]` to `module`, for macro authors. `decycle` is the path to the
+/// decycle crate. It reports its errors through `proc_macro_error`, so call it from a
+/// `#[proc_macro_error]` entry point. A module with `#[decycle] use` items ends its announce chain
+/// in `<decycle>::__full_resolve`.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
     process(module, None, decycle, true)
 }
@@ -117,6 +125,61 @@ pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
 /// and traits by `<module_path>::X`.
 pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) -> TokenStream {
     process(module, Some(module_path), decycle, true)
+}
+
+/// [`process_module`], with the cycles taken from `graph`, not from the impls, rules and
+/// announced types the module's markers name. For a graph of
+/// [`analyze_announced`](crate::analysis::analyze_announced), built from announce data the way
+/// this engine follows bounds.
+///
+/// The impl of each `in_module = true` node is found by its whole header (generic parameters, self
+/// type and trait, token for token), as `ranked::process_module_with_graph` finds it: impls with
+/// one header (one per `#[cfg]`, say) take the nodes of that header in order, or all take its one
+/// node. Each one is rewritten from the graph alone, as this engine rewrites an impl:
+///
+/// - Its view of the graph is the nodes reached from its node, not through the `in_module = true`
+///   node of another impl with generic parameters. What an `in_module = false` node needs from
+///   such an impl, the predicates it fills in, are nodes in its own impl's terms, with edges of
+///   their own. An impl with no parameters is seen through: its nodes are in no one's terms.
+/// - Each bound of the impl that stands for a node on a cycle of that view (a node its node has
+///   an edge to, with the bound's `for<..>`, type and trait, `Self` read as the impl's type) is
+///   replaced, where the impl writes it, by what the cycle depends on outside itself: the premises
+///   of the other impls on it, the leaves in the where clauses of its `in_module = false` nodes,
+///   and a bound for each edge that leaves the cycle, to a node that does not hold (its
+///   `binder ty: trait_path`). A node holds when its where clause is `None`, it has no edge to
+///   another impl with parameters, and all its edges go to nodes that hold.
+/// - A bound that a bound under `for<..>` in the rewritten clause states already is dropped, as
+///   this engine drops it (rustc finds the two ambiguous). The other bounds, and the spelling of
+///   the impl, stay as written.
+///
+/// The output is the module with its `#[decycle]` markers taken and these impls: no helper trait,
+/// no `unsafe`, nothing at run time. So a module may spell its traits and types by any path, as
+/// generated code does.
+///
+/// With a graph of [`analyze_items`](crate::analysis::analyze_items), no node has leaves, and
+/// nothing is filled in through an impl with parameters. A bound on a cycle is replaced by what
+/// the graph shows, so a leaf it does not show (the `T: Clone` of `impl<T: Clone> Tr for Wrap<T>`)
+/// is missing from the rewritten impl. Where rustc needs it, that is a compile error (`E0277`),
+/// never a wrong program: rustc checks each rewritten impl.
+///
+/// A malformed graph is a compile error, as in `ranked::process_module_with_graph`: a node with an
+/// empty self type or trait, an `in_module = true` node whose self type is not a path, and two or
+/// more `in_module = true` nodes of one header with another number of impls. It comes with the
+/// module as given, its markers taken. There is no `module = path` form, and no `#[cfg]` is
+/// evaluated: each impl given is an impl of the module.
+pub fn process_module_with_graph(
+    module: ItemMod,
+    graph: &crate::analysis::Graph,
+    decycle: &Path,
+) -> TokenStream {
+    match graph::rewrite(module.clone(), graph, decycle) {
+        Ok(module) => module.into_token_stream(),
+        Err(e) => {
+            let e = e.to_compile_error();
+            let module = crate::markers::without_markers(module, decycle);
+            quote!(#e #module)
+        }
+    }
 }
 
 /// A `#[decycle]` trait of the module, as the state carries it to `__full_resolve`.
@@ -807,6 +870,7 @@ fn process(
 /// `decycle::__full_resolve`: the end of the announce chain that a `#[decycle(full_resolve)]` module
 /// with `#[decycle] use` items starts. It receives the definitions of what they name, and the
 /// module's state as REST, and emits the module's rewritten impls.
+#[doc(hidden)]
 pub fn callback(input: TokenStream) -> TokenStream {
     let input: announce::format::Input =
         syn::parse2(input).unwrap_or_else(|e| abort!(e.span(), "{}", e));

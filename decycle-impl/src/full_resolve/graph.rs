@@ -1,5 +1,7 @@
 //! The obligation graph of `crate::analysis::analyze_announced`: the graph of
-//! `crate::analysis::analyze_items`, with each bound followed the way the solver follows it.
+//! `crate::analysis::analyze_items`, with each bound followed the way the solver follows it. And
+//! the rewrite of a module from such a graph, for `full_resolve::process_module_with_graph`
+//! ([`rewrite`]).
 //!
 //! For each impl of a listed trait (its `in_module = true` node), the solver's graph of the impl is
 //! built ([`Solver::explore`]), with the impl's header as the root and its `where` bounds below.
@@ -16,14 +18,14 @@ use safegraph::graph::Graph as _;
 use syn::punctuated::Punctuated;
 use syn::visit_mut::VisitMut;
 use syn::{
-    Generics, Item, ItemImpl, Path, PredicateType, TraitBoundModifier, Type, TypeParamBound,
-    TypePath, WherePredicate,
+    Generics, Item, ItemImpl, ItemMod, Path, PredicateType, TraitBoundModifier, Type,
+    TypeParamBound, TypePath, WherePredicate,
 };
 use template_quote::ToTokens;
 
 use super::solve::{
-    is_sized_pred, known_sized, maybe_sized_params, module_sized_types, Builder, Listed, Proof,
-    Solver, TraitPred,
+    dedup, drop_instances, is_sized_pred, known_sized, map_generics, maybe_sized_params,
+    mentions_self, module_sized_types, split_predicates, Builder, Listed, Proof, Solver, TraitPred,
 };
 use super::Failure;
 use crate::analysis::{
@@ -461,4 +463,234 @@ fn reached(
         .filter(|(_, target)| header_matches(target, path, &trait_path, &im.generics.params))
         .map(|&(ix, _)| ix)
         .collect()
+}
+
+// ----- rewriting a module from a graph -----------------------------------------------------------
+
+/// `module` with the impl of each `in_module = true` node of `graph` rewritten the way the engine
+/// rewrites it, as `full_resolve::process_module_with_graph` describes it, its `#[decycle]` markers
+/// taken.
+pub(crate) fn rewrite(module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
+    let (nodes, edges) = crate::graph::decompose(graph);
+    // Any node may be written as a bound: each one must be one.
+    crate::analysis::check_nodes(&nodes, &vec![true; nodes.len()])?;
+    let mut module = crate::markers::without_markers(module, decycle);
+    let Some((_, items)) = module.content.as_mut() else {
+        return Ok(module);
+    };
+    let (matched, mismatched) = crate::analysis::match_impls(items, &nodes);
+    if let Some(e) = mismatched.into_iter().reduce(|mut a, b| {
+        a.combine(b);
+        a
+    }) {
+        return Err(e);
+    }
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (a, b, ()) in edges {
+        if !out[a].contains(&b) {
+            out[a].push(b);
+        }
+    }
+    for (k, s) in matched {
+        let Item::Impl(im) = &mut items[k] else {
+            unreachable!("matched only impls")
+        };
+        rewrite_impl(im, s, &nodes, &out);
+    }
+    Ok(module)
+}
+
+/// What the impl of the node `s` sees of the graph, as the engine's graph of one impl: the nodes
+/// reached from `s`, not through an `in_module = true` node with generic parameters other than
+/// `s`. The `in_module = false` nodes of an impl are in its terms, and so are those of an impl with
+/// no parameters. An edge to another impl with parameters stands for what its `in_module = false`
+/// node fills in from it, which are edges of their own: it is left out.
+struct View {
+    /// The nodes, by their position in the graph; `s` first.
+    members: Vec<usize>,
+    position: HashMap<usize, usize>,
+    /// The edges between them, by position in `members`.
+    out: Vec<Vec<usize>>,
+    /// Whether a node has an edge that is left out.
+    cut: Vec<bool>,
+}
+
+impl View {
+    fn of(s: usize, nodes: &[ObligationNode], out: &[Vec<usize>]) -> Self {
+        let left_out =
+            |y: usize| y != s && nodes[y].in_module && !nodes[y].generics.params.is_empty();
+        let mut view = View {
+            members: vec![s],
+            position: HashMap::from([(s, 0)]),
+            out: Vec::new(),
+            cut: Vec::new(),
+        };
+        let mut stack = vec![s];
+        while let Some(x) = stack.pop() {
+            for &y in &out[x] {
+                if !left_out(y) && !view.position.contains_key(&y) {
+                    view.position.insert(y, view.members.len());
+                    view.members.push(y);
+                    stack.push(y);
+                }
+            }
+        }
+        for &x in &view.members {
+            view.out.push(
+                out[x]
+                    .iter()
+                    .filter_map(|y| view.position.get(y).copied())
+                    .collect(),
+            );
+            view.cut.push(out[x].iter().any(|&y| left_out(y)));
+        }
+        view
+    }
+}
+
+/// The bound a node stands for: its `ty: trait_path`, under its `binder`.
+fn bound_of(node: &ObligationNode) -> TraitPred {
+    TraitPred {
+        binder: node.binder.clone(),
+        bound_binder: None,
+        ty: node.ty.clone(),
+        path: node.trait_path.clone(),
+    }
+}
+
+/// Rewrite `im`, the impl of the node `s`: each bound of it that stands for a node on a cycle of
+/// its [`View`] is replaced by what that cycle depends on outside itself.
+fn rewrite_impl(im: &mut ItemImpl, s: usize, nodes: &[ObligationNode], out: &[Vec<usize>]) {
+    let view = View::of(s, nodes, out);
+    let n = view.members.len();
+    let mut composed = safegraph::VecGraph::default();
+    composed.scope_mut(|mut ctx| {
+        let index: Vec<_> = (0..n)
+            .map(|v| {
+                ctx.insert_node(v)
+                    .expect("insertion into a VecGraph cannot fail")
+            })
+            .collect();
+        for (v, targets) in view.out.iter().enumerate() {
+            for &w in targets {
+                ctx.insert_edge((), [index[v], index[w]])
+                    .expect("both endpoints are nodes");
+            }
+        }
+    });
+    let components = crate::graph::cyclic_components(&composed);
+    if components.is_empty() {
+        return;
+    }
+    let mut component_of = vec![None; n];
+    for (ci, members) in components.iter().enumerate() {
+        for &v in members {
+            component_of[v] = Some(ci);
+        }
+    }
+    // A node holds when nothing in it needs stating: no premises or leaves, no edge left out, and
+    // only edges to nodes that hold. `s` never does.
+    let mut holds = vec![false; n];
+    loop {
+        let mut changed = false;
+        for v in 1..n {
+            let node = &nodes[view.members[v]];
+            if !holds[v]
+                && node.generics.where_clause.is_none()
+                && !view.cut[v]
+                && view.out[v].iter().all(|&w| holds[w])
+            {
+                holds[v] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // What each cycle depends on outside itself: the premises of the impls on it other than `s`
+    // (which has its own), the leaves of its `in_module = false` nodes, and each edge that leaves
+    // it to a node that does not hold.
+    let deps: Vec<(Vec<TraitPred>, Vec<WherePredicate>)> = components
+        .iter()
+        .enumerate()
+        .map(|(ci, members)| {
+            let mut stated = Vec::new();
+            for &v in members {
+                let x = view.members[v];
+                if x == s {
+                    continue;
+                }
+                let Some(wc) = &nodes[x].generics.where_clause else {
+                    continue;
+                };
+                let mut preds: Vec<WherePredicate> = wc.predicates.iter().cloned().collect();
+                if nodes[x].in_module {
+                    // Written in another impl, `Self` is that impl's type. A `Self::Out` cannot be
+                    // written there: it is left out.
+                    if let Type::Path(TypePath { qself: None, path }) = &nodes[x].ty {
+                        let mut self_is = SelfIs::written(path);
+                        preds
+                            .iter_mut()
+                            .for_each(|p| self_is.visit_where_predicate_mut(p));
+                    }
+                    preds.retain(|p| !mentions_self(p));
+                }
+                stated.extend(preds);
+            }
+            let (mut traits, sides) = split_predicates(stated.iter());
+            let mut seen = HashSet::new();
+            for &v in members {
+                for &w in &view.out[v] {
+                    if component_of[w] != Some(ci) && !holds[w] && seen.insert(w) {
+                        traits.push(bound_of(&nodes[view.members[w]]));
+                    }
+                }
+            }
+            (traits, sides)
+        })
+        .collect();
+
+    let self_path = match strip_parens(&im.self_ty) {
+        Type::Path(TypePath { qself: None, path }) => path.clone(),
+        _ => return,
+    };
+    let mut flattened = Vec::new();
+    map_generics(&mut im.generics, |pred| {
+        // The node the bound stands for: one that `s` has an edge to, with its binder, type and
+        // trait, `Self` read as the impl's type.
+        let binder = match (&pred.binder, &pred.bound_binder) {
+            (Some(_), Some(_)) => return None,
+            (binder, None) | (None, binder) => binder.clone(),
+        };
+        let mut ty = strip_parens(&pred.ty).clone();
+        let mut path = pred.path.clone();
+        let mut self_is = SelfIs::written(&self_path);
+        self_is.visit_type_mut(&mut ty);
+        self_is.visit_path_mut(&mut path);
+        let y = *out[s].iter().find(|&&y| {
+            let node = &nodes[y];
+            same_tokens(&node.ty, &ty)
+                && same_tokens(&node.trait_path, &path)
+                && if node.in_module {
+                    binder.is_none()
+                } else {
+                    same_tokens(&node.binder, &binder)
+                }
+        })?;
+        let ci = component_of[*view.position.get(&y)?]?;
+        if !flattened.contains(&ci) {
+            flattened.push(ci);
+        }
+        Some(deps[ci].0.clone())
+    });
+    let sides: Vec<WherePredicate> = flattened
+        .iter()
+        .flat_map(|&ci| deps[ci].1.iter().cloned())
+        .collect();
+    if !sides.is_empty() {
+        im.generics.make_where_clause().predicates.extend(sides);
+    }
+    dedup(&mut im.generics);
+    drop_instances(&mut im.generics);
 }

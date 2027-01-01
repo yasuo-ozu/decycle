@@ -105,7 +105,7 @@ pub use announced::{
 };
 pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
 pub(crate) use items::{header_matches, same_tokens, NodeImpl, SelfIs};
-pub(crate) use rebuild::rebuild;
+pub(crate) use rebuild::{check_nodes, match_impls, rebuild};
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;
 

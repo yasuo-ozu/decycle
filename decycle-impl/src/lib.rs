@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use syn::visit_mut::VisitMut;
 use syn::*;
 
-// ===== The obligation graph: `analyze_items` for macro authors, and the one `growth` reads =====
+// ===== The obligation graph: `analyze_items` and `analyze_announced` for macro authors, and the one
+// `growth` reads =====
 pub mod analysis;
 
 // ===== Ranked engine (default) =====
@@ -25,7 +26,7 @@ pub use structural::{
 };
 
 // ===== Full-resolve engine (`#[decycle(full_resolve)]`) =====
-mod full_resolve;
+pub mod full_resolve;
 // Root re-exports for `decycle-macro`.
 #[doc(hidden)]
 pub use full_resolve::{

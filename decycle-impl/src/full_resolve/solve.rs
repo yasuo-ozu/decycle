@@ -1195,7 +1195,7 @@ fn lifetime_names(tokens: &impl ToTokens) -> HashSet<String> {
 }
 
 /// Whether `tokens` name `Self` (as in `Self::E`, which is left once `Self` the type is replaced).
-fn mentions_self(tokens: &impl ToTokens) -> bool {
+pub(crate) fn mentions_self(tokens: &impl ToTokens) -> bool {
     fn walk(tokens: TokenStream) -> bool {
         tokens.into_iter().any(|tt| match tt {
             TokenTree::Ident(ident) => ident == "Self",

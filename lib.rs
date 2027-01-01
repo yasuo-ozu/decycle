@@ -14,10 +14,15 @@ pub use decycle_macro::__full_resolve;
 #[cfg(feature = "announce")]
 pub use announce;
 
-/// The obligation graph of a set of impls (`analyze_items`), for macro authors who feed it to
-/// `ranked::process_module_with_graph` or `structural::process_module_with_graph`.
+/// The obligation graph of a set of impls (`analyze_items`, or `analyze_announced` from announce
+/// data), for macro authors who feed it to `ranked::process_module_with_graph`,
+/// `structural::process_module_with_graph` or `full_resolve::process_module_with_graph`.
 #[cfg(feature = "api")]
 pub use decycle_impl::analysis;
+/// The programmatic API of the **full-resolve** engine (`#[decycle(full_resolve)]`), for macro
+/// authors.
+#[cfg(feature = "api")]
+pub use decycle_impl::full_resolve;
 /// The programmatic API of the default **ranked** engine, for macro authors. Most users want the
 /// [`macro@decycle`] attribute instead.
 #[cfg(feature = "api")]

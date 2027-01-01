@@ -148,20 +148,10 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
 
     let scope = Scope::of(module, decycle);
     let mut errors = Errors::default();
-    // The `in_module = true` nodes of each whole header, in order, and the headers in the order of
-    // their first node.
-    let mut by_header: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut headers: Vec<String> = Vec::new();
     // The type of each `in_module = true` node that is spelled bare here: its last segment.
     let mut bare_types: HashMap<PathKey, Ident> = HashMap::new();
     let mut by_name: HashMap<String, &PathKey> = HashMap::new();
-    for (i, node, self_path) in impls() {
-        let header = header_key(&node.generics.params, self_path, &node.trait_path);
-        let nodes_of = by_header.entry(header.clone()).or_default();
-        if nodes_of.is_empty() {
-            headers.push(header);
-        }
-        nodes_of.push(i);
+    for (_, node, self_path) in impls() {
         let ty = PathKey::from_ref(self_path);
         if let Some(ident) = bare_type(self_path) {
             if let Some(other) = by_name.insert(ident.to_string(), ty) {
@@ -215,53 +205,11 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
         None => &mut no_items,
     };
 
-    // The impl of each `in_module = true` node, by its whole header. The impls of one header
-    // (`#[cfg]` alternatives) take its nodes in order, or all take its one node.
-    let mut impls_by_header: HashMap<String, Vec<usize>> = HashMap::new();
-    for (k, item) in items.iter().enumerate() {
-        let Item::Impl(im) = item else { continue };
-        let Some((trait_path, self_path)) = node_header(im) else {
-            continue;
-        };
-        let header = header_key(&im.generics.params, &self_path, &trait_path);
-        if by_header.contains_key(&header) {
-            impls_by_header.entry(header).or_default().push(k);
-        }
+    // The impl of each `in_module = true` node, by its whole header.
+    let (matched, mismatched) = match_impls(items, &nodes);
+    for e in mismatched {
+        errors.push(e);
     }
-    let mut matched: Vec<(usize, usize)> = Vec::new();
-    for header in &headers {
-        let nodes_of = &by_header[header];
-        let impls_of = impls_by_header.get(header).map_or(&[][..], Vec::as_slice);
-        match nodes_of[..] {
-            [n] if !impls_of.is_empty() => matched.extend(impls_of.iter().map(|&k| (k, n))),
-            _ if nodes_of.len() == impls_of.len() => {
-                matched.extend(impls_of.iter().copied().zip(nodes_of.iter().copied()))
-            }
-            _ => {
-                let node = &nodes[nodes_of[impls_of.len().min(nodes_of.len() - 1)]];
-                let self_path = path_of(&node.ty).expect("checked in check_nodes");
-                let header = header_written(&node.generics.params, self_path, &node.trait_path);
-                let message = if impls_of.is_empty() {
-                    format!(
-                        "decycle: the graph has a node with `in_module = true` and the header \
-                         `{header}`, but the module has no impl with it; a node is matched to \
-                         the impl with its whole header, token for token, so build the graph \
-                         from the impls as they are given"
-                    )
-                } else {
-                    format!(
-                        "decycle: the graph has {} nodes with `in_module = true` and the header \
-                         `{header}`, but the module has {} impls with it; the nodes of one header \
-                         are matched to its impls in order, so there must be as many of each",
-                        nodes_of.len(),
-                        impls_of.len()
-                    )
-                };
-                errors.push(syn::Error::new(node.ty.span(), message));
-            }
-        }
-    }
-    matched.sort_unstable();
 
     // An impl on a cycle must be taken into it, which the engines do only for a type spelled bare.
     let mut impl_of: HashMap<usize, usize> = HashMap::new();
@@ -453,11 +401,85 @@ impl Errors {
     }
 }
 
+/// The impl of each `in_module = true` node among `items`, as (item position, node position),
+/// sorted by item, and an error for each header whose nodes and impls cannot be matched. An impl is
+/// a node's when its whole header (generic parameters, self type and trait) is the node's, token
+/// for token. The impls of one header (`#[cfg]` alternatives) take its nodes in order, or all take
+/// its one node. An error when a node's header is no impl's, and when two or more nodes have a
+/// header that another number of impls have. The nodes must be checked ([`check_nodes`]).
+pub(crate) fn match_impls(
+    items: &[Item],
+    nodes: &[ObligationNode],
+) -> (Vec<(usize, usize)>, Vec<syn::Error>) {
+    // The `in_module = true` nodes of each whole header, in order, and the headers in the order of
+    // their first node.
+    let mut by_header: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut headers: Vec<String> = Vec::new();
+    for (i, node) in nodes.iter().enumerate().filter(|(_, n)| n.in_module) {
+        let self_path = path_of(&node.ty).expect("checked in check_nodes");
+        let header = header_key(&node.generics.params, self_path, &node.trait_path);
+        let nodes_of = by_header.entry(header.clone()).or_default();
+        if nodes_of.is_empty() {
+            headers.push(header);
+        }
+        nodes_of.push(i);
+    }
+    let mut errors = Vec::new();
+    // The impl of each `in_module = true` node, by its whole header. The impls of one header
+    // (`#[cfg]` alternatives) take its nodes in order, or all take its one node.
+    let mut impls_by_header: HashMap<String, Vec<usize>> = HashMap::new();
+    for (k, item) in items.iter().enumerate() {
+        let Item::Impl(im) = item else { continue };
+        let Some((trait_path, self_path)) = node_header(im) else {
+            continue;
+        };
+        let header = header_key(&im.generics.params, &self_path, &trait_path);
+        if by_header.contains_key(&header) {
+            impls_by_header.entry(header).or_default().push(k);
+        }
+    }
+    let mut matched: Vec<(usize, usize)> = Vec::new();
+    for header in &headers {
+        let nodes_of = &by_header[header];
+        let impls_of = impls_by_header.get(header).map_or(&[][..], Vec::as_slice);
+        match nodes_of[..] {
+            [n] if !impls_of.is_empty() => matched.extend(impls_of.iter().map(|&k| (k, n))),
+            _ if nodes_of.len() == impls_of.len() => {
+                matched.extend(impls_of.iter().copied().zip(nodes_of.iter().copied()))
+            }
+            _ => {
+                let node = &nodes[nodes_of[impls_of.len().min(nodes_of.len() - 1)]];
+                let self_path = path_of(&node.ty).expect("checked in check_nodes");
+                let header = header_written(&node.generics.params, self_path, &node.trait_path);
+                let message = if impls_of.is_empty() {
+                    format!(
+                        "decycle: the graph has a node with `in_module = true` and the header \
+                         `{header}`, but the module has no impl with it; a node is matched to \
+                         the impl with its whole header, token for token, so build the graph \
+                         from the impls as they are given"
+                    )
+                } else {
+                    format!(
+                        "decycle: the graph has {} nodes with `in_module = true` and the header \
+                         `{header}`, but the module has {} impls with it; the nodes of one header \
+                         are matched to its impls in order, so there must be as many of each",
+                        nodes_of.len(),
+                        impls_of.len()
+                    )
+                };
+                errors.push(syn::Error::new(node.ty.span(), message));
+            }
+        }
+    }
+    matched.sort_unstable();
+    (matched, errors)
+}
+
 /// An error if a node cannot be written: one with an empty self type or trait, one with
 /// `in_module = true` whose self type is not a path, or one that a bound is written for (`bounded`)
 /// whose `ty: trait_path`, under its binder, does not parse as a where predicate (a
 /// `Type::Verbatim` of other tokens, say).
-fn check_nodes(nodes: &[ObligationNode], bounded: &[bool]) -> syn::Result<()> {
+pub(crate) fn check_nodes(nodes: &[ObligationNode], bounded: &[bool]) -> syn::Result<()> {
     for (i, node) in nodes.iter().enumerate() {
         let empty = if is_empty_type(&node.ty) {
             Some("self type")

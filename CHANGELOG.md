@@ -97,7 +97,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   `Y = Stmt`) is no cycle bound to them, even when a custom `peel` puts it in the graph (`E0275`);
   `<Wrap<Stmt> as Proj>::Y: Tr` works. A malformed hand-built graph (a node with an empty type or
   trait, an `in_module = true` node whose type is not a path, two `in_module = true` nodes with one
-  header) is a compile error. There is no `module = path` form.
+  header) is a compile error. Each such error comes with the module as given, its `#[decycle]`
+  markers taken, so code that uses the module's items gets no follow-on `E0432`. There is no
+  `module = path` form.
 
 ### Fixed
 

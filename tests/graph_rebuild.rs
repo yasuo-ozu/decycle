@@ -181,6 +181,57 @@ fn a_trait_not_routed_in_the_module_is_an_error() {
     );
 }
 
+/// A rebuild error comes with the module as given, its markers taken, from both engines. Emitted
+/// alone, the error left every use of the module's items unresolved (`E0432`), one more error each.
+#[test]
+fn an_error_comes_with_the_module_as_given() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle]
+            pub trait Other {}
+
+            pub struct Expr;
+            pub struct Stmt;
+
+            impl ::syan::Parse<u8> for Expr where Stmt: ::syan::Parse<u8> {}
+            impl ::syan::Parse<u8> for Stmt {}
+        }
+    };
+    let items = &m.content.as_ref().unwrap().1;
+    let graph = analyze_items(
+        items,
+        &traits(&[parse_quote!(::syan::Parse)]),
+        peel_generic_args,
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Other {}
+
+            pub struct Expr;
+            pub struct Stmt;
+
+            impl ::syan::Parse<u8> for Expr where Stmt: ::syan::Parse<u8> {}
+            impl ::syan::Parse<u8> for Stmt {}
+        }
+    };
+    let decycle: Path = parse_quote!(::decycle);
+    let outputs = [
+        decycle::structural::process_module_with_graph(m.clone(), &graph, &decycle),
+        decycle::ranked::process_module_with_graph(m.clone(), &graph, &decycle, 2, true),
+    ];
+    for out in outputs {
+        let out = out.to_string();
+        assert!(
+            out.contains("decycle: the trait `::syan::Parse<u8>` of the graph is not routed"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(&expected.to_token_stream().to_string()),
+            "{out}"
+        );
+    }
+}
+
 #[test]
 fn two_nodes_with_one_name_are_an_error() {
     let m: ItemMod = parse_quote! {

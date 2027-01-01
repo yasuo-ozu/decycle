@@ -63,15 +63,16 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// parameter that spells a node's trait by path is copied as written, and the engine reads it as
 /// an opt-out; spell such a bound bare. A bound on a projection that names no node type
 /// (`<Alias as Proj>::Y: Tr`) is no cycle bound to the engine, even when a custom `peel` puts it in
-/// the graph, and the cycle fails with `E0275`.
+/// the graph, and the cycle fails with `E0275`. A compile error of the rewrite comes with the module
+/// as given, its `#[decycle]` markers taken.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,
     decycle: &Path,
 ) -> TokenStream {
-    match crate::analysis::rebuild(module, graph, decycle) {
+    match crate::analysis::rebuild(module.clone(), graph, decycle) {
         Ok(module) => process_module(module, decycle),
-        Err(e) => e.to_compile_error(),
+        Err(e) => crate::analysis::with_module_as_given(e, module, decycle),
     }
 }
 

@@ -65,7 +65,7 @@ mod items;
 mod rebuild;
 
 pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
-pub(crate) use rebuild::rebuild;
+pub(crate) use rebuild::{rebuild, with_module_as_given};
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;
 

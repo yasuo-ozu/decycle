@@ -212,6 +212,19 @@ pub(crate) fn rebuild(mut module: ItemMod, graph: &Graph, decycle: &Path) -> syn
     Ok(module)
 }
 
+/// What `process_module_with_graph` gives when [`rebuild`] fails: the error, and `module` as given,
+/// its `#[decycle]` markers taken. Without the module, each use of one of its items would add an
+/// error of its own (`E0432`).
+pub(crate) fn with_module_as_given(
+    err: syn::Error,
+    module: ItemMod,
+    decycle: &Path,
+) -> proc_macro2::TokenStream {
+    let err = err.to_compile_error();
+    let module = crate::markers::without_markers(module, decycle);
+    quote! { #err #module }
+}
+
 /// A whole header as one string: `impl < S , A > Parse < A > for Expr < S >`.
 /// Two impls have one header when they have one string.
 fn header_key(

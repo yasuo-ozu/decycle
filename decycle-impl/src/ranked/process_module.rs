@@ -530,6 +530,9 @@ pub fn process_module_at(
 ///   whole header, is a compile error. An edge to an `in_module = true` node writes that impl's
 ///   self type and trait as they are, so add one by hand only for a bound spelled as them;
 /// - there is no `module = path` form.
+///
+/// Each of these compile errors comes with the module as given, its `#[decycle]` markers taken, so
+/// the code that uses its items gets no follow-on errors.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,
@@ -540,9 +543,9 @@ pub fn process_module_with_graph(
     if recurse_level == 0 {
         return recurse_level_zero(module, decycle);
     }
-    match crate::analysis::rebuild(module, graph, decycle) {
+    match crate::analysis::rebuild(module.clone(), graph, decycle) {
         Ok(module) => process_module(module, decycle, recurse_level, support_infinite_cycle),
-        Err(e) => e.to_compile_error(),
+        Err(e) => crate::analysis::with_module_as_given(e, module, decycle),
     }
 }
 

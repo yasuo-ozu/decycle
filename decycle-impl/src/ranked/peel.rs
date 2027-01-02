@@ -32,11 +32,16 @@
 //! `B`, and `B`'s premises do not reach the impl naming the pair. With `impl<X: Tr, Y> Tr for
 //! (X, Y)`, the edge is `B: Tr`. A demand on a part that is itself a wrapper is peeled the same
 //! way. When the impl's demands cannot be read, every member inside the wrapper is an edge.
+//!
+//! A member the impl's bodies call themselves is an edge too, whatever the wrapper's impl demands:
+//! `B.step(n)` beside `(Leaf, B): Tr` needs `B: Tr`, as it does without decycle. Without the edge
+//! the ranked copy of the body cannot tell the rank of the call (`E0283`). Only a call that plainly
+//! names the member counts (`directly_called`).
 
 use std::collections::HashSet;
 use syn::punctuated::Punctuated;
 use syn::{
-    GenericArgument, Ident, ItemImpl, PathArguments, Token, TraitBound, Type, TypeParamBound,
+    Expr, GenericArgument, Ident, ItemImpl, PathArguments, Token, TraitBound, Type, TypeParamBound,
     TypePath, WherePredicate,
 };
 use template_quote::quote;
@@ -72,6 +77,7 @@ pub(crate) fn peel_cyclic_bounds(
     let params = crate::names::type_param_idents(&item_impl.generics);
     // A type parameter that shadows a member's name would read as the member below.
     let shadows_member = params.iter().any(|p| cycle_self_heads.contains(p));
+    let called = directly_called(item_impl, all_traits, cycle_self_heads);
     let Some(where_clause) = &mut item_impl.generics.where_clause else {
         return;
     };
@@ -153,6 +159,13 @@ pub(crate) fn peel_cyclic_bounds(
             for w in wrappers {
                 let demands = whole_demands(&w, b);
                 cx.demanded_edges(&w, b, demands.members, 0, &mut edges);
+                // A member the bodies call themselves needs the edge anyway.
+                for t in cycle_types_within(&w, cycle_self_heads) {
+                    if crate::names::local_type_head_ident(&t).is_some_and(|h| called.contains(&h))
+                    {
+                        edges.add(&t, b);
+                    }
+                }
                 for (part, tb) in demands.premises {
                     whole.push(syn::parse_quote!(#binder #part: #tb));
                 }
@@ -174,6 +187,87 @@ pub(crate) fn peel_cyclic_bounds(
         }
     }
     where_clause.predicates = out;
+}
+
+/// The heads of the members that `im`'s bodies plainly call a method on: a method call whose
+/// receiver is the member's value (`B.step(n)`, `B(x).f()`, `B { .. }.f()`, `(&B).f()`), a
+/// qualified call on it (`<B as Tr>::f(..)`), or a call of a `#[decycle]` trait's method whose first
+/// argument is one (`Tr::f(&B, ..)`). A call on a local or a field of that type is not seen.
+fn directly_called(
+    im: &ItemImpl,
+    all_traits: &HashSet<Ident>,
+    heads: &HashSet<Ident>,
+) -> HashSet<Ident> {
+    struct Calls<'a> {
+        all_traits: &'a HashSet<Ident>,
+        heads: &'a HashSet<Ident>,
+        found: HashSet<Ident>,
+    }
+    impl Calls<'_> {
+        /// The member `e` plainly is a value of.
+        fn member_value(&self, e: &Expr) -> Option<Ident> {
+            match e {
+                Expr::Paren(p) => self.member_value(&p.expr),
+                Expr::Group(g) => self.member_value(&g.expr),
+                Expr::Reference(r) => self.member_value(&r.expr),
+                Expr::Path(p) if p.qself.is_none() => self.member(&p.path),
+                Expr::Struct(s) if s.qself.is_none() => self.member(&s.path),
+                Expr::Call(c) => match &*c.func {
+                    Expr::Path(p) if p.qself.is_none() => self.member(&p.path),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        fn member(&self, path: &syn::Path) -> Option<Ident> {
+            crate::names::bare_ident(path)
+                .filter(|i| self.heads.contains(*i))
+                .cloned()
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
+        fn visit_expr_method_call(&mut self, mc: &'ast syn::ExprMethodCall) {
+            if let Some(head) = self.member_value(&mc.receiver) {
+                self.found.insert(head);
+            }
+            syn::visit::visit_expr_method_call(self, mc);
+        }
+        fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+            if let Expr::Path(p) = &*c.func {
+                let mut trait_path = p.path.clone();
+                if let Some(q) = &p.qself {
+                    trait_path.segments =
+                        p.path.segments.iter().take(q.position).cloned().collect();
+                } else if trait_path.segments.len() > 1 {
+                    trait_path.segments.pop();
+                }
+                crate::names::strip_leading_self(&mut trait_path);
+                let cyclic = trait_path.leading_colon.is_none()
+                    && trait_path.segments.len() == 1
+                    && self.all_traits.contains(&trait_path.segments[0].ident);
+                let on = match &p.qself {
+                    Some(q) => crate::names::local_type_head_ident(&q.ty)
+                        .filter(|h| self.heads.contains(h)),
+                    None => c.args.first().and_then(|a| self.member_value(a)),
+                };
+                if let Some(head) = on.filter(|_| cyclic) {
+                    self.found.insert(head);
+                }
+            }
+            syn::visit::visit_expr_call(self, c);
+        }
+    }
+    let mut calls = Calls {
+        all_traits,
+        heads,
+        found: HashSet::new(),
+    };
+    for item in &im.items {
+        if let syn::ImplItem::Fn(f) = item {
+            syn::visit::Visit::visit_block(&mut calls, &f.block);
+        }
+    }
+    calls.found
 }
 
 /// The member edges of one predicate: each target in first-appearance order, with its bounds.

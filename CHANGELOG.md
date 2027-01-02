@@ -92,7 +92,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   at all for `impl<T, X, Y>`, `Term: Size<T>` for `impl<T, X: Size<T>, Y>`, and `Term: Other<T>`
   for `impl<T, X: Other<T>, Y>`. The last used to be read as `Term: Size<T>` too, and failed to
   compile. When decycle cannot read what the impl needs of a member, every member inside the
-  wrapper is bounded, as before.
+  wrapper is bounded, as before. So is a member that a body calls itself (`B.step(n)` beside
+  `(Leaf, B): Loop`), as Rust needs `B: Loop` there.
 - **A premise is copied by parameter name only where the cycle maps the parameter to itself.**
   Take `impl<T> Tr for A<T> where B<u8>: Tr, T: Clone`, `impl Tr for B<u8>`, and
   `impl<T> Tr for B<(T, u16)> where A<u16>: Tr`. The last one reaches `A<u16>`, so it needs

@@ -397,3 +397,65 @@ fn a_wrapper_whose_impl_is_outside_the_module_passes_on_the_premise() {
         assert_eq!(Term.size(&0u8, 100), 100);
     }
 }
+
+// `(Leaf, B): Loop` is kept whole, and the pair's impl bounds only its first element, so the bound
+// is no edge to `B`. But `A`'s body calls `B` itself, which needs `B: Loop`, as without decycle. So
+// `B` is an edge all the same. Without it the ranked copy of that call could not tell its rank
+// (`E0283`). Each way to call `B` plainly counts. The pair's impl still passes on nothing of `B`
+// for a body that does not call it (`a_tuple_whose_impl_needs_nothing_passes_on_nothing`).
+macro_rules! direct_call_beside_a_pair {
+    ($name:ident [$($args:tt)*] |$n:ident| $($call:tt)*) => {
+        under! { $name [$($args)*] {
+            #[decycle]
+            pub trait Loop { fn step(&self, n: u32) -> u32; }
+            pub struct A;
+            pub struct B;
+            pub struct Leaf;
+            impl Loop for Leaf { fn step(&self, _n: u32) -> u32 { 100 } }
+            impl<X: Loop, Y> Loop for (X, Y) { fn step(&self, n: u32) -> u32 { self.0.step(n) } }
+            impl Loop for A where (Leaf, B): Loop {
+                fn step(&self, $n: u32) -> u32 {
+                    if $n == 0 { (Leaf, B).step(0) } else { $($call)* + 1 }
+                }
+            }
+            impl Loop for B where A: Loop {
+                fn step(&self, n: u32) -> u32 { if n == 0 { 0 } else { A.step(n - 1) + 1 } }
+            }
+        } }
+    };
+}
+direct_call_beside_a_pair!(direct_method [] |n| B.step(n - 1));
+direct_call_beside_a_pair!(direct_method_l1[recurse_level = 1] | n | B.step(n - 1));
+direct_call_beside_a_pair!(direct_method_l2[recurse_level = 2] | n | B.step(n - 1));
+direct_call_beside_a_pair!(direct_method_structural[structural] | n | B.step(n - 1));
+direct_call_beside_a_pair!(direct_qualified [] |n| <B as Loop>::step(&B, n - 1));
+direct_call_beside_a_pair!(
+    direct_qualified_l1[recurse_level = 1] | n | <B as Loop>::step(&B, n - 1)
+);
+direct_call_beside_a_pair!(direct_trait_path [] |n| Loop::step(&B, n - 1));
+direct_call_beside_a_pair!(direct_trait_path_l1[recurse_level = 1] | n | Loop::step(&B, n - 1));
+
+macro_rules! direct_deep {
+    ($m:ident) => {
+        fresh(|| {
+            use $m::Loop as _;
+            assert_eq!($m::A.step(50), 150, "{}", stringify!($m));
+        });
+        fresh(|| {
+            use $m::Loop as _;
+            assert_eq!($m::B.step(51), 151, "{}", stringify!($m));
+        });
+    };
+}
+
+#[test]
+fn a_member_the_body_calls_beside_a_kept_pair_is_an_edge() {
+    direct_deep!(direct_method);
+    direct_deep!(direct_method_l1);
+    direct_deep!(direct_method_l2);
+    direct_deep!(direct_method_structural);
+    direct_deep!(direct_qualified);
+    direct_deep!(direct_qualified_l1);
+    direct_deep!(direct_trait_path);
+    direct_deep!(direct_trait_path_l1);
+}

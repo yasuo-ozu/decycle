@@ -60,7 +60,7 @@ macro_rules! eval_cycle {
 eval_cycle!(ranked_bare []
     Expr: [Eval for Expr where Term: Eval]
     Term: [Eval for Term where Expr: Eval]);
-eval_cycle!(structural_bare [structural]
+eval_cycle!(structural_bare [wrap_types]
     Expr: [Eval for Expr where Term: Eval]
     Term: [Eval for Term where Expr: Eval]);
 
@@ -114,7 +114,7 @@ macro_rules! leading_colon_cycle {
 }
 
 leading_colon_cycle!(ranked_leading_colon []);
-leading_colon_cycle!(structural_leading_colon[structural]);
+leading_colon_cycle!(structural_leading_colon[wrap_types]);
 
 macro_rules! eval_in {
     ($($m:ident),*) => {$({
@@ -192,7 +192,7 @@ macro_rules! dollar_crate_module {
 }
 
 dollar_crate_module!(ranked_dollar_crate []);
-dollar_crate_module!(structural_dollar_crate[structural]);
+dollar_crate_module!(structural_dollar_crate[wrap_types]);
 
 #[test]
 fn dollar_crate_module_path() {
@@ -249,7 +249,7 @@ macro_rules! generic_cycle {
 }
 
 generic_cycle!(ranked_generic []);
-generic_cycle!(structural_generic[structural]);
+generic_cycle!(structural_generic[wrap_types]);
 
 #[test]
 fn generic_module_types() {
@@ -370,7 +370,7 @@ macro_rules! shadowing {
 }
 
 shadowing!(ranked_shadowing []);
-shadowing!(structural_shadowing[structural]);
+shadowing!(structural_shadowing[wrap_types]);
 
 #[test]
 fn generic_parameter_shadows_module_type() {
@@ -429,7 +429,7 @@ macro_rules! used_trait {
 }
 
 used_trait!(ranked_used []);
-used_trait!(structural_used[structural]);
+used_trait!(structural_used[wrap_types]);
 
 #[test]
 fn trait_from_decycle_use() {
@@ -528,7 +528,7 @@ macro_rules! announced {
 }
 
 announced!(ranked_announced []);
-announced!(structural_announced[structural]);
+announced!(structural_announced[wrap_types]);
 
 #[test]
 fn announced_items_with_bare_fields() {
@@ -551,7 +551,7 @@ fn announced_items_with_bare_fields() {
 
 // ---- the structural engine passes a module without a cycle through, still qualified ----
 
-#[decycle::decycle(structural, module = crate::structural_no_cycle)]
+#[decycle::decycle(wrap_types, module = crate::structural_no_cycle)]
 pub mod structural_no_cycle {
     #[decycle::announce::announce(announce = ::decycle::announce)]
     pub struct Wrapper(
@@ -635,7 +635,7 @@ macro_rules! imported_absolute {
 }
 
 imported_absolute!(ranked_imported_absolute []);
-imported_absolute!(structural_imported_absolute[structural]);
+imported_absolute!(structural_imported_absolute[wrap_types]);
 
 #[test]
 fn absolute_paths_to_imports_stay_absolute() {

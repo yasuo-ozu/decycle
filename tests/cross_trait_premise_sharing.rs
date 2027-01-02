@@ -36,7 +36,7 @@ macro_rules! both {
                 use super::super::*;
                 $($items)*
             }
-            #[decycle::decycle(structural)]
+            #[decycle::decycle(wrap_types)]
             pub mod structural {
                 #[allow(unused_imports)]
                 use super::super::*;

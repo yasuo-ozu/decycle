@@ -1976,8 +1976,14 @@ fn ranked_rejects_recurse_level_zero() {
     let items = &module.content.as_ref().unwrap().1;
     let graph = analyze_items(items, &traits, peel_generic_args);
     let outputs = [
-        decycle::ranked::process_module_with_graph(module.clone(), &graph, &decycle, 0, true),
-        decycle::ranked::process_module(module.clone(), &decycle, 0, true),
+        decycle::unroll_traits::process_module_with_graph(
+            module.clone(),
+            &graph,
+            &decycle,
+            0,
+            true,
+        ),
+        decycle::unroll_traits::process_module(module.clone(), &decycle, 0, true),
     ];
     for out in outputs {
         let out = out.to_string();

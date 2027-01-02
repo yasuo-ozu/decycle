@@ -7,7 +7,7 @@
 //! It is the program behind the obligation-graph unit tests (`decycle-impl/src/analysis`). `Wrap`
 //! is a participant itself, and its bound must keep the nested `Stmt`/`Expr` endpoints.
 
-#[decycle::decycle(structural)]
+#[decycle::decycle(wrap_types)]
 mod structural {
     #[decycle]
     pub trait Tr {

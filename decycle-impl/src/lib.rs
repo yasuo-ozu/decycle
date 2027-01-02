@@ -186,7 +186,7 @@ fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     proc_macro_error::abort!(
         args,
         "#[decycle] takes no arguments on an item inside a #[decycle] module";
-        hint = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        hint = "engine options (`unroll_traits`, `wrap_types`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )
 }
 

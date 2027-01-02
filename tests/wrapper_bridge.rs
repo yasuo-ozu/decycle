@@ -92,7 +92,7 @@ macro_rules! pair {
 pair!(pair_ranked []);
 pair!(pair_module[module = crate::pair_module]);
 pair!(pair_bounded [support_infinite_cycle = false, recurse_level = 40]);
-pair!(pair_structural[structural]);
+pair!(pair_structural[wrap_types]);
 
 #[test]
 fn a_call_through_a_pair_with_a_foreign_part() {

@@ -17,7 +17,7 @@ fn traits(paths: &[Path]) -> HashSet<PathKey> {
 
 /// `module` through `structural::process_module_with_graph`, with `graph`.
 fn expanded_with(graph: &Graph, module: ItemMod) -> String {
-    decycle::structural::process_module_with_graph(module, graph, &parse_quote!(::decycle))
+    decycle::wrap_types::process_module_with_graph(module, graph, &parse_quote!(::decycle))
         .to_string()
 }
 
@@ -227,8 +227,8 @@ fn an_error_comes_with_the_module_as_given() {
     };
     let decycle: Path = parse_quote!(::decycle);
     let outputs = [
-        decycle::structural::process_module_with_graph(m.clone(), &graph, &decycle),
-        decycle::ranked::process_module_with_graph(m.clone(), &graph, &decycle, 2, true),
+        decycle::wrap_types::process_module_with_graph(m.clone(), &graph, &decycle),
+        decycle::unroll_traits::process_module_with_graph(m.clone(), &graph, &decycle, 2, true),
     ];
     for out in outputs {
         let out = out.to_string();

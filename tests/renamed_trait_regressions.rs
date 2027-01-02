@@ -63,7 +63,7 @@ macro_rules! local_name_is_the_original {
 }
 
 local_name_is_the_original!(decycle::decycle, ranked_local);
-local_name_is_the_original!(decycle::decycle(structural), structural_local);
+local_name_is_the_original!(decycle::decycle(wrap_types), structural_local);
 
 #[test]
 fn ranked_local_trait_named_like_the_original() {
@@ -120,7 +120,7 @@ macro_rules! chained_renames {
 }
 
 chained_renames!(decycle::decycle, ranked_chain);
-chained_renames!(decycle::decycle(structural), structural_chain);
+chained_renames!(decycle::decycle(wrap_types), structural_chain);
 
 #[test]
 fn ranked_chained_renames() {

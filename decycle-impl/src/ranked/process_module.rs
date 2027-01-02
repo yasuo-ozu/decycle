@@ -197,8 +197,8 @@ fn validate_impl_where_bounds(
                 if !head_ok && was_self_qualified {
                     abort!(
                         bounded_ty,
-                        "decycle: this cyclic bound's target is not a type the ranked engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through";
-                        help = "use `#[decycle(structural)]` (it forwards a wrapped bound via a blanket `impl<T: Tr> Tr for Box<T>`), spell the trait bare to state the bound as a premise on the original trait, or bound a bare cycle type instead"
+                        "decycle: this cyclic bound's target is not a type the `unroll_traits` engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through";
+                        help = "use `#[decycle(wrap_types)]` (it forwards a wrapped bound via a blanket `impl<T: Tr> Tr for Box<T>`), spell the trait bare to state the bound as a premise on the original trait, or bound a bare cycle type instead"
                     );
                 }
             }
@@ -705,7 +705,7 @@ fn process_module_inner(
                             abort!(
                                 a,
                                 "decycle: `#[track_caller]` on method `{}` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor", f.sig.ident;
-                                help = "use `#[decycle(structural)]`, or set `support_infinite_cycle = false`"
+                                help = "use `#[decycle(wrap_types)]`, or set `support_infinite_cycle = false`"
                             );
                         }
                     }

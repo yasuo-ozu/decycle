@@ -3,7 +3,7 @@
 
 use decycle::decycle;
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod sig {
     #[decycle]
     pub trait Tr {

@@ -133,9 +133,9 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// this engine follows bounds.
 ///
 /// The impl of each `in_module = true` node is found by its whole header (generic parameters, self
-/// type and trait, token for token), as `ranked::process_module_with_graph` finds it: impls with
-/// one header (one per `#[cfg]`, say) take the nodes of that header in order, or all take its one
-/// node. Each one is rewritten from the graph alone, as this engine rewrites an impl:
+/// type and trait, token for token), as `unroll_traits::process_module_with_graph` finds it: impls
+/// with one header (one per `#[cfg]`, say) take the nodes of that header in order, or all take its
+/// one node. Each one is rewritten from the graph alone, as this engine rewrites an impl:
 ///
 /// - Its view of the graph is the nodes reached from its node, not through the `in_module = true`
 ///   node of another impl with generic parameters (an elided lifetime in the header, as in
@@ -180,11 +180,11 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// associated type of a node on the impl's own cycle (`<Stmt as Tr>::Out: Clone`) is an error too:
 /// rustc would prove the node to read the type, which needs the impl again (`E0275`).
 ///
-/// A malformed graph is a compile error, as in `ranked::process_module_with_graph`: a node with an
-/// empty self type or trait, an `in_module = true` node whose self type is not a path, and two or
-/// more `in_module = true` nodes of one header with another number of impls. It comes with the
-/// module as given, its markers taken, and so do the errors above. There is no `module = path`
-/// form, and no `#[cfg]` is evaluated: each impl given is an impl of the module.
+/// A malformed graph is a compile error, as in `unroll_traits::process_module_with_graph`: a node
+/// with an empty self type or trait, an `in_module = true` node whose self type is not a path, and
+/// two or more `in_module = true` nodes of one header with another number of impls. It comes with
+/// the module as given, its markers taken, and so do the errors above. There is no
+/// `module = path` form, and no `#[cfg]` is evaluated: each impl given is an impl of the module.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,

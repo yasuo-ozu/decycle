@@ -1,5 +1,5 @@
 //! Shared harness for running a scenario under both engines: ranked (`#[decycle]`) and structural
-//! (`#[decycle(structural)]`). It lives in a subdirectory so cargo does not build it as its own
+//! (`#[decycle(wrap_types)]`). It lives in a subdirectory so cargo does not build it as its own
 //! test binary.
 
 /// Define a module `$name` twice — `$name::ranked` (ranked engine) and `$name::structural`
@@ -12,7 +12,7 @@ macro_rules! dual_mod {
             pub mod ranked {
                 $($items)*
             }
-            #[decycle::decycle(structural)]
+            #[decycle::decycle(wrap_types)]
             pub mod structural {
                 $($items)*
             }

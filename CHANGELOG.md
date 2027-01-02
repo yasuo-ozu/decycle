@@ -47,8 +47,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - Errors, each one alone: a type announced without its impls, a relative path in announced
     impls or in the rules of a trait brought in by `#[decycle] use`, `Self` in a rule, a rule that
     cannot be read, a bound that grows without end, and an impl whose bounds reach more than 1000
-    obligations. `flatten_bounds` cannot be combined with `structural`, `recurse_level` or
-    `support_infinite_cycle`, nor written on a trait.
+    obligations. `flatten_bounds` cannot be combined with `unroll_traits`, `wrap_types`,
+    `recurse_level` or `support_infinite_cycle`, nor written on a trait.
   - New hidden macro `decycle::__flatten_bounds`: the end of the announce chain that fetches what
     the `#[decycle] use` items of such a module name.
   - A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is
@@ -100,6 +100,29 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   with the module as given.
 - The error for an argument on an inner `#[decycle]` lists `flatten_bounds` among the engine
   options.
+
+### Changed
+
+- **The two engines are renamed after what they do to break a cycle.** The default engine, which
+  was called "ranked", is now `unroll_traits`: it copies each trait of the cycle once per depth
+  level, and each copy calls the level below. The structural engine is now `wrap_types`: it wraps
+  each type of the cycle in a `#[repr(transparent)]` twin type, and moves the impl onto the twin.
+  The engines themselves work as before. To migrate:
+  - `#[decycle(structural)]` → `#[decycle(wrap_types)]`, and `decycle::check(structural)` →
+    `decycle::check(wrap_types)`.
+  - `decycle::ranked` → `decycle::unroll_traits`, and `decycle::structural` →
+    `decycle::wrap_types` (the `api` feature).
+  - The old names still work, but they are deprecated, and a later release will remove them. The
+    keyword `structural` gives a deprecation warning at the keyword
+    (``use of deprecated constant `m::_::structural`: `#[decycle(structural)]` is renamed
+    `#[decycle(wrap_types)]` ``). `#[allow(deprecated)]` on the module silences it. The old modules
+    warn where they are named themselves (`use decycle::structural;`), but not on a path through
+    them (`decycle::structural::process_module`).
+  - The default engine can also be named: `#[decycle(unroll_traits)]` is the same as `#[decycle]`,
+    and `decycle::check(unroll_traits)` is the same as `decycle::check`. It cannot be combined with
+    `wrap_types`.
+  - Error messages use the new names: `#[decycle(wrap_types)]: ..` instead of
+    `#[decycle(structural)]: ..`, and "the `unroll_traits` engine" instead of "the ranked engine".
 
 ## [0.9.2] — 2027-01-02
 

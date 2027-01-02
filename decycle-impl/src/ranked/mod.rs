@@ -1,5 +1,9 @@
-//! The default ranked engine's programmatic API. Most users want the `#[decycle]` attribute.
-//! These entry points are for macro authors and tooling built on decycle.
+//! The programmatic API of the default `unroll_traits` engine (`decycle::unroll_traits`). Most
+//! users want the `#[decycle]` attribute. These entry points are for macro authors and tooling
+//! built on decycle.
+//!
+//! The engine copies each trait of the cycle once per depth level (the ranked twin traits), and
+//! each copy calls the level below, so no trait obligation is circular.
 
 pub mod finalize;
 pub(crate) mod helper;

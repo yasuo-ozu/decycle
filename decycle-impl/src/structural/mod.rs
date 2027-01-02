@@ -1,8 +1,10 @@
-//! The structural engine (`#[decycle(structural)]`). It breaks a trait-obligation cycle by giving
-//! each cycle member a `#[repr(transparent)]` terminator `__XxxTerm`. The terminator carries the
-//! trait impl, and the natural type's impl layout-casts to it. It emits no runtime machinery.
+//! The `wrap_types` engine (`#[decycle(wrap_types)]`, `decycle::wrap_types`). It breaks a
+//! trait-obligation cycle by wrapping each cycle member in a `#[repr(transparent)]` twin type, the
+//! terminator `__XxxTerm`. The impl moves onto the terminator, and the natural type's impl
+//! layout-casts to it. It emits no runtime machinery.
 //!
-//! Only impls of traits marked `#[decycle]` in the module take part, as in the ranked engine.
+//! Only impls of traits marked `#[decycle]` in the module take part, as in the `unroll_traits`
+//! engine.
 //!
 //! A method bound that mentions `Self` (`fn apply<F: Fn(&Self)>`) is rejected. The method is
 //! emitted twice, once per `Self`, and one caller-supplied `F` cannot satisfy both. The error
@@ -31,13 +33,13 @@ pub(crate) use codegen::*;
 pub(crate) use collect::*;
 pub(crate) use rho::*;
 
-/// Apply `#[decycle(structural)]` to `module`, for macro authors. `decycle` is the path to the
+/// Apply `#[decycle(wrap_types)]` to `module`, for macro authors. `decycle` is the path to the
 /// decycle crate; its first segment is used to recognise `#[<crate>::decycle]` on inner items.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
     expand_or_fall_back(module, decycle, None)
 }
 
-/// `process_module` for `#[decycle(structural, module = path)]`.
+/// `process_module` for `#[decycle(wrap_types, module = path)]`.
 ///
 /// `module_path` must be absolute (`crate::..`, `$crate::..` or `::..`), have no generic
 /// arguments, and end in the module's name; otherwise this aborts. The cycle is solved on the
@@ -51,7 +53,7 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 
 /// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
 ///
-/// The module is rewritten from `graph` first, as `crate::ranked::process_module_with_graph` does,
+/// The module is rewritten from `graph` first, as `unroll_traits::process_module_with_graph` does,
 /// with the same limits: the impl of each `in_module = true` node (found by its whole header) gets
 /// its trait spelled bare, and its self type too when it is written `self::X` (node types in their
 /// arguments too), and its where clause replaced by the node's where clause and one bound for each
@@ -148,7 +150,7 @@ fn expand(
         None => {
             return Err(syn::Error::new(
                 module.span(),
-                "#[decycle(structural)] must be applied to an inline module with a body",
+                "#[decycle(wrap_types)] must be applied to an inline module with a body",
             ))
         }
     };

@@ -2556,8 +2556,8 @@ pub(crate) fn check_no_impl_trait_output_in(trait_: &ItemTrait) {
 /// `#[decycle] use` checks them again when it receives the trait; running them here puts the
 /// error at the trait. Aborts at the first violation.
 ///
-/// These are the ranked engine's rules, the stricter set. Use `check_trait_structural` for a
-/// trait meant for `#[decycle(structural)]` only.
+/// These are the `unroll_traits` engine's rules, the stricter set. Use `check_trait_structural`
+/// for a trait meant for `#[decycle(wrap_types)]` only.
 ///
 /// Behind `decycle::check`, which an announced trait lists among the options of `#[announce]`.
 pub fn check_trait(trait_: &ItemTrait) {
@@ -2565,11 +2565,11 @@ pub fn check_trait(trait_: &ItemTrait) {
     check_no_impl_trait_output_in(trait_);
 }
 
-/// `check_trait` for a trait used with `#[decycle(structural)]`: only the rules both engines share
-/// (no `async fn`, no return-position `impl Trait`). Param defaults are allowed: the structural
+/// `check_trait` for a trait used with `#[decycle(wrap_types)]`: only the rules both engines share
+/// (no `async fn`, no return-position `impl Trait`). Param defaults are allowed: the `wrap_types`
 /// engine adds no rank argument.
 ///
-/// Behind `decycle::check(structural)`.
+/// Behind `decycle::check(wrap_types)`.
 pub fn check_trait_structural(trait_: &ItemTrait) {
     check_no_impl_trait_output_in(trait_);
 }

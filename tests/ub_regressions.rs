@@ -276,7 +276,7 @@ fn floor_crossing_preserves_fn_pointer_provenance() {
 // The plain `fn(&Self)` pointer cast is ABI-compatible. It is tested too, to keep it that way.
 // =================================================================================================
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod dyn_arg {
     #[decycle]
     pub trait Vis {

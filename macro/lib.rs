@@ -15,7 +15,13 @@ struct Args {
     decycle: Option<Path>,
     recurse_level: Option<usize>,
     support_infinite_cycle: Option<bool>,
+    /// `unroll_traits`: the default engine, named.
+    unroll_traits: bool,
+    /// `wrap_types`, or `structural`, its old name.
     structural: bool,
+    /// The span of the first `structural`, where the deprecation warning points.
+    structural_alias: Option<proc_macro2::Span>,
+    /// `flatten_bounds`: the flatten-bounds engine.
     flatten_bounds: bool,
     /// `module = path`, checked by `decycle_impl::module_path_error`.
     module: Option<Path>,
@@ -39,7 +45,9 @@ impl Parse for Args {
             decycle: None,
             recurse_level: None,
             support_infinite_cycle: None,
+            unroll_traits: false,
             structural: false,
+            structural_alias: None,
             flatten_bounds: false,
             module: None,
             duplicate: None,
@@ -50,17 +58,33 @@ impl Parse for Args {
         syn::custom_keyword!(alter_macro_name);
         syn::custom_keyword!(recurse_level);
         syn::custom_keyword!(support_infinite_cycle);
+        syn::custom_keyword!(unroll_traits);
+        syn::custom_keyword!(wrap_types);
         syn::custom_keyword!(structural);
         syn::custom_keyword!(flatten_bounds);
         syn::custom_keyword!(module);
         while !input.is_empty() {
             let lookahead = input.lookahead1();
-            if lookahead.peek(structural) {
+            if lookahead.peek(unroll_traits) {
+                let kw: unroll_traits = input.parse()?;
+                if args.unroll_traits {
+                    args.note_duplicate(kw.span, "unroll_traits");
+                }
+                args.unroll_traits = true;
+            } else if lookahead.peek(wrap_types) {
+                let kw: wrap_types = input.parse()?;
+                if args.structural {
+                    args.note_duplicate(kw.span, "wrap_types");
+                }
+                args.structural = true;
+            } else if input.peek(structural) {
+                // The old name of `wrap_types`. It still works, with a deprecation warning.
                 let kw: structural = input.parse()?;
                 if args.structural {
                     args.note_duplicate(kw.span, "structural");
                 }
                 args.structural = true;
+                args.structural_alias.get_or_insert(kw.span);
             } else if lookahead.peek(flatten_bounds) {
                 let kw: flatten_bounds = input.parse()?;
                 if args.flatten_bounds {
@@ -127,7 +151,7 @@ impl Parse for Args {
             } else {
                 abort!(
                     input.span(),
-                    "keyword arguments should be one of 'decycle', 'module', 'recurse_level', 'support_infinite_cycle', 'structural', 'flatten_bounds'"
+                    "keyword arguments should be one of 'decycle', 'module', 'recurse_level', 'support_infinite_cycle', 'unroll_traits', 'wrap_types', 'flatten_bounds'"
                 )
             }
             if input.parse::<Token![,]>().is_err() {
@@ -215,7 +239,7 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
         if let Some(span) = pending_decycle_attr(&module.attrs, &decycle_path) {
             abort!(span, "#[decycle] is already applied to this module")
         }
-        // Both engines reject `mod m;` and `mod m {}`: there is nothing to expand.
+        // Every engine rejects `mod m;` and `mod m {}`: there is nothing to expand.
         if module
             .content
             .as_ref()
@@ -235,13 +259,27 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
             .as_ref()
             .and_then(|path| decycle_impl::module_path_error(path, &module.ident));
         let module_path = args.module.as_ref().filter(|_| module_path_error.is_none());
+        if args.unroll_traits && args.structural {
+            abort!(
+                Span::call_site(),
+                "`unroll_traits` and `wrap_types` are two engines: pick one"
+            )
+        }
         let ret = if args.flatten_bounds {
             // The flatten-bounds engine only rewrites `where` clauses: there is no other engine to
             // pick, and no rank.
-            if args.structural {
+            let other = if args.unroll_traits {
+                Some("unroll_traits")
+            } else if args.structural {
+                Some("wrap_types")
+            } else {
+                None
+            };
+            if let Some(other) = other {
                 abort!(
                     Span::call_site(),
-                    "`flatten_bounds` and `structural` are two engines: pick one"
+                    "`flatten_bounds` and `{}` are two engines: pick one",
+                    other
                 )
             }
             if args.recurse_level.is_some() || args.support_infinite_cycle.is_some() {
@@ -257,11 +295,11 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                 None => process_module_flatten_bounds(module, &decycle_path),
             }
         } else if args.structural {
-            // The structural engine has no ranks, so these options do not apply.
+            // The `wrap_types` engine has no ranks, so these options do not apply.
             if args.recurse_level.is_some() || args.support_infinite_cycle.is_some() {
                 abort!(
                     Span::call_site(),
-                    "recurse_level / support_infinite_cycle are not supported with `structural`"
+                    "recurse_level / support_infinite_cycle are not supported with `wrap_types`"
                 )
             }
             match module_path {
@@ -287,6 +325,18 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                 }
             }
         };
+        // The old keyword warns inside the module, where `#[allow(deprecated)]` on it applies.
+        let ret = match args.structural_alias {
+            Some(span) => push_into_module(
+                ret,
+                deprecation_use(
+                    span,
+                    "`#[decycle(structural)]` is renamed `#[decycle(wrap_types)]`; the old name \
+                     will be removed in a later release",
+                ),
+            ),
+            None => ret,
+        };
         // Process first, so the dummy is the valid expanded module. Then reject bad arguments:
         // their abort does not cascade.
         set_dummy(quote!(#ret));
@@ -301,8 +351,14 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
             abort!(span, "#[decycle] is already applied to this trait")
         }
         // The engine options belong to the module; on a trait they would be dropped silently.
-        let module_only = if args.structural {
-            Some("structural")
+        let module_only = if args.unroll_traits {
+            Some("unroll_traits")
+        } else if args.structural {
+            Some(if args.structural_alias.is_some() {
+                "structural"
+            } else {
+                "wrap_types"
+            })
         } else if args.flatten_bounds {
             Some("flatten_bounds")
         } else if args.recurse_level.is_some() {
@@ -372,8 +428,8 @@ pub fn __flatten_bounds(input: TokenStream) -> TokenStream {
 }
 
 /// `#[announce(.., decycle::check)]` calls this once, through `announce::check::checker`, with the
-/// arguments (none, or `structural`). It sees the trait as written: `#[cfg]` inside it is not
-/// evaluated yet. It cannot be called by hand.
+/// arguments (none, `unroll_traits` or `wrap_types`). It sees the trait as written: `#[cfg]` inside
+/// it is not evaluated yet. It cannot be called by hand.
 #[proc_macro_error]
 #[proc_macro]
 pub fn check(input: TokenStream) -> TokenStream {
@@ -384,15 +440,21 @@ pub fn check(input: TokenStream) -> TokenStream {
         set_dummy(query.answer(&[]));
     }
     announce::check::checker(input, &[], |c| {
-        let structural = parse_check_args(&c.args)?;
+        let engine = parse_check_args(&c.args)?;
         match &c.item {
             Item::Trait(item_trait) => {
-                if structural {
-                    check_trait_structural(item_trait);
-                } else {
-                    check_trait(item_trait);
+                match engine {
+                    CheckEngine::UnrollTraits => check_trait(item_trait),
+                    _ => check_trait_structural(item_trait),
                 }
-                Ok(proc_macro2::TokenStream::new())
+                Ok(match engine {
+                    CheckEngine::Structural(span) => deprecation_use(
+                        span,
+                        "`decycle::check(structural)` is renamed `decycle::check(wrap_types)`; \
+                         the old name will be removed in a later release",
+                    ),
+                    _ => proc_macro2::TokenStream::new(),
+                })
             }
             other => Err(Error::new(
                 // The item's first token: one token, so the position does not need span joining.
@@ -407,19 +469,82 @@ pub fn check(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Parses the arguments of `decycle::check(..)`: none (the ranked engine's rules) or `structural`.
-/// Returns whether it was `structural`.
-fn parse_check_args(args: &proc_macro2::TokenStream) -> Result<bool> {
+/// Whose rules `decycle::check(..)` applies.
+#[derive(Clone, Copy)]
+enum CheckEngine {
+    /// No argument, or `unroll_traits`.
+    UnrollTraits,
+    WrapTypes,
+    /// `structural`, the old name of `wrap_types`, at this span.
+    Structural(proc_macro2::Span),
+}
+
+/// Parses the arguments of `decycle::check(..)`: none or `unroll_traits` (the default engine's
+/// rules), or `wrap_types` (`structural` is its old name).
+fn parse_check_args(args: &proc_macro2::TokenStream) -> Result<CheckEngine> {
     if args.is_empty() {
-        return Ok(false);
+        return Ok(CheckEngine::UnrollTraits);
     }
+    syn::custom_keyword!(unroll_traits);
+    syn::custom_keyword!(wrap_types);
     syn::custom_keyword!(structural);
-    syn::parse2::<structural>(args.clone())
-        .map(|_| true)
-        .map_err(|e| {
-            Error::new(
+    let parser = |input: ParseStream| {
+        let engine = if input.peek(unroll_traits) {
+            input.parse::<unroll_traits>()?;
+            CheckEngine::UnrollTraits
+        } else if input.peek(wrap_types) {
+            input.parse::<wrap_types>()?;
+            CheckEngine::WrapTypes
+        } else {
+            CheckEngine::Structural(input.parse::<structural>()?.span)
+        };
+        Ok(engine)
+    };
+    syn::parse::Parser::parse2(parser, args.clone()).map_err(|e| {
+        Error::new(
             e.span(),
-            "`decycle::check` takes no argument, or `structural` (`decycle::check(structural)`)",
+            "`decycle::check` takes no argument, `unroll_traits` or `wrap_types` (`decycle::check(wrap_types)`)",
         )
-        })
+    })
+}
+
+/// A use of a `#[deprecated]` constant, spanned at `span`, so that rustc warns there with `note`.
+/// A proc macro cannot emit a warning on stable Rust; this is the usual way round it. As an item,
+/// it takes the lint level of the module it is put in.
+fn deprecation_use(span: proc_macro2::Span, note: &str) -> proc_macro2::TokenStream {
+    let name = Ident::new("structural", span);
+    quote! {
+        const _: () = {
+            #[deprecated(note = #note)]
+            #[allow(non_upper_case_globals)]
+            const #name: () = ();
+            #name
+        };
+    }
+}
+
+/// `module`, an expanded `mod m { .. }` with its attributes, with `item` added at the end of its
+/// body. If no body is found, `item` goes after it.
+fn push_into_module(
+    module: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    use proc_macro2::{Delimiter, Group, TokenTree};
+    let mut tokens: Vec<TokenTree> = module.into_iter().collect();
+    let body = (2..tokens.len()).find(|&i| {
+        matches!(&tokens[i - 2], TokenTree::Ident(kw) if kw == "mod")
+            && matches!(&tokens[i - 1], TokenTree::Ident(_))
+            && matches!(&tokens[i], TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+    });
+    match body.map(|i| (i, &tokens[i])) {
+        Some((i, TokenTree::Group(group))) => {
+            let mut stream = group.stream();
+            stream.extend(item);
+            let mut body = Group::new(Delimiter::Brace, stream);
+            body.set_span(group.span());
+            tokens[i] = TokenTree::Group(body);
+            tokens.into_iter().collect()
+        }
+        _ => tokens.into_iter().chain(item).collect(),
+    }
 }

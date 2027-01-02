@@ -34,8 +34,8 @@
 //! prefix is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled
 //! decides nothing else.
 //!
-//! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
-//! graph, and solve the cycle it describes, not the one the module's spelling describes.
+//! `unroll_traits::process_module_with_graph` and `wrap_types::process_module_with_graph` take such
+//! a graph, and solve the cycle it describes, not the one the module's spelling describes.
 //!
 //! ```text
 //! mod ast {

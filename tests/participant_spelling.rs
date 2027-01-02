@@ -63,9 +63,9 @@ macro_rules! self_spelled {
 }
 
 self_spelled!(ranked_self []);
-self_spelled!(structural_self[structural]);
+self_spelled!(structural_self[wrap_types]);
 self_spelled!(ranked_self_module[module = crate::ranked_self_module]);
-self_spelled!(structural_self_module [structural, module = crate::structural_self_module]);
+self_spelled!(structural_self_module [wrap_types, module = crate::structural_self_module]);
 
 #[test]
 fn self_qualified_participants() {
@@ -139,9 +139,9 @@ macro_rules! path_self_type {
 }
 
 path_self_type!(ranked_path_self_type []);
-path_self_type!(structural_path_self_type[structural]);
+path_self_type!(structural_path_self_type[wrap_types]);
 path_self_type!(ranked_path_self_type_module[module = crate::ranked_path_self_type_module]);
-path_self_type!(structural_path_self_type_module [structural, module = crate::structural_path_self_type_module]);
+path_self_type!(structural_path_self_type_module [wrap_types, module = crate::structural_path_self_type_module]);
 
 #[test]
 fn path_spelled_self_type_is_not_the_member() {
@@ -212,7 +212,7 @@ macro_rules! foreign_wrapper {
 }
 
 foreign_wrapper!(ranked_foreign_wrapper []);
-foreign_wrapper!(structural_foreign_wrapper[structural]);
+foreign_wrapper!(structural_foreign_wrapper[wrap_types]);
 
 #[test]
 fn foreign_wrapper_sharing_a_members_name() {
@@ -353,7 +353,7 @@ macro_rules! forwarded_parts {
 }
 
 forwarded_parts!(ranked_forwarded_parts []);
-forwarded_parts!(structural_forwarded_parts[structural]);
+forwarded_parts!(structural_forwarded_parts[wrap_types]);
 
 #[test]
 fn wrapped_bound_with_a_member_free_part() {
@@ -406,7 +406,7 @@ macro_rules! announced_self_path {
 }
 
 announced_self_path!(ranked_announced_self_path[module = crate::ranked_announced_self_path]);
-announced_self_path!(structural_announced_self_path [structural, module = crate::structural_announced_self_path]);
+announced_self_path!(structural_announced_self_path [wrap_types, module = crate::structural_announced_self_path]);
 
 #[test]
 fn self_path_is_qualified_for_announce() {

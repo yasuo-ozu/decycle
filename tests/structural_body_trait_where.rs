@@ -24,7 +24,7 @@ impl HasOut for Tag {
 
 pub struct Wrap<T>(pub T);
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod ret {
     use super::{HasOut, Wrap};
 
@@ -96,7 +96,7 @@ fn the_cycle_still_works_through_a_leaf() {
 
 // An argument position projects too. A where-predicate not about a param (`Wrap<A>: Clone`) must
 // also reach the declaration, and must not be taken for a cycle edge.
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod arg {
     use super::{HasOut, Wrap};
 
@@ -145,7 +145,7 @@ fn an_argument_may_project_through_a_param_bound() {
 }
 
 // As `ret`, with the param bounded inline: `impl<A: HasOut<Out = i64>>`.
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod inline_ret {
     use super::HasOut;
 
@@ -202,7 +202,7 @@ impl Delims for Brackets {
     type Open = premise::Paren;
 }
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod premise {
     use super::Delims;
     use core::marker::PhantomData;
@@ -262,7 +262,7 @@ impl Delims for str {
     type Open = unsized_short::Paren;
 }
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod unsized_short {
     use super::Delims;
     use core::marker::PhantomData;
@@ -320,7 +320,7 @@ impl Delims for Braces {
     type Open = outlives::Paren;
 }
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod outlives {
     use super::Delims;
     use core::marker::PhantomData;

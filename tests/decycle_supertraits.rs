@@ -78,8 +78,8 @@ macro_rules! body_calls {
 body_calls!(ranked_body [] Base);
 body_calls!(ranked_body_self [] self::Base);
 body_calls!(ranked_body_module [module = crate::ranked_body_module] Base);
-body_calls!(structural_body [structural] Base);
-body_calls!(structural_body_self [structural] self::Base);
+body_calls!(structural_body [wrap_types] Base);
+body_calls!(structural_body_self [wrap_types] self::Base);
 // Bounded: no re-entry registry, so only a depth within `recurse_level`.
 body_calls!(ranked_body_bounded [recurse_level = 12, support_infinite_cycle = false] Base);
 
@@ -231,7 +231,7 @@ macro_rules! chain {
 
 chain!(ranked_chain []);
 chain!(ranked_chain_module[module = crate::ranked_chain_module]);
-chain!(structural_chain[structural]);
+chain!(structural_chain[wrap_types]);
 
 #[test]
 fn supertrait_chains_and_several_supertraits() {
@@ -340,7 +340,7 @@ macro_rules! generic {
 
 generic!(ranked_generic []);
 generic!(ranked_generic_module[module = crate::ranked_generic_module]);
-generic!(structural_generic[structural]);
+generic!(structural_generic[wrap_types]);
 
 #[test]
 fn generic_impls_and_generic_supertraits() {

@@ -28,8 +28,8 @@ All features are on by default. A normal `std` user needs none of these flags.
 
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
-| `std` | on | Drops the re-entry registry, a `thread_local!` map. The ranked engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The structural engine is not affected. |
-| `api` | on | Drops `decycle::{ranked, structural, flatten_bounds, analysis}`, the engines' entry points for macro authors. `no_std` needs it off. |
+| `std` | on | Drops the re-entry registry, a `thread_local!` map. The `unroll_traits` engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The `wrap_types` engine is not affected. |
+| `api` | on | Drops `decycle::{unroll_traits, wrap_types, flatten_bounds}`, the engines' entry points for macro authors (and their old names, `decycle::{ranked, structural}`), and `decycle::analysis`. `no_std` needs it off. |
 | `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
 
 **`no_std` needs `default-features = false`.** With the default features, `api` pulls
@@ -186,11 +186,21 @@ mod cycle {
 
 ## Two algorithms
 
-`#[decycle]` on a module uses one of two engines: the default **ranked** engine, or the
-**structural** engine with `#[decycle(structural)]`. A third engine, `#[decycle(flatten_bounds)]`, works
-in another way: see [The flatten-bounds engine](#the-flatten-bounds-engine).
+`#[decycle]` on a module uses one of two engines. Each is named by what it does to break the cycle:
 
-| | `#[decycle]` (ranked) | `#[decycle(structural)]` |
+- **`unroll_traits`**, the default (`#[decycle]`, or `#[decycle(unroll_traits)]`), copies each
+  trait of the cycle once per depth level. Each copy calls the level below, so no obligation is
+  circular.
+- **`wrap_types`** (`#[decycle(wrap_types)]`) wraps each type of the cycle in a
+  `#[repr(transparent)]` twin type, and moves the impl onto the twin, without its cyclic bounds.
+
+A third engine, `#[decycle(flatten_bounds)]`, works in another way: see
+[The flatten-bounds engine](#the-flatten-bounds-engine).
+
+`structural` is the old name of `wrap_types`. `#[decycle(structural)]` still works, but it warns,
+and it will be removed in a later release.
+
+| | `#[decycle]` (`unroll_traits`) | `#[decycle(wrap_types)]` |
 | --- | --- | --- |
 | Deep-recursion **runtime cost** | not zero-cost | **zero-cost** |
 | **Unbounded depth** | only when `support_infinite_cycle = true` | always |
@@ -205,7 +215,7 @@ in another way: see [The flatten-bounds engine](#the-flatten-bounds-engine).
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
 | Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | only through the trait's path (`<Stmt as crate::m::Tr>::run(..)`); by the bare name it is an opaque projection | **✓** |
 
-> **Note on closures (ranked engine, unbounded mode only).** With `support_infinite_cycle = true`
+> **Note on closures (`unroll_traits`, unbounded mode only).** With `support_infinite_cycle = true`
 > (the default), a cyclic method whose generic argument is a closure or an `async` block panics on
 > its first call. The message contains "anonymous type". Named functions work. A non-capturing
 > closure works once you cast it to a function pointer:
@@ -240,14 +250,14 @@ in another way: see [The flatten-bounds engine](#the-flatten-bounds-engine).
 > ```
 >
 > A capturing closure cannot be cast to a `fn` pointer. Pass its captures as normal arguments, or
-> use `support_infinite_cycle = false`, which accepts closures. The structural engine accepts them
-> too.
+> use `support_infinite_cycle = false`, which accepts closures. The `wrap_types` engine accepts
+> them too.
 
 ## How the engines work
 
 <details>
 
-<summary>Ranked traits</summary>
+<summary>Unroll traits (`#[decycle]`)</summary>
 
 **The idea.** Each trait in the cycle gets a hidden "Ranked" twin with one extra type parameter,
 the rank. The rank stands for the remaining recursion depth. Your impls are copied for the ranks,
@@ -390,14 +400,14 @@ module can be called by path only:
 
 
 <details>
-<summary> The structural unroll (`#[decycle(structural)]`) </summary>
+<summary>Wrap types (`#[decycle(wrap_types)]`)</summary>
 
 This engine emits **nothing for run time**. Everything is resolved at compile time.
 
 ```rust
 # use decycle::decycle;
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod ast {
     #[decycle]
     pub trait Eval {
@@ -503,7 +513,7 @@ mod ast {
 - self, multi-type, multi-root and **cross-trait** cycles;
 - every receiver: `&self`, `&mut self`, `self`, `self: Box<Self>`;
 - method generics, but not one whose bound mentions `Self` (`F: Fn(&Self)`). Use `fn(&Self)`,
-  `&dyn Fn(&Self)`, or the ranked engine;
+  `&dyn Fn(&Self)`, or the `unroll_traits` engine;
 - argument-position `impl Trait`, destructured parameters, associated types and consts;
 - several `#[decycle]` traits on one type, and `unsafe` traits;
 - a third-party trait brought in with `#[decycle] use` and implemented for your own types;
@@ -512,7 +522,7 @@ mod ast {
   `Box<T>: Tr` holds for every `T: Tr`.
 
 **Limitations.** The cast works on one concrete type, so a cycle cannot recurse across **several
-instantiations** of a generic method. Use the ranked engine for that. See
+instantiations** of a generic method. Use the `unroll_traits` engine for that. See
 [Two algorithms](#two-algorithms) for the full comparison.
 
 </details>
@@ -845,15 +855,17 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
 ## Attribute Arguments
 
 - **Module**:
-  - `#[decycle::decycle(structural | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
-  - `structural`: use the structural engine instead of the ranked one (see
-    [Two algorithms](#two-algorithms)). It cannot be combined with `recurse_level` or
-    `support_infinite_cycle`.
+  - `#[decycle::decycle(unroll_traits | wrap_types | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+  - `unroll_traits`: use the default engine (see [Two algorithms](#two-algorithms)). Writing it is
+    optional.
+  - `wrap_types`: use the `wrap_types` engine instead. It cannot be combined with `unroll_traits`,
+    `recurse_level` or `support_infinite_cycle`. Its old name, `structural`, still works, with a
+    deprecation warning.
   - `flatten_bounds`: use the flatten-bounds engine (see
     [The flatten-bounds engine](#the-flatten-bounds-engine)). It cannot be combined with
-    `structural`, `recurse_level` or `support_infinite_cycle`.
-  - `recurse_level`: the expansion depth (default 10, at least 1). Ranked engine only.
-  - `support_infinite_cycle`: let recursion go past the floor (default `true`). Ranked engine
+    `unroll_traits`, `wrap_types`, `recurse_level` or `support_infinite_cycle`.
+  - `recurse_level`: the expansion depth (default 10, at least 1). `unroll_traits` only.
+  - `support_infinite_cycle`: let recursion go past the floor (default `true`). `unroll_traits`
     only.
   - `decycle`: the path to this crate, if it is not `::decycle`.
   - `module`: the absolute path of the annotated module, such as `module = crate::path::to::m`
@@ -865,17 +877,17 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
     still use bare names. Fn bodies, macro invocations, nested modules, imported names and names
     shadowed by a generic parameter are left as written. The rewrite reads syntax only: a type
     under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
-  - The module must be inline and must not be empty. The ranked and flatten-bounds engines also
-    need a `#[decycle]` trait or `use` in it (an error otherwise); the structural engine leaves a
-    module without one unchanged.
+  - The module must be inline and must not be empty. The `unroll_traits` and `flatten_bounds`
+    engines also need a `#[decycle]` trait or `use` in it (an error otherwise); the `wrap_types`
+    engine leaves a module without one unchanged.
 - **Naming cycle participants** (all engines):
   - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait
     or type written as another path (`impl crate::m::Eval for X`, `impl super::Eval for X`,
     `where crate::m::Term: Eval`) is the **opt-out**. It is left as written, so a cycle through it
-    fails with `E0275`, which with the ranked engine may name internal `…Ranked` traits. For bounds
-    on wrapper types, see *Bounds on wrapper types* above.
-  - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
+    fails with `E0275`, which with the `unroll_traits` engine may name internal `…Ranked` traits.
+    For bounds on wrapper types, see *Bounds on wrapper types* above.
+  - With `module`, the `unroll_traits` engine reports such a cycle itself when it is sure of it: a bound
     that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
     `C`'s impl leads back to the impl with the bound through impls without generics:
 
@@ -898,7 +910,8 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
     options, write `#[decycle::announce::announce(announce = ::decycle::announce, ..)]` instead.
   - `decycle::check` (optional, an option of `#[announce]`) rejects at the trait definition what a
     module cannot accept: `async fn`, return-position `impl Trait`, and defaulted generics.
-    `decycle::check(structural)` allows defaulted generics.
+    `decycle::check(wrap_types)` allows defaulted generics (`structural` is its old name, and
+    `decycle::check(unroll_traits)` is the same as `decycle::check`).
   - `meta = decycle::rules((<pattern>) => { <predicates> }, ...)` (an option of `#[announce]`):
     the rules of the trait, which the flatten-bounds engine follows a bound through (see
     [Rules](#rules)). The other engines ignore them.

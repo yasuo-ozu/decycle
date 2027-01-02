@@ -156,12 +156,12 @@ mod arguments {
     // On a trait, this option used to be dropped silently.
     #[subcrate(
         ::decycle,
-        should_error = "`structural` applies to a `#[decycle]` module, not a trait",
+        should_error = "`wrap_types` applies to a `#[decycle]` module, not a trait",
         should_error = "write it on the enclosing `#[decycle] mod`",
-        should_spanned = "#[decycle::decycle(structural)]"
+        should_spanned = "#[decycle::decycle(wrap_types)]"
     )]
     mod trait_structural_option {
-        #[decycle::decycle(structural)]
+        #[decycle::decycle(wrap_types)]
         pub trait T {
             fn f(&self) -> usize;
         }
@@ -251,7 +251,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`unroll_traits`, `wrap_types`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`"
     )]
@@ -260,7 +260,7 @@ mod arguments {
 
         #[decycle]
         mod m {
-            #[decycle(structural, recurse_level = 0, decycle = ::nope, bogus_keyword)]
+            #[decycle(wrap_types, recurse_level = 0, decycle = ::nope, bogus_keyword)]
             pub trait Tr {
                 fn f(&self) -> u32;
             }
@@ -295,7 +295,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`unroll_traits`, `wrap_types`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_error = "overflow evaluating the requirement `B: Ev`"
     )]
@@ -308,7 +308,7 @@ mod arguments {
             }
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle(decycle = ::nope)]
             use crate::ext::Ev;
@@ -343,7 +343,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`unroll_traits`, `wrap_types`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args {
         use decycle::decycle;
@@ -372,12 +372,12 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`unroll_traits`, `wrap_types`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args_structural {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             #[decycle(recurse_level = 3)]
@@ -473,7 +473,7 @@ mod module_argument {
         should_spanned = "module"
     )]
     mod module_duplicate {
-        #[decycle::decycle(structural, module = crate::m, module = crate::m)]
+        #[decycle::decycle(wrap_types, module = crate::m, module = crate::m)]
         mod m {
             #[decycle]
             pub trait Loop {
@@ -650,7 +650,7 @@ mod module_argument {
             }
         }
 
-        #[decycle::decycle(structural, module = crate::nowhere::s)]
+        #[decycle::decycle(wrap_types, module = crate::nowhere::s)]
         pub mod s {
             #[decycle]
             pub trait Loop {
@@ -801,7 +801,7 @@ mod module_argument {
             }
         }
 
-        #[decycle::decycle(structural, module = crate::a::s)]
+        #[decycle::decycle(wrap_types, module = crate::a::s)]
         pub mod s {
             #[decycle]
             pub trait Loop {
@@ -842,7 +842,7 @@ mod check {
 
     #[subcrate(
         ::decycle,
-        should_error = "`decycle::check` takes no argument, or `structural` (`decycle::check(structural)`)",
+        should_error = "`decycle::check` takes no argument, `unroll_traits` or `wrap_types` (`decycle::check(wrap_types)`)",
         should_spanned = "ranked"
     )]
     mod check_bad_argument {
@@ -884,8 +884,8 @@ mod check {
         fn main() {}
     }
 
-    // `check(structural)` skips only the ranked engine's rules (such as a default on a generic
-    // parameter), not the rules both engines share.
+    // `check(wrap_types)` skips only the `unroll_traits` engine's rules (such as a default on a
+    // generic parameter), not the rules both engines share.
     #[subcrate(
         ::decycle,
         should_error = "decycle: `async fn` in method `go` of #[decycle] trait `Fut` is not supported — its `impl Future` return is an opaque type, like a return-position `impl Trait`",
@@ -893,7 +893,7 @@ mod check {
         should_spanned = "async"
     )]
     mod check_structural_async_fn {
-        #[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
+        #[decycle::announce::announce(announce = ::decycle::announce, decycle::check(wrap_types))]
         pub trait Fut<T = u8> {
             async fn go(&self, t: T) -> usize;
         }
@@ -999,7 +999,7 @@ mod module_contents {
         ::decycle,
         should_error = "file not found for module `m`",
         should_error = "#[decycle] requires an inline module with at least one item",
-        should_spanned = "#[decycle(structural)]",
+        should_spanned = "#[decycle(wrap_types)]",
         should_spanned = "mod m;"
     )]
     mod structural_bodyless_module {
@@ -1009,7 +1009,7 @@ mod module_contents {
         // of `#[subcrate]`: rustc 1.96 rejects that there (E0658).
         macro_rules! bodyless_module {
             () => {
-                #[decycle(structural)]
+                #[decycle(wrap_types)]
                 mod m;
             };
         }
@@ -1052,7 +1052,7 @@ mod module_contents {
         should_spanned = "#[decycle::decycle]"
     )]
     mod structural_nested_module {
-        #[decycle::decycle(structural)]
+        #[decycle::decycle(wrap_types)]
         mod outer {
             #[decycle::decycle]
             mod inner {
@@ -1084,7 +1084,7 @@ mod module_contents {
     mod structural_nested_marker {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod outer {
             pub mod inner {
                 use decycle::decycle;
@@ -1277,7 +1277,7 @@ mod module_contents {
         // (rust-lang/rust#154045).
         macro_rules! module_with_alias {
             () => {
-                #[decycle::decycle(structural)]
+                #[decycle::decycle(wrap_types)]
                 mod m {
                     #[decycle]
                     pub trait Ca {
@@ -1575,7 +1575,7 @@ mod uses {
             }
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             use crate::ext::*;
@@ -1799,7 +1799,7 @@ mod signatures {
     // size happens to match the return type's.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: `async fn` is not supported — the returned future is an opaque type the layout cast cannot reinterpret. Return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead.",
+        should_error = "#[decycle(wrap_types)]: `async fn` is not supported — the returned future is an opaque type the layout cast cannot reinterpret. Return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead.",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_spanned = "async"
@@ -1807,7 +1807,7 @@ mod signatures {
     mod async_fn_structural {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Ev {
@@ -1930,7 +1930,7 @@ mod signatures {
 
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: return-position `impl Trait` is not supported — an opaque return type the layout cast cannot reinterpret. Declare an associated type and return it instead (e.g. `type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type.",
+        should_error = "#[decycle(wrap_types)]: return-position `impl Trait` is not supported — an opaque return type the layout cast cannot reinterpret. Declare an associated type and return it instead (e.g. `type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type.",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_spanned = "-> impl std::fmt::Debug"
@@ -1938,7 +1938,7 @@ mod signatures {
     mod structural_impl_trait_return {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Ev {
@@ -2111,7 +2111,7 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "decycle: `#[track_caller]` on method `ev` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor",
-        should_error = "use `#[decycle(structural)]`, or set `support_infinite_cycle = false`",
+        should_error = "use `#[decycle(wrap_types)]`, or set `support_infinite_cycle = false`",
         should_error = "overflow evaluating the requirement `L: Ev`",
         should_error = "overflow evaluating the requirement `R: Ev`",
         should_spanned = "#[track_caller]"
@@ -2341,14 +2341,14 @@ mod signatures {
     // engine rejects as well (`structural_method_generic_self_bound`).
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: only `&dyn Fn(..)` trait objects mentioning `Self` can be forwarded. `FnMut`/`FnOnce`, additional bounds such as `+ Send`, and user traits mentioning `Self` would need a vtable for a trait that does not exist after `Self` is substituted. Take a `&dyn Fn(&Self)` (rebuilt by coercion) or a `fn(&Self)` pointer instead — a method-level generic parameter does NOT work here, because its bound would mention `Self` and this engine emits the method on two different `Self` types. (The ranked engine, `#[decycle]`, supports the generic form.)",
+        should_error = "#[decycle(wrap_types)]: only `&dyn Fn(..)` trait objects mentioning `Self` can be forwarded. `FnMut`/`FnOnce`, additional bounds such as `+ Send`, and user traits mentioning `Self` would need a vtable for a trait that does not exist after `Self` is substituted. Take a `&dyn Fn(&Self)` (rebuilt by coercion) or a `fn(&Self)` pointer instead — a method-level generic parameter does NOT work here, because its bound would mention `Self` and this engine emits the method on two different `Self` types. (The `unroll_traits` engine, `#[decycle]`, supports the generic form.)",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Vis`"
     )]
     mod structural_dyn_fnmut_self_arg {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Vis {
@@ -2371,7 +2371,7 @@ mod signatures {
     // The ranked engine supports this form.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
+        should_error = "#[decycle(wrap_types)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_spanned = "impl Fn(&Self) -> i64"
@@ -2379,7 +2379,7 @@ mod signatures {
     mod structural_impl_fn_self_arg {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Tr {
@@ -2403,7 +2403,7 @@ mod signatures {
     // in a generic argument was missed.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
+        should_error = "#[decycle(wrap_types)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`",
@@ -2412,7 +2412,7 @@ mod signatures {
     mod structural_nested_impl_trait_self_arg {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Tr {
@@ -2448,7 +2448,7 @@ mod signatures {
     // `__ATerm_..`). The forms the help names are tested in `tests/structural_fix_regressions.rs`.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
+        should_error = "#[decycle(wrap_types)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the `unroll_traits` engine, `#[decycle]`, which supports the generic form).",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Vis`",
         should_spanned = "F: Fn(&Self) -> i64",
@@ -2457,7 +2457,7 @@ mod signatures {
     mod structural_method_generic_self_bound {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Vis {
@@ -2482,7 +2482,7 @@ mod signatures {
     // `where Self: Sized`, which is allowed; it is here so that the check has to walk past it.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
+        should_error = "#[decycle(wrap_types)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the `unroll_traits` engine, `#[decycle]`, which supports the generic form).",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Vis`",
         should_spanned = "F: Fn(&Self) -> i64"
@@ -2490,7 +2490,7 @@ mod signatures {
     mod structural_method_where_self_bound {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Vis {
@@ -2528,7 +2528,7 @@ mod signatures {
     // The check used to skip the generics of an associated-type binding.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
+        should_error = "#[decycle(wrap_types)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the `unroll_traits` engine, `#[decycle]`, which supports the generic form).",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`",
@@ -2541,7 +2541,7 @@ mod signatures {
             type Assoc<T: ?Sized>;
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             use super::Fam;
 
@@ -2580,7 +2580,7 @@ mod signatures {
     // help told the user to write `&__ATerm_..`.
     #[subcrate(
         ::decycle,
-        should_error = "#[decycle(structural)]: this signature spells the concrete self type `A` where the trait's declaration may say `Self`, and the trait is `use`-imported so decycle cannot check which it is. Spell `Self` here (the two mean the same inside this impl, but only `Self` carries over to the generated terminator impl), or move the trait declaration into this module.",
+        should_error = "#[decycle(wrap_types)]: this signature spells the concrete self type `A` where the trait's declaration may say `Self`, and the trait is `use`-imported so decycle cannot check which it is. Spell `Self` here (the two mean the same inside this impl, but only `Self` carries over to the generated terminator impl), or move the trait declaration into this module.",
         should_error = "cannot find attribute `decycle` in this scope",
         should_error = "overflow evaluating the requirement `A: Vis`",
         should_spanned = "&A"
@@ -2594,7 +2594,7 @@ mod signatures {
             }
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             #[decycle]
             use super::outer::Vis;
@@ -2898,7 +2898,7 @@ mod opt_out {
         should_error = "overflow evaluating the requirement `B: m::Loop`"
     )]
     mod module_absolute_bound_structural {
-        #[decycle::decycle(structural, module = crate::m)]
+        #[decycle::decycle(wrap_types, module = crate::m)]
         mod m {
             #[decycle]
             pub trait Loop {
@@ -3019,7 +3019,7 @@ mod opt_out {
         should_error = "overflow evaluating the requirement `Term: Eval`"
     )]
     mod self_type_path_structural {
-        #[decycle::decycle(structural)]
+        #[decycle::decycle(wrap_types)]
         mod m {
             #[decycle]
             pub trait Eval {
@@ -3105,7 +3105,7 @@ mod opt_out {
             fn step(&self, n: u32) -> u32;
         }
 
-        #[decycle::decycle(structural)]
+        #[decycle::decycle(wrap_types)]
         mod m {
             #[decycle]
             use super::Loop;
@@ -3147,7 +3147,7 @@ mod opt_out {
             fn step(&self, n: u32) -> u32;
         }
 
-        #[decycle::decycle(structural)]
+        #[decycle::decycle(wrap_types)]
         mod m {
             #[decycle]
             use super::Loop;
@@ -3321,8 +3321,8 @@ mod opt_out {
     // wall.
     #[subcrate(
         ::decycle,
-        should_error = "decycle: this cyclic bound's target is not a type the ranked engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through",
-        should_error = "use `#[decycle(structural)]` (it forwards a wrapped bound via a blanket `impl<T: Tr> Tr for Box<T>`), spell the trait bare to state the bound as a premise on the original trait, or bound a bare cycle type instead",
+        should_error = "decycle: this cyclic bound's target is not a type the `unroll_traits` engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through",
+        should_error = "use `#[decycle(wrap_types)]` (it forwards a wrapped bound via a blanket `impl<T: Tr> Tr for Box<T>`), spell the trait bare to state the bound as a premise on the original trait, or bound a bare cycle type instead",
         should_error = "the trait bound `other::Stmt: Tr` is not satisfied",
         should_spanned = "crate::other::Stmt",
         should_not_error = "other::Stmt: TrRanked"
@@ -3368,7 +3368,7 @@ mod opt_out {
     mod wrapped_bound_not_forwarded {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod ast {
             #[decycle]
             pub trait Tr {
@@ -3784,7 +3784,7 @@ mod opt_out {
             type Y;
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         pub mod m {
             #[decycle]
             pub trait Loop {
@@ -3954,7 +3954,7 @@ mod growth {
             }
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             use super::Src;
 
@@ -4165,7 +4165,7 @@ mod growth {
             }
         }
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             use super::Src;
 
@@ -4213,7 +4213,42 @@ mod flatten_bounds {
 
     #[subcrate(
         ::decycle,
-        should_error = "`flatten_bounds` and `structural` are two engines: pick one",
+        should_error = "`flatten_bounds` and `wrap_types` are two engines: pick one",
+        error_count = 1
+    )]
+    mod with_wrap_types {
+        #[decycle::decycle(flatten_bounds, wrap_types)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "`flatten_bounds` and `unroll_traits` are two engines: pick one",
+        error_count = 1
+    )]
+    mod with_unroll_traits {
+        #[decycle::decycle(flatten_bounds, unroll_traits)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The old name of `wrap_types` is the same engine.
+    #[subcrate(
+        ::decycle,
+        should_error = "`flatten_bounds` and `wrap_types` are two engines: pick one",
         error_count = 1
     )]
     mod with_structural {
@@ -4942,6 +4977,248 @@ mod flatten_bounds {
     }
 }
 
+/// The engine keywords, `unroll_traits` and `wrap_types`, and the old names that still work with a
+/// deprecation warning: the keyword `structural`, and the API paths `decycle::ranked` and
+/// `decycle::structural`. Each case denies `deprecated`, so that the warning is an error here.
+mod engine_names {
+    use subcrate::subcrate;
+
+    #[subcrate(
+        ::decycle,
+        should_error = "`unroll_traits` and `wrap_types` are two engines: pick one",
+        should_spanned = "#[decycle::decycle(unroll_traits, wrap_types)]",
+        error_count = 1
+    )]
+    mod two_engines {
+        #[decycle::decycle(unroll_traits, wrap_types)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> u32;
+            }
+            pub struct A;
+            impl Tr for A {
+                fn f(&self) -> u32 {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "recurse_level / support_infinite_cycle are not supported with `wrap_types`",
+        should_spanned = "#[decycle::decycle(wrap_types, recurse_level = 3)]",
+        error_count = 1
+    )]
+    mod wrap_types_with_recurse_level {
+        #[decycle::decycle(wrap_types, recurse_level = 3)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> u32;
+            }
+            pub struct A;
+            impl Tr for A {
+                fn f(&self) -> u32 {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The old name and the new one are the same argument.
+    #[subcrate(
+        ::decycle,
+        should_error = "duplicate argument 'wrap_types'",
+        should_spanned = "wrap_types",
+        error_count = 1
+    )]
+    mod old_and_new_name {
+        #[decycle::decycle(structural, wrap_types)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> u32;
+            }
+            pub struct A;
+            impl Tr for A {
+                fn f(&self) -> u32 {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "keyword arguments should be one of 'decycle', 'module', 'recurse_level', 'support_infinite_cycle', 'unroll_traits', 'wrap_types', 'flatten_bounds'",
+        should_spanned = "ranked",
+        error_count = 1
+    )]
+    mod unknown_keyword {
+        #[decycle::decycle(ranked)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> u32;
+            }
+            pub struct A;
+            impl Tr for A {
+                fn f(&self) -> u32 {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "`unroll_traits` applies to a `#[decycle]` module, not a trait",
+        should_error = "write it on the enclosing `#[decycle] mod`",
+        should_spanned = "#[decycle::decycle(unroll_traits)]"
+    )]
+    mod unroll_traits_on_a_trait {
+        #[decycle::decycle(unroll_traits)]
+        pub trait T {
+            fn f(&self) -> usize;
+        }
+
+        fn main() {}
+    }
+
+    // The message names the keyword as it is written.
+    #[subcrate(
+        ::decycle,
+        should_error = "`structural` applies to a `#[decycle]` module, not a trait",
+        should_spanned = "#[decycle::decycle(structural)]"
+    )]
+    mod structural_on_a_trait {
+        #[decycle::decycle(structural)]
+        pub trait T {
+            fn f(&self) -> usize;
+        }
+
+        fn main() {}
+    }
+
+    // `decycle::check(unroll_traits)` is `decycle::check`: it rejects a default on a generic
+    // parameter, which `decycle::check(wrap_types)` allows.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: generic parameter `T` of #[decycle] trait `Ca` cannot have a default",
+        should_spanned = "T = u8"
+    )]
+    mod check_unroll_traits {
+        #[decycle::announce::announce(announce = ::decycle::announce, decycle::check(unroll_traits))]
+        pub trait Ca<T = u8> {
+            fn ca(&self, t: T) -> usize;
+        }
+
+        fn main() {}
+    }
+
+    // The warning points at the keyword, and `#[allow(deprecated)]` on the module silences it.
+    // Only `old` warns: `quiet` has the same code.
+    #[subcrate(
+        ::decycle,
+        should_error = "use of deprecated constant `old::_::structural`: `#[decycle(structural)]` is renamed `#[decycle(wrap_types)]`; the old name will be removed in a later release",
+        should_not_error = "quiet::",
+        should_spanned = "structural",
+        error_count = 1
+    )]
+    mod structural_keyword_is_deprecated {
+        #![deny(deprecated)]
+
+        #[decycle::decycle(structural)]
+        pub mod old {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            impl Loop for A
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.step(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        #[allow(deprecated)]
+        #[decycle::decycle(structural)]
+        pub mod quiet {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            impl Loop for A
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.step(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "`decycle::check(structural)` is renamed `decycle::check(wrap_types)`; the old name will be removed in a later release",
+        should_spanned = "structural",
+        error_count = 1
+    )]
+    mod check_structural_is_deprecated {
+        #![deny(deprecated)]
+
+        #[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
+        pub trait Tr<T = u8> {
+            fn tr(&self, t: T) -> usize;
+        }
+
+        fn main() {}
+    }
+
+    // rustc warns where a deprecated module itself is named, as here. A path through it to an item
+    // (`decycle::ranked::process_module`) does not warn.
+    #[subcrate(
+        ::decycle,
+        should_error = "use of deprecated module `decycle::ranked`: renamed `decycle::unroll_traits`",
+        should_error = "use of deprecated module `decycle::structural`: renamed `decycle::wrap_types`",
+        error_count = 2
+    )]
+    mod old_api_paths_are_deprecated {
+        #![deny(deprecated)]
+
+        #[allow(unused_imports)]
+        use decycle::{ranked, structural};
+
+        fn main() {}
+    }
+}
+
 /// Programs that must compile, and run. Without a build script, subcrate can check only a case that
 /// fails to compile, so these are plain modules of this test crate, and each has a `#[test]`.
 mod pass {
@@ -4981,12 +5258,12 @@ mod pass {
         fn compiles() {}
     }
 
-    // With no cycle, `#[decycle(structural)]` emits the module as it is, with no error. The ranked
+    // With no cycle, `#[decycle(wrap_types)]` emits the module as it is, with no error. The ranked
     // engine rejects the same module (the `ranked_no_decycle_trait` case).
     mod structural_acyclic_is_silent {
         use decycle::decycle;
 
-        #[decycle(structural)]
+        #[decycle(wrap_types)]
         mod m {
             pub trait Ev {
                 fn ev(&self) -> i64;
@@ -5235,6 +5512,98 @@ mod pass {
             assert_eq!(m::A.eval(7u32, 1), 8);
             assert_eq!(m::A.eval(7u32, 4), 7);
             assert_eq!(m::B.eval(7u32, 2), 8);
+        }
+    }
+
+    // The old keyword, `structural`, still gives the `wrap_types` engine. `#[allow(deprecated)]`
+    // silences its warning (`engine_names::structural_keyword_is_deprecated`).
+    mod structural_keyword_still_works {
+        use decycle::decycle;
+
+        #[allow(deprecated)]
+        #[decycle(structural)]
+        mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            impl Loop for A
+            where
+                B: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        B.step(n - 1) + 1
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.step(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn runs() {
+            use m::Loop as _;
+            assert_eq!(m::A.step(1000), 1000);
+        }
+    }
+
+    // The default engine, named.
+    mod unroll_traits_keyword {
+        use decycle::decycle;
+
+        #[decycle(unroll_traits, recurse_level = 3)]
+        mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            impl Loop for A
+            where
+                B: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        B.step(n - 1) + 1
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.step(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn runs() {
+            use m::Loop as _;
+            assert_eq!(m::A.step(1000), 1000);
         }
     }
 }

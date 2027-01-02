@@ -1,5 +1,5 @@
 //! Equivalence tests: each scenario runs under both engines, ranked (`#[decycle]`) and structural
-//! (`#[decycle(structural)]`), with the same assertions. So the structural engine is a drop-in
+//! (`#[decycle(wrap_types)]`), with the same assertions. So the structural engine is a drop-in
 //! for the common case (method-based recursion, no growing type arguments).
 
 /// Emit the module body twice (ranked + structural) and run `$body` against each.
@@ -10,7 +10,7 @@ macro_rules! both {
             pub mod ranked {
                 $($items)*
             }
-            #[decycle::decycle(structural)]
+            #[decycle::decycle(wrap_types)]
             pub mod structural {
                 $($items)*
             }

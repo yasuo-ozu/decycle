@@ -222,7 +222,7 @@ fn associated_const_resolves_inside_a_cyclic_body() {
 // loses the elided higher-ranked lifetime ("expected `for<'a> fn(&'a _)`, found
 // `fn(&'__dcl1 _)`").
 mod self_callbacks {
-    #[decycle::decycle(structural)]
+    #[decycle::decycle(wrap_types)]
     pub mod structural {
         #[decycle::decycle]
         pub trait Vis {
@@ -337,7 +337,7 @@ fn drain_hits() -> Vec<(String, usize)> {
 
 /// Not `dual_mod!`: each module needs its own label.
 mod attr_expansions {
-    #[decycle::decycle(structural)]
+    #[decycle::decycle(wrap_types)]
     pub mod structural {
         #[decycle::decycle]
         pub trait Ev {

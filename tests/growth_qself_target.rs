@@ -86,7 +86,7 @@ macro_rules! module {
 }
 
 module!(ranked []);
-module!(structural[structural]);
+module!(structural[wrap_types]);
 
 #[test]
 fn a_qualified_self_impl_is_not_a_member() {

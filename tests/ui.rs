@@ -1106,13 +1106,14 @@ mod module_contents {
         fn main() {}
     }
 
-    // decycle cannot see what a macro expands to. A `macro_rules!` definition is fine
-    // (`tests/macro_rules_in_module.rs`).
+    // An item-position macro call that names no `#[decycle]` trait is re-emitted as written, so
+    // rustc resolves it, and decycle adds no error. It used to be rejected ("macro is not supported
+    // in #[decycle] module"). A call that resolves compiles (`tests/macro_rules_in_module.rs`).
     #[subcrate(
         ::decycle,
-        should_error = "macro is not supported in #[decycle] module",
         should_error = "cannot find macro `stray_macro` in this scope",
-        should_spanned = "stray_macro!();"
+        should_not_error = "macro is not supported",
+        error_count = 1
     )]
     mod ranked_module_macro {
         use decycle::decycle;
@@ -1131,6 +1132,100 @@ mod module_contents {
             }
 
             stray_macro!();
+        }
+
+        fn main() {}
+    }
+
+    // A call whose tokens name a `#[decycle]` trait is still rejected. Passed through, the impl it
+    // writes takes no part in the cycle, and the body's `Leaf.n()`, which decycle moves into a
+    // helper module, failed with E0599 and a wrong hint to import `Tr`.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this macro call names the #[decycle] trait `Tr`, but decycle does not see what a macro call expands to, so an impl of `Tr` it writes takes no part in the cycle. The cycle's impl bodies, which decycle moves into a helper module, cannot call that impl's methods with method syntax, and such an impl for a type on the cycle makes rustc overflow (E0275)",
+        should_error = "write the impl out in the module, so it takes part in the cycle; or make this call outside the module, and call the impl's methods by the trait's full path (`<Type as path::to::m::Tr>::method(..)`)",
+        should_spanned = "impl_for!(Tr, Leaf);",
+        error_count = 1
+    )]
+    mod ranked_module_macro_names_trait {
+        macro_rules! impl_for {
+            ($tr:ident, $t:ident) => {
+                impl $tr for $t {
+                    fn n(&self) -> usize {
+                        100
+                    }
+                }
+            };
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn n(&self) -> usize;
+            }
+            pub struct Leaf;
+            impl_for!(Tr, Leaf);
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<A>>);
+            impl Tr for A
+            where
+                B: Tr,
+                Leaf: Tr,
+            {
+                fn n(&self) -> usize {
+                    Leaf.n() + self.0.as_ref().map_or(0, |b| b.n())
+                }
+            }
+            impl Tr for B
+            where
+                A: Tr,
+            {
+                fn n(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |a| a.n())
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same for a path to the trait, in a call that writes a member's impl. Passed through, that
+    // impl closed the cycle outside decycle, and rustc gave four E0275 errors.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this macro call names the #[decycle] trait `Tr`, but decycle does not see what a macro call expands to, so an impl of `Tr` it writes takes no part in the cycle. The cycle's impl bodies, which decycle moves into a helper module, cannot call that impl's methods with method syntax, and such an impl for a type on the cycle makes rustc overflow (E0275)",
+        should_spanned = "impl_with!(impl crate::m::Tr for B where A: Tr);",
+        error_count = 1
+    )]
+    mod ranked_module_macro_names_trait_path {
+        macro_rules! impl_with {
+            ($($head:tt)*) => {
+                $($head)* {
+                    fn n(&self) -> usize {
+                        1 + self.0.as_ref().map_or(0, |a| a.n())
+                    }
+                }
+            };
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn n(&self) -> usize;
+            }
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<A>>);
+            impl Tr for A
+            where
+                B: Tr,
+            {
+                fn n(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| b.n())
+                }
+            }
+            impl_with!(impl crate::m::Tr for B where A: Tr);
         }
 
         fn main() {}
@@ -1179,8 +1274,7 @@ mod module_contents {
         ::decycle,
         should_error = "unsupported item in an impl of a #[decycle] trait",
         should_error = "cannot find macro `some_unsupported_macro` in this scope",
-        should_error = "overflow evaluating the requirement `A: m::Loop`",
-        should_error = "overflow evaluating the requirement `B: m::Loop`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "some_unsupported_macro!();"
     )]
     mod unsupported_impl_item {
@@ -1307,8 +1401,7 @@ mod module_contents {
         ::decycle,
         should_error = "paths with multiple super segments are not supported inside #[decycle] modules; use crate::-rooted paths",
         should_error = "cannot find function `helper` in module `super::super`",
-        should_error = "overflow evaluating the requirement `A: m::Loop`",
-        should_error = "overflow evaluating the requirement `B: m::Loop`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "super::super::helper"
     )]
     mod super_super_path {
@@ -1364,8 +1457,7 @@ mod module_contents {
         ::decycle,
         should_error = "decycle: a `super::`/`self::`-rooted path inside a macro invocation is not supported in a #[decycle] impl body",
         should_error = "decycle re-emits this impl inside a generated helper module, where the path would silently name a different item — and a macro's tokens cannot be rewritten safely. Use a `crate::`-rooted path instead, or bind the item to a name outside the macro first.",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_error = "overflow evaluating the requirement `B: Tr`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "super"
     )]
     mod super_path_in_macro {
@@ -1419,8 +1511,7 @@ mod module_contents {
         ::decycle,
         should_error = "decycle: a `use super::…;` / `use self::…;` inside a #[decycle] impl body is not supported",
         should_error = "decycle re-emits this impl inside a generated helper module, where the import would silently resolve against a different module. Use a `crate::`-rooted import instead, or move it out to the module level.",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_error = "overflow evaluating the requirement `B: Tr`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "super"
     )]
     mod super_use_in_impl_body {
@@ -1707,8 +1798,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: `async fn` in method `ev` of #[decycle] trait `Ev` is not supported — its `impl Future` return is an opaque type, like a return-position `impl Trait`",
         should_error = "return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`), or declare an associated type on the trait and return it",
-        should_error = "overflow evaluating the requirement `A: Ev`",
-        should_error = "overflow evaluating the requirement `B: Ev`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "async"
     )]
     mod async_fn_ranked {
@@ -1753,8 +1843,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: `async fn` in method `ev` of a #[decycle] cycle is not supported — its `impl Future` return can't be threaded through the rank rewrite",
         should_error = "return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead",
-        should_error = "overflow evaluating the requirement `A: Ev`",
-        should_error = "overflow evaluating the requirement `B: Ev`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "async"
     )]
     mod async_fn_ranked_announced {
@@ -1795,14 +1884,77 @@ mod signatures {
         fn main() {}
     }
 
+    // After an error of the engine, the module is emitted without the bounds of its `#[decycle]`
+    // traits on its own types: a member (`B`), a wrapper of one (`Box<A>`), and a type the module
+    // implements the trait for (`u16`). So rustc does not overflow. A bound on any other type stays,
+    // and rustc reports that it does not hold.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: `#[track_caller]` on method `n` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor",
+        should_error = "the trait bound `u8: Tr` is not satisfied",
+        should_error = "the trait bound `other::Stmt: Tr` is not satisfied",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 3
+    )]
+    mod ranked_error_keeps_bounds_on_other_types {
+        pub mod other {
+            pub struct Stmt;
+        }
+
+        #[decycle::decycle]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn n(&self) -> usize;
+            }
+            pub struct A;
+            pub struct B;
+            impl Tr for A
+            where
+                B: Tr,
+                u16: Tr,
+                u8: Tr,
+                crate::other::Stmt: Tr,
+            {
+                #[track_caller]
+                fn n(&self) -> usize {
+                    1
+                }
+            }
+            impl Tr for B
+            where
+                Box<A>: Tr,
+            {
+                fn n(&self) -> usize {
+                    1
+                }
+            }
+            impl Tr for u16
+            where
+                A: Tr,
+            {
+                fn n(&self) -> usize {
+                    1
+                }
+            }
+            impl<T: Tr> Tr for Box<T> {
+                fn n(&self) -> usize {
+                    (**self).n()
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // Without this check the dispatch would `transmute_copy` an unpolled future: silent UB when its
     // size happens to match the return type's.
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: `async fn` is not supported — the returned future is an opaque type the layout cast cannot reinterpret. Return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Ev`",
-        should_spanned = "async"
+        should_spanned = "async",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement"
     )]
     mod async_fn_structural {
         use decycle::decycle;
@@ -1838,8 +1990,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: return-position `impl Trait` in method `ca` of #[decycle] trait `Ca` is not supported",
         should_error = "declare an associated type on the trait and return it instead (e.g. `type Output; fn m(&self) -> Self::Output`)",
-        should_error = "overflow evaluating the requirement `A: Ca`",
-        should_error = "overflow evaluating the requirement `B: Cb`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "-> impl Iterator<Item = u8>"
     )]
     mod ranked_impl_trait_return {
@@ -1885,8 +2036,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: return-position `impl Trait` in method `ca` of #[decycle] trait `Ca` is not supported",
         should_error = "declare an associated type on the trait and return it instead (e.g. `type Output; fn m(&self) -> Self::Output`)",
-        should_error = "overflow evaluating the requirement `A: Ca`",
-        should_error = "overflow evaluating the requirement `B: Cb`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "-> impl std::fmt::Debug"
     )]
     mod ranked_impl_trait_return_bounded {
@@ -1931,9 +2081,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: return-position `impl Trait` is not supported — an opaque return type the layout cast cannot reinterpret. Declare an associated type and return it instead (e.g. `type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Ev`",
-        should_spanned = "-> impl std::fmt::Debug"
+        should_spanned = "-> impl std::fmt::Debug",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_impl_trait_return {
         use decycle::decycle;
@@ -1965,8 +2116,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: generic parameter `N` of #[decycle] trait `Ca` cannot have a default",
         should_error = "decycle re-spells every use of `Ca` with a synthesized rank argument inserted into the argument list the user WROTE, so each use site has to spell every parameter; a default lets a use site leave `N` out, and that expands to a rank-lowered path with too few arguments. Drop the `= 4` and write `N` at every use site.",
-        should_error = "overflow evaluating the requirement `A: Ca`",
-        should_error = "overflow evaluating the requirement `B: Cb`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "const N: usize = 4"
     )]
     mod ranked_trait_default_const_param {
@@ -2017,8 +2167,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: generic parameter `T` of #[decycle] trait `Ca` cannot have a default",
         should_error = "decycle re-spells every use of `Ca` with a synthesized rank argument inserted into the argument list the user WROTE, so each use site has to spell every parameter; a default lets a use site leave `T` out, and that expands to a rank-lowered path with too few arguments. Drop the `= u8` and write `T` at every use site.",
-        should_error = "overflow evaluating the requirement `A: Ca`",
-        should_error = "overflow evaluating the requirement `B: Cb`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "T = u8"
     )]
     mod ranked_trait_default_type_param {
@@ -2072,8 +2221,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: `#[cfg]`/`#[cfg_attr]` on trait method `ev` inside a #[decycle] cycle is not supported",
         should_error = "gate the whole `impl` or type with the `#[cfg]` instead of the individual method",
-        should_error = "overflow evaluating the requirement `L: Ev`",
-        should_error = "overflow evaluating the requirement `R: Ev`"
+        should_not_error = "overflow evaluating the requirement"
     )]
     mod cfg_on_trait_method {
         use decycle::decycle;
@@ -2112,8 +2260,7 @@ mod signatures {
         ::decycle,
         should_error = "decycle: `#[track_caller]` on method `ev` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor",
         should_error = "use `#[decycle(structural)]`, or set `support_infinite_cycle = false`",
-        should_error = "overflow evaluating the requirement `L: Ev`",
-        should_error = "overflow evaluating the requirement `R: Ev`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "#[track_caller]"
     )]
     mod track_caller_unbounded {
@@ -2147,15 +2294,15 @@ mod signatures {
 
     // The ranked path has no room for the rank argument next to `(usize) -> usize`. The rank used
     // to be dropped silently, which gave a broken `CbRanked<(usize,), Output = usize>` and
-    // confusing errors.
+    // confusing errors. The fallback keeps the parenthesized bound, so rustc's own errors on it
+    // follow, but not an overflow.
     #[subcrate(
         ::decycle,
         should_error = "unsupported parenthesized generic arguments on a #[decycle] trait",
         should_error = "parenthetical notation is only stable when used with `Fn`-family traits",
         should_error = "trait takes 0 generic arguments but 1 generic argument was supplied",
         should_error = "associated type `Output` not found for `Cb`",
-        should_error = "overflow evaluating the requirement `A: Ca`",
-        should_error = "overflow evaluating the requirement `B: Cb`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "(usize) -> usize"
     )]
     mod fn_sugar_bound {
@@ -2254,7 +2401,7 @@ mod signatures {
         ::decycle,
         should_error = "infinite recursive definition: `type Assoc = ...` referencing `Self` with #[decycle] trait bound",
         should_error = "associated type `Assoc` has a bound on a #[decycle] trait, and this assignment references `Self`, creating a cycle in the ranking mechanism",
-        should_error = "overflow evaluating the requirement `S: Bar`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "Self"
     )]
     mod assoc_type_self {
@@ -2290,7 +2437,7 @@ mod signatures {
         should_error = "infinite recursive definition: `type Assoc = ...` referencing `Self` with #[decycle] trait bound",
         should_error = "associated type `Assoc` has a bound on a #[decycle] trait, and this assignment references `Self`, creating a cycle in the ranking mechanism",
         should_error = "the trait bound `std::boxed::Box<A>: m::Loop` is not satisfied",
-        should_error = "overflow evaluating the requirement `A: m::Loop`",
+        should_not_error = "overflow evaluating the requirement",
         should_spanned = "Box<Self>"
     )]
     mod assoc_type_box_self {
@@ -2342,8 +2489,9 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: only `&dyn Fn(..)` trait objects mentioning `Self` can be forwarded. `FnMut`/`FnOnce`, additional bounds such as `+ Send`, and user traits mentioning `Self` would need a vtable for a trait that does not exist after `Self` is substituted. Take a `&dyn Fn(&Self)` (rebuilt by coercion) or a `fn(&Self)` pointer instead — a method-level generic parameter does NOT work here, because its bound would mention `Self` and this engine emits the method on two different `Self` types. (The ranked engine, `#[decycle]`, supports the generic form.)",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`"
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_dyn_fnmut_self_arg {
         use decycle::decycle;
@@ -2372,9 +2520,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_spanned = "impl Fn(&Self) -> i64"
+        should_spanned = "impl Fn(&Self) -> i64",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_impl_fn_self_arg {
         use decycle::decycle;
@@ -2404,10 +2553,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_error = "overflow evaluating the requirement `B: Tr`",
-        should_spanned = "Option<impl Fn(&Self) -> u32>"
+        should_spanned = "Option<impl Fn(&Self) -> u32>",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_nested_impl_trait_self_arg {
         use decycle::decycle;
@@ -2449,10 +2598,11 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`",
         should_spanned = "F: Fn(&Self) -> i64",
-        should_not_error = "E0277"
+        should_not_error = "E0277",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_method_generic_self_bound {
         use decycle::decycle;
@@ -2483,9 +2633,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`",
-        should_spanned = "F: Fn(&Self) -> i64"
+        should_spanned = "F: Fn(&Self) -> i64",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_method_where_self_bound {
         use decycle::decycle;
@@ -2529,10 +2680,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_error = "overflow evaluating the requirement `B: Tr`",
-        should_spanned = "F: Fam<Assoc<Self> = u8>"
+        should_spanned = "F: Fam<Assoc<Self> = u8>",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_method_gat_binding_self_bound {
         use decycle::decycle;
@@ -2581,9 +2732,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: this signature spells the concrete self type `A` where the trait's declaration may say `Self`, and the trait is `use`-imported so decycle cannot check which it is. Spell `Self` here (the two mean the same inside this impl, but only `Self` carries over to the generated terminator impl), or move the trait declaration into this module.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`",
-        should_spanned = "&A"
+        should_spanned = "&A",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_imported_trait_concrete_self {
         use decycle::decycle;
@@ -2648,6 +2800,121 @@ mod signatures {
             {
                 fn take(&self, _other: Self) -> u32 {
                     0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The structural engine implements a cycle's traits for a stand-in type of each member, and
+    // only the traits on a cycle. Here `Term: Eval` is on the cycle, but its supertrait `Base` is
+    // reached only through another type's cross-trait bound, so `Term: Base` is not. This used to
+    // fail with an E0277 on the stand-in (`__TermTerm_..: Base`). The ranked engine accepts it
+    // (`ranked_cross` in `tests/decycle_supertraits.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "#[decycle(structural)]: `Term: Eval` is on a cycle, but `Term: Base` is not, and `Base` is a supertrait of `Eval`. This engine implements `Eval` for a stand-in type of `Term` that implements only the traits `Term` has on a cycle, so the stand-in lacks `Base` (rustc would report E0277 on it). Use the ranked engine (`#[decycle]` without `structural`), which accepts this, or put `Term: Base` on the cycle too.",
+        should_spanned = "Term",
+        error_count = 1
+    )]
+    mod structural_supertrait_off_cycle {
+        #[decycle::decycle(structural)]
+        pub mod s {
+            #[decycle]
+            pub trait Base {
+                fn base(&self) -> u32;
+            }
+            #[decycle]
+            pub trait Eval: Base {
+                fn eval(&self) -> u32;
+            }
+            pub struct Expr(pub Option<Box<Term>>);
+            pub struct Term(pub Option<Box<Expr>>);
+            impl Base for Expr
+            where
+                Term: Eval,
+            {
+                fn base(&self) -> u32 {
+                    self.0.as_ref().map_or(1, |t| t.eval() + 1)
+                }
+            }
+            impl Base for Term
+            where
+                Expr: Base,
+            {
+                fn base(&self) -> u32 {
+                    self.0.as_ref().map_or(1, |e| e.base() + 1)
+                }
+            }
+            impl Eval for Expr
+            where
+                Term: Eval,
+            {
+                fn eval(&self) -> u32 {
+                    self.0.as_ref().map_or(0, |t| t.eval() + 1)
+                }
+            }
+            impl Eval for Term
+            where
+                Expr: Base,
+            {
+                fn eval(&self) -> u32 {
+                    self.0.as_ref().map_or(0, |e| e.base() + 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same for an acyclic supertrait, written as `where Self: Base`: one error per member.
+    #[subcrate(
+        ::decycle,
+        should_error = "#[decycle(structural)]: `Expr: Eval` is on a cycle, but `Expr: Base` is not, and `Base` is a supertrait of `Eval`. This engine implements `Eval` for a stand-in type of `Expr` that implements only the traits `Expr` has on a cycle, so the stand-in lacks `Base` (rustc would report E0277 on it). Use the ranked engine (`#[decycle]` without `structural`), which accepts this, or put `Expr: Base` on the cycle too.",
+        should_error = "#[decycle(structural)]: `Term: Eval` is on a cycle, but `Term: Base` is not, and `Base` is a supertrait of `Eval`. This engine implements `Eval` for a stand-in type of `Term` that implements only the traits `Term` has on a cycle, so the stand-in lacks `Base` (rustc would report E0277 on it). Use the ranked engine (`#[decycle]` without `structural`), which accepts this, or put `Term: Base` on the cycle too.",
+        error_count = 2
+    )]
+    mod structural_supertrait_acyclic {
+        #[decycle::decycle(structural)]
+        pub mod s {
+            #[decycle]
+            pub trait Base {
+                fn base(&self) -> u32;
+            }
+            #[decycle]
+            pub trait Eval
+            where
+                Self: Base,
+            {
+                fn eval(&self) -> u32;
+            }
+            pub struct Expr(pub Option<Box<Term>>);
+            pub struct Term(pub Option<Box<Expr>>);
+            impl Base for Expr {
+                fn base(&self) -> u32 {
+                    2
+                }
+            }
+            impl Base for Term {
+                fn base(&self) -> u32 {
+                    3
+                }
+            }
+            impl Eval for Expr
+            where
+                Term: Eval,
+            {
+                fn eval(&self) -> u32 {
+                    self.base() + self.0.as_ref().map_or(0, |t| t.eval())
+                }
+            }
+            impl Eval for Term
+            where
+                Expr: Eval,
+            {
+                fn eval(&self) -> u32 {
+                    self.0.as_ref().map_or(0, |e| e.eval())
                 }
             }
         }
@@ -3318,14 +3585,16 @@ mod opt_out {
     // The `self::` twin of `peel_foreign_last_segment`. `validate_impl_where_bounds` used to
     // compare only the last path segment, so this bound passed and gave a wall of `TrRanked`
     // errors. A `self::` bound is always taken as cyclic, so this one clear error replaces the
-    // wall.
+    // wall. The fallback keeps the bound, which is not on one of the module's types, so rustc
+    // says that it does not hold.
     #[subcrate(
         ::decycle,
         should_error = "decycle: this cyclic bound's target is not a type the ranked engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through",
         should_error = "use `#[decycle(structural)]` (it forwards a wrapped bound via a blanket `impl<T: Tr> Tr for Box<T>`), spell the trait bare to state the bound as a premise on the original trait, or bound a bare cycle type instead",
         should_error = "the trait bound `other::Stmt: Tr` is not satisfied",
         should_spanned = "crate::other::Stmt",
-        should_not_error = "other::Stmt: TrRanked"
+        should_not_error = "other::Stmt: TrRanked",
+        error_count = 2
     )]
     mod self_qualified_foreign_last_segment {
         use decycle::decycle;
@@ -3346,6 +3615,44 @@ mod opt_out {
             impl Tr for Stmt
             where
                 crate::other::Stmt: self::Tr,
+            {
+                fn f(&self) -> usize {
+                    1
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A misspelt type in such a bound. The fallback after the error keeps the bound, so rustc
+    // still says that the type does not exist. It used to drop it, and the error above then
+    // described a type that is not there. The member's own bound is dropped, so no E0275 follows.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this cyclic bound's target is not a type the ranked engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through",
+        should_error = "cannot find type `Stmtt` in module `crate::other`",
+        should_spanned = "crate::other::Stmtt",
+        error_count = 2
+    )]
+    mod self_qualified_misspelt_type {
+        pub mod other {
+            pub struct Stmt;
+        }
+
+        #[decycle::decycle]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> usize;
+            }
+
+            pub struct Stmt(pub Option<Box<Stmt>>);
+
+            impl Tr for Stmt
+            where
+                crate::other::Stmtt: self::Tr,
+                Stmt: Tr,
             {
                 fn f(&self) -> usize {
                     1
@@ -3869,8 +4176,7 @@ mod growth {
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "overflow evaluating the requirement `A: Eval`",
-        should_error = "overflow evaluating the requirement `B: Eval`"
+        should_not_error = "overflow evaluating the requirement"
     )]
     mod value_generic_growth_ranked {
         use decycle::decycle;
@@ -3929,13 +4235,17 @@ mod growth {
         fn main() {}
     }
 
+    // After the error the module is emitted with its markers taken and without the cyclic bounds,
+    // as the ranked engine does. It used to come as written, so rustc added "cannot find attribute
+    // `decycle`" and an E0275 per cyclic bound. Every other error of this engine gets the same
+    // fallback (the `structural_*` cases under `signatures`).
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Eval`",
-        should_error = "overflow evaluating the requirement `B: Eval`",
-        should_spanned = "&mut src"
+        should_spanned = "&mut src",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod value_generic_growth_structural {
         use decycle::decycle;
@@ -3994,6 +4304,138 @@ mod growth {
         fn main() {}
     }
 
+    // The same under `module = path`: the fallback is qualified and checks the path, and stays
+    // quiet.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
+        should_spanned = "&mut src",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
+    )]
+    mod value_generic_growth_structural_module_path {
+        use decycle::decycle;
+
+        pub trait Src {
+            fn tick(&mut self) -> u32;
+        }
+        impl Src for u32 {
+            fn tick(&mut self) -> u32 {
+                *self
+            }
+        }
+        impl<T: Src + ?Sized> Src for &mut T {
+            fn tick(&mut self) -> u32 {
+                (**self).tick()
+            }
+        }
+
+        #[decycle(structural, module = crate::m)]
+        mod m {
+            use super::Src;
+
+            #[decycle]
+            pub trait Eval {
+                fn eval<S: Src>(src: S, depth: u32) -> u32;
+            }
+
+            pub struct A;
+            pub struct B;
+
+            impl Eval for A
+            where
+                B: Eval,
+            {
+                fn eval<S: Src>(mut src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        return src.tick();
+                    }
+                    <B as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+
+            impl Eval for B
+            where
+                A: Eval,
+            {
+                fn eval<S: Src>(mut src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        return src.tick();
+                    }
+                    <A as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A member's impl spelled `self::B` is still checked: only a bare or `self::` self type names a
+    // member. (A path such as `crate::other::B` is not one; see `tests/growth_qself_target.rs`.)
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
+        should_spanned = "&mut src"
+    )]
+    mod value_generic_growth_self_path {
+        use decycle::decycle;
+
+        pub trait Src {
+            fn tick(&mut self) -> u32;
+        }
+        impl Src for u32 {
+            fn tick(&mut self) -> u32 {
+                *self
+            }
+        }
+        impl<T: Src + ?Sized> Src for &mut T {
+            fn tick(&mut self) -> u32 {
+                (**self).tick()
+            }
+        }
+
+        #[decycle(structural)]
+        mod m {
+            use super::Src;
+
+            #[decycle]
+            pub trait Eval {
+                fn eval<S: Src>(src: S, depth: u32) -> u32;
+            }
+
+            pub struct A;
+            pub struct B;
+
+            impl Eval for A
+            where
+                B: Eval,
+            {
+                fn eval<S: Src>(src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        0
+                    } else {
+                        <B as Eval>::eval(src, depth - 1)
+                    }
+                }
+            }
+
+            impl Eval for self::B
+            where
+                A: Eval,
+            {
+                fn eval<S: Src>(mut src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        return src.tick();
+                    }
+                    <A as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // The shape found in the wild: syan's `#[derive(Parse)]` output before its commit `1e7255c`.
     // The generic is an `impl Trait` argument, and the reborrowed binding is a local made from it,
     // which is why `growth.rs` follows taint through `let`. A call like `erase(&mut s)` is
@@ -4001,8 +4443,7 @@ mod growth {
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `parse`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`parse::<S>` → `parse::<&mut S>` → `parse::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "overflow evaluating the requirement `m::Expr: m::Parse`",
-        should_error = "overflow evaluating the requirement `m::Stmt: m::Parse`"
+        should_not_error = "overflow evaluating the requirement"
     )]
     mod value_generic_growth_apit {
         use decycle::decycle;
@@ -4078,8 +4519,7 @@ mod growth {
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "overflow evaluating the requirement `A: Eval`",
-        should_error = "overflow evaluating the requirement `B: Eval`"
+        should_not_error = "overflow evaluating the requirement"
     )]
     mod value_generic_growth_ufcs_receiver {
         use decycle::decycle;
@@ -4139,14 +4579,15 @@ mod growth {
     }
 
     // The growth pre-pass runs first and no longer checks the markers. It used to report the
-    // marker's "takes no arguments" error instead, and the growth not at all.
+    // marker's "takes no arguments" error instead, and the growth not at all. The fallback takes
+    // the markers without checking them, so the growth error stands alone.
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Eval`",
-        should_error = "overflow evaluating the requirement `B: Eval`",
-        should_spanned = "&mut src"
+        should_spanned = "&mut src",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod value_generic_growth_before_marker_args_structural {
         use decycle::decycle;

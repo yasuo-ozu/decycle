@@ -1,9 +1,10 @@
 //! The value-generic growth check reads an impl's self type as the engines do. A qualified-self
-//! type (`impl Eval for <Q as P>::Out`) is not a cycle member, even if its last segment (`Out`)
-//! names one, so the check skips its methods. Its method below reborrows its by-value param into
-//! the cycle's method, which the check rejects in a member's impl. The instantiations stop at
-//! `&mut S`, since the members take theirs by value. (The ranked engine adopts the impl with the
-//! cycle's, so it states the `B: Eval` it calls through.)
+//! type (`impl Eval for <Q as P>::Out`) or a path (`impl Eval for crate::other::Out`) is not a cycle
+//! member, even if its last segment (`Out`) names one, so the check skips its methods. Its method
+//! below reborrows its by-value param into the cycle's method, which the check rejects in a
+//! member's impl. The instantiations stop at `&mut S`, since the members take theirs by value. (The
+//! ranked engine adopts the qualified-self impl with the cycle's, so it states the `B: Eval` it
+//! calls through. The path is the opt-out, so that impl is left as written.)
 
 pub trait Src {
     fn tick(&mut self) -> u32;
@@ -31,7 +32,7 @@ impl P for Q {
 }
 
 macro_rules! module {
-    ($m:ident [$($args:tt)*]) => {
+    ($m:ident [$($args:tt)*] $($target:tt)+) => {
         #[decycle::decycle($($args)*)]
         pub mod $m {
             use crate::Src;
@@ -70,7 +71,7 @@ macro_rules! module {
                 }
             }
 
-            impl Eval for <crate::Q as crate::P>::Out
+            impl Eval for $($target)+
             where
                 B: Eval,
             {
@@ -85,11 +86,15 @@ macro_rules! module {
     };
 }
 
-module!(ranked []);
-module!(structural[structural]);
+module!(ranked [] <crate::Q as crate::P>::Out);
+module!(structural[structural] <crate::Q as crate::P>::Out);
+// The growth check used to read this self type by its last segment, as the member `Out`, and
+// rejected the module.
+module!(ranked_path [] crate::other::Out);
+module!(structural_path[structural] crate::other::Out);
 
 #[test]
-fn a_qualified_self_impl_is_not_a_member() {
+fn a_qualified_self_or_path_impl_is_not_a_member() {
     // other::Out → B (11 levels of 10 and 1, alternating) → … → B at depth 0 ticks 7.
     fn reference(depth: u32) -> u32 {
         if depth == 0 {
@@ -122,6 +127,16 @@ fn a_qualified_self_impl_is_not_a_member() {
             <other::Out as structural::Eval>::eval(7u32, depth),
             reference(depth),
             "structural({depth})"
+        );
+        assert_eq!(
+            <other::Out as ranked_path::Eval>::eval(7u32, depth),
+            reference(depth),
+            "ranked_path({depth})"
+        );
+        assert_eq!(
+            <other::Out as structural_path::Eval>::eval(7u32, depth),
+            reference(depth),
+            "structural_path({depth})"
         );
     }
 }

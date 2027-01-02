@@ -138,8 +138,8 @@ pub(crate) fn randomize_impl_generics(
 ///
 /// Arguments are not checked here. Code that acts on a marker uses `is_decycle_attribute`, which
 /// rejects them. This predicate is for code that only reads a module (`analysis`, `growth`,
-/// `decycle-macro`) and must not abort; `analysis`'s unit tests run outside a `#[proc_macro_error]`
-/// entry point.
+/// `decycle-macro`) or emits it after an error (`markers::take_marked_unchecked`), and must not
+/// abort; `analysis`'s unit tests run outside a `#[proc_macro_error]` entry point.
 #[doc(hidden)]
 pub fn names_decycle_attribute(attr: &Attribute, decycle_crate: Option<&Ident>) -> bool {
     let path = attr.path();

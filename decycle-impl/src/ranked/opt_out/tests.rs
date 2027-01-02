@@ -3,7 +3,7 @@
 //! The check reads the module after peeling. The modules here are already in that shape (one
 //! predicate per bounded type).
 
-use super::{opt_out_cycles, quiet};
+use super::{opt_out_cycles, quiet, ModuleTypes};
 use crate::module_path::ModuleScope;
 use proc_macro2::Ident;
 use std::collections::HashSet;
@@ -326,30 +326,107 @@ fn an_alias_is_not_a_type_the_check_can_name() {
     assert!(found.is_empty(), "{found:?}");
 }
 
-#[test]
-fn the_fallback_drops_the_global_bounds_of_the_routed_traits() {
+/// `item` through the fallback, in a module `m` that declares `A`, `B`, `C` and `Wrap`, implements
+/// `Loop` for `u8`, and forwards it through `Box`, under `module = crate::m` when `scoped`.
+fn quieted(item: Item, scoped: bool) -> String {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            pub trait Loop {}
+            pub struct A;
+            pub struct B;
+            pub struct C;
+            pub struct Wrap<'a, T>(&'a T);
+            impl Loop for u8 {}
+            impl<T: Loop> Loop for Box<T> {}
+        }
+    };
+    let scope = ModuleScope::new(&parse_quote!(crate::m), &module);
+    let items = module.content.unwrap().1;
     let routed: HashSet<Ident> = [parse_quote!(Loop)].into_iter().collect();
-    let quieted = |item: Item| quiet(item, &routed).to_token_stream().to_string();
-    let expect = |item: Item| item.to_token_stream().to_string();
+    let types = ModuleTypes::of(&items, &routed, scoped.then_some(&scope));
+    quiet(item, &routed, &types).to_token_stream().to_string()
+}
+
+fn expect(item: Item) -> String {
+    item.to_token_stream().to_string()
+}
+
+#[test]
+fn the_fallback_drops_the_global_bounds_of_the_routed_traits_on_module_types() {
     assert_eq!(
-        quieted(parse_quote! {
-            impl Loop for A where (B, crate::m::C): Loop, crate::m::C: Loop + Clone, B: Other {}
-        }),
+        quieted(
+            parse_quote! {
+                impl Loop for A where (B, crate::m::C): Loop, crate::m::C: Loop + Clone, B: Other {}
+            },
+            true
+        ),
         expect(parse_quote! { impl Loop for A where crate::m::C: Clone, B: Other {} }),
     );
     // A bound naming a generic parameter or `Self` is not global: a body relies on it.
     assert_eq!(
-        quieted(parse_quote! {
-            impl<'a, T> Loop for Wrap<'a, T> where T: Loop, Wrap<'a, u8>: Loop, Self: Loop, A: Loop {}
-        }),
+        quieted(
+            parse_quote! {
+                impl<'a, T> Loop for Wrap<'a, T> where T: Loop, Wrap<'a, u8>: Loop, Self: Loop, A: Loop {}
+            },
+            true
+        ),
         expect(parse_quote! {
             impl<'a, T> Loop for Wrap<'a, T> where T: Loop, Wrap<'a, u8>: Loop, Self: Loop {}
         }),
     );
     assert_eq!(
-        quieted(parse_quote! { impl Loop for A where B: crate::m::Loop {} }),
+        quieted(
+            parse_quote! { impl Loop for A where B: crate::m::Loop, self::C: Loop {} },
+            false
+        ),
+        expect(parse_quote! { impl Loop for A {} }),
+    );
+    // The self type of an impl of the trait in the module is one of its types.
+    assert_eq!(
+        quieted(
+            parse_quote! { impl Loop for A where u8: Loop, Vec<u8>: Loop, Box<B>: Loop {} },
+            false
+        ),
         expect(parse_quote! { impl Loop for A {} }),
     );
     let other: Item = parse_quote! { struct S where A: Loop; };
-    assert_eq!(quieted(other.clone()), expect(other));
+    assert_eq!(quieted(other.clone(), true), expect(other));
+}
+
+// rustc's errors on these bounds are real (a misspelt type, a type without the impl, a
+// parenthesized bound), and they take no part in a cycle of the module's impls.
+#[test]
+fn the_fallback_keeps_the_bounds_on_other_types() {
+    assert_eq!(
+        quieted(
+            parse_quote! {
+                impl Loop for A where
+                    crate::other::Stmtt: self::Loop,
+                    crate::other::B: Loop,
+                    String: Loop,
+                    Box<String>: Loop,
+                    B: Loop(u8),
+                    B: Loop,
+                {}
+            },
+            true
+        ),
+        expect(parse_quote! {
+            impl Loop for A where
+                crate::other::Stmtt: self::Loop,
+                crate::other::B: Loop,
+                String: Loop,
+                Box<String>: Loop,
+                B: Loop(u8)
+            {}
+        }),
+    );
+    // Without `module = path`, a path to the module's own type is not known to be one.
+    assert_eq!(
+        quieted(
+            parse_quote! { impl Loop for A where crate::m::C: Loop, B: Loop {} },
+            false
+        ),
+        expect(parse_quote! { impl Loop for A where crate::m::C: Loop {} }),
+    );
 }

@@ -38,6 +38,34 @@ fn check_no_deep_super_paths(contents: &[Item]) {
     }
 }
 
+/// The first routed trait that `tokens` name, in any spelling (`Tr`, `self::Tr`, `crate::m::Tr`):
+/// an ident token with its name, at any depth.
+fn named_routed_trait(tokens: TokenStream, routed: &HashSet<Ident>) -> Option<String> {
+    let routed: HashSet<String> = routed.iter().map(crate::helper::unraw).collect();
+    fn find(tokens: TokenStream, routed: &HashSet<String>) -> Option<String> {
+        tokens.into_iter().find_map(|tree| match tree {
+            proc_macro2::TokenTree::Ident(ident) => {
+                Some(crate::helper::unraw(&ident)).filter(|name| routed.contains(name))
+            }
+            proc_macro2::TokenTree::Group(group) => find(group.stream(), routed),
+            _ => None,
+        })
+    }
+    find(tokens, &routed)
+}
+
+/// Report an item-macro call that names the routed trait `name`. decycle does not see what the
+/// call expands to. The impl bodies live in a helper module, where only the ranked traits are in
+/// scope. So a method call on a type whose impl the macro writes fails with `E0599`, whose hint to
+/// import the trait is wrong. A cycle member's impl written by the macro makes rustc overflow.
+fn report_macro_naming_trait(call: &ItemMacro, name: &str, module: &Ident) {
+    emit_error!(
+        call,
+        "decycle: this macro call names the #[decycle] trait `{}`, but decycle does not see what a macro call expands to, so an impl of `{}` it writes takes no part in the cycle. The cycle's impl bodies, which decycle moves into a helper module, cannot call that impl's methods with method syntax, and such an impl for a type on the cycle makes rustc overflow (E0275)", name, name;
+        help = "write the impl out in the module, so it takes part in the cycle; or make this call outside the module, and call the impl's methods by the trait's full path (`<Type as path::to::{}::{}>::method(..)`)", module, name
+    );
+}
+
 /// `(original, alias)` for each `use path::T as R;` in a `#[decycle] use` item. A plain
 /// `use path::T;` needs no entry.
 fn collect_trait_renames(item: &ItemUse) -> Vec<(Ident, Ident)> {
@@ -603,8 +631,8 @@ fn process_module_inner(
     };
     let path_check = scope.as_ref().map(|scope| scope.path_check());
     // Value-level generic growth: no engine can break it. Checked here, before the markers it
-    // needs are stripped. Reported after `set_dummy` installs the stripped module; otherwise the
-    // fallback adds a spurious "cannot find attribute `decycle`".
+    // needs are stripped. Reported after `set_dummy` installs the quiet module; otherwise the
+    // fallback adds a spurious "cannot find attribute `decycle`" and an E0275 per cyclic bound.
     let growth = crate::growth::check_value_generic_growth(&module, decycle);
     let contents = &mut module
         .content
@@ -628,44 +656,42 @@ fn process_module_inner(
         .filter_map(|path| path.segments.last().map(|seg| seg.ident.clone()))
         .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
         .collect();
+    // The fallback for any abort below: the module with its markers taken, and without the routed
+    // traits' global bounds on its own types (`crate::ranked::opt_out::quiet`). So the impls do not
+    // overflow, and the reported error stands alone, with rustc's errors on other types.
+    let own_types = crate::ranked::opt_out::ModuleTypes::of(contents, &all_traits, scope.as_ref());
     proc_macro_error::set_dummy(quote! {
         #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
-            #(for content in contents.iter()) { #{qualify(content)} }
+            #(for content in contents.iter()) {
+                #{qualify(&crate::ranked::opt_out::quiet(content.clone(), &all_traits, &own_types))}
+            }
             #path_check
         }
     });
-    // The fallback when an opt-out bound closes a cycle (`crate::ranked::opt_out`). It drops the
-    // routed traits' global bounds, so the impls do not overflow and the reported errors stand
-    // alone. Only `module = path` reports this, and only when no module attribute can remove the
-    // module (an off `#[cfg]` must still compile).
+    // An opt-out bound that closes a cycle is reported (`crate::ranked::opt_out`) only with
+    // `module = path`, and only when no module attribute can remove the module (an off `#[cfg]`
+    // must still compile).
     let check_opt_outs =
         scope.is_some() && module.attrs.iter().all(crate::ranked::opt_out::is_inert);
-    let quiet_dummy = check_opt_outs.then(|| {
-        quote! {
-            #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
-                #(for content in contents.iter()) {
-                    #{crate::ranked::opt_out::quiet(qualify(content), &all_traits)}
-                }
-                #path_check
-            }
-        }
-    });
     if let Err(e) = growth {
         abort!(e.span(), "{}", e);
     }
+    // A macro definition or call in the module is re-emitted as written, in place, as the
+    // structural engine does. It comes before the helper modules, so the textual scope of a
+    // `macro_rules!` still covers them. What a call expands to is not seen: an impl it writes
+    // takes no part in the cycle. So a call whose tokens name a routed trait is reported.
     for item in contents.iter() {
         match item {
-            Item::Mod(item_mod) => {
-                crate::markers::check_submodule(item_mod, decycle_crate);
+            Item::Mod(item_mod) => crate::markers::check_submodule(item_mod, decycle_crate),
+            Item::Macro(call) if !call.mac.path.is_ident("macro_rules") => {
+                if let Some(name) = named_routed_trait(call.mac.tokens.clone(), &all_traits) {
+                    report_macro_naming_trait(call, &name, &module.ident);
+                }
             }
-            // A `macro_rules!` definition adds no item the rewrite must see. It is re-emitted
-            // before the helper modules, so its textual scope still covers them. Any other macro
-            // call may expand to impls or traits decycle cannot see.
-            Item::Macro(m) if m.mac.path.is_ident("macro_rules") => (),
-            Item::Macro(_) => abort!(&item, "macro is not supported in #[decycle] module"),
             _ => (),
         }
     }
+    abort_if_dirty();
     check_no_deep_super_paths(contents);
     if traits.is_empty() && working_list.is_empty() {
         abort!(Span::call_site(), crate::NO_DECYCLE_TRAITS_MSG)
@@ -807,11 +833,10 @@ fn process_module_inner(
     // An opt-out bound naming an own type by path can close a cycle, which overflows in rustc on
     // the generated `…Ranked` traits. Report it at the bound, in the module's terms, with the
     // quiet fallback installed.
-    if let (Some(scope), Some(quiet_dummy)) = (&scope, quiet_dummy) {
+    if let Some(scope) = scope.as_ref().filter(|_| check_opt_outs) {
         let cycles =
             crate::ranked::opt_out::opt_out_cycles(contents, scope, &all_traits, recurse_level);
         if !cycles.is_empty() {
-            proc_macro_error::set_dummy(quiet_dummy);
             for cycle in cycles {
                 emit_error!(cycle.at, "{}", cycle.message; help = "{}", cycle.help);
             }

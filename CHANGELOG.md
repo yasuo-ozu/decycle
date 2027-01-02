@@ -3,6 +3,47 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The growth check reads an impl's self type as the engines do.** An impl for a type outside the
+  module whose last segment is a member's name (`impl Eval for crate::other::Out` beside a member
+  `Out`) was checked as the member's impl. If its method reborrowed its by-value generic into the
+  cycle's method, both engines rejected the module with decycle's "reborrows" error, followed by
+  `E0275` errors. That impl is not part of the cycle, so it is no longer checked. An impl for `Out`
+  or `self::Out` is still checked.
+- **Ranked: a macro call among the module's items is accepted, unless it names a `#[decycle]`
+  trait.** It is emitted as written, in place, as the structural engine does. It used to be
+  rejected with "macro is not supported in #[decycle] module", followed by an `E0275` per cyclic
+  bound. decycle does not see what the call expands to, so an impl it writes takes no part in the
+  cycle. The impl bodies, which the engine moves into a helper module, can call the methods of such
+  an impl only by the trait's full path, and such an impl for a type on the cycle makes rustc
+  overflow. So a call whose tokens name a `#[decycle]` trait (`impl_tr!(Tr, Leaf);`) is still
+  rejected, now with an error that says why, and to write the impl out or make the call outside the
+  module.
+- **Ranked: an error from the engine no longer comes with an `E0275` per cyclic bound.** After an
+  error, the module is emitted without its markers, and without the global bounds of its
+  `#[decycle]` traits on the module's own types (`B: Tr`, `Box<B>: Tr`, or `u8: Tr` when the module
+  implements `Tr` for `u8`), as it already was for an opt-out bound that closes a cycle. So rustc
+  does not overflow on the impls. A bound on another type (`crate::other::Leaf: Tr`) or with
+  parenthesized arguments stays, so rustc's errors on it (a misspelt type, a missing impl) still
+  show. An error found while the markers are read (a glob `#[decycle] use`, arguments on an inner
+  `#[decycle]`) can still be followed by `E0275`.
+- **Structural: an error from the engine comes alone.** The module used to be emitted as written
+  after it, markers included, so rustc added "cannot find attribute `decycle`" and an `E0275` per
+  cyclic bound (for example after the "reborrows" growth error, or after "`async fn` is not
+  supported"). Now it is emitted as the ranked engine emits it: without its markers, and without
+  the global bounds of its `#[decycle]` traits on its own types. The markers are taken without
+  their checks, so a marker with arguments is reported once the first error is fixed.
+- **Structural: a `#[decycle]` supertrait off the cycle is reported by the engine.** With
+  `trait Eval: Base`, a type whose `Eval` impl is on a cycle but whose `Base` impl is not (for
+  example, when the cycle reaches `Base` only for another type, through a cross-trait bound) failed
+  with `E0277` on the engine's twin type (`__TermTerm_..: Base`). Now the engine reports it at the
+  `Eval` impl, says why, and suggests the ranked engine, which accepts such a module, or putting
+  that `Base` impl on the cycle, and no `E0275` follows. A supertrait implemented only outside the
+  module still gives `E0277`.
+
 ## [0.9.2] — 2027-01-02
 
 ### Added

@@ -362,9 +362,12 @@ fn generic_impls_and_generic_supertraits() {
 
 // ---- ranked only: supertraits the structural engine has no terminator impl for ----
 
-// The structural engine's terminators implement only the pairs of their own cycle, so a supertrait
-// outside it (acyclic, implemented elsewhere, or reached through a cross-trait edge only) is
-// unproven for them (`E0277` on the terminator). The ranked engine has no such terminator.
+// The structural engine's terminators implement only the traits their type has on a cycle, so a
+// supertrait off it (acyclic, implemented elsewhere, or reached through a cross-trait edge only) is
+// unproven for them. When the module implements that supertrait for the type, the engine rejects
+// the module with its own error (`structural_supertrait_*` in `tests/ui.rs`). A supertrait
+// implemented only outside the module gives `E0277` on the terminator. The ranked engine has no
+// such terminator.
 
 #[decycle::decycle]
 pub mod ranked_cross {
@@ -511,6 +514,124 @@ impl ranked_super_outside::Base for ranked_super_outside::Expr {
 impl ranked_super_outside::Base for ranked_super_outside::Term {
     fn base(&self) -> u32 {
         6
+    }
+}
+
+// ---- structural: the supertrait put on the cycle, or covered by a blanket impl ----
+
+// `ranked_cross` with a `Self: Base` bound on `Term`'s `Eval` impl: `Term: Base` is then on the
+// cycle, so the structural engine accepts it (this is the fix its error suggests).
+#[decycle::decycle(structural)]
+pub mod structural_cross_on_cycle {
+    #[decycle]
+    pub trait Base {
+        fn base(&self) -> u32;
+    }
+
+    #[decycle]
+    pub trait Eval: Base {
+        fn eval(&self) -> u32;
+    }
+
+    pub struct Expr(pub Option<Box<Term>>);
+    pub struct Term(pub Option<Box<Expr>>);
+
+    impl Base for Expr
+    where
+        Term: Eval,
+    {
+        fn base(&self) -> u32 {
+            self.0.as_ref().map_or(1, |t| t.eval() + 1)
+        }
+    }
+
+    impl Base for Term
+    where
+        Expr: Base,
+    {
+        fn base(&self) -> u32 {
+            self.0.as_ref().map_or(1, |e| e.base() + 1)
+        }
+    }
+
+    impl Eval for Expr
+    where
+        Term: Eval,
+    {
+        fn eval(&self) -> u32 {
+            self.0.as_ref().map_or(0, |t| t.eval() + 1)
+        }
+    }
+
+    impl Eval for Term
+    where
+        Expr: Base,
+        Self: Base,
+    {
+        fn eval(&self) -> u32 {
+            self.0.as_ref().map_or(0, |e| e.base() + 1)
+        }
+    }
+}
+
+// A blanket impl of the supertrait covers the terminators too, so the engine does not reject this.
+#[decycle::decycle(structural)]
+pub mod structural_blanket_super {
+    #[decycle]
+    pub trait Base {
+        fn base(&self) -> u32;
+    }
+
+    #[decycle]
+    pub trait Eval: Base {
+        fn eval(&self) -> u32;
+    }
+
+    impl<X: ?Sized> Base for X {
+        fn base(&self) -> u32 {
+            9
+        }
+    }
+
+    pub struct Expr(pub Option<Box<Term>>);
+    pub struct Term(pub Option<Box<Expr>>);
+
+    impl Eval for Expr
+    where
+        Term: Eval,
+    {
+        fn eval(&self) -> u32 {
+            self.0.as_ref().map_or(0, |t| t.eval() + 1)
+        }
+    }
+
+    impl Eval for Term
+    where
+        Expr: Eval,
+    {
+        fn eval(&self) -> u32 {
+            self.0.as_ref().map_or(0, |e| e.eval() + 1)
+        }
+    }
+}
+
+#[test]
+fn structural_supertraits_on_the_cycle_or_blanket() {
+    {
+        use structural_cross_on_cycle::{Base, Eval, Expr, Term};
+        let mut e = Expr(None);
+        for _ in 0..30 {
+            e = Expr(Some(Box::new(Term(Some(Box::new(e))))));
+        }
+        assert_eq!((e.eval(), e.base()), (61, 61));
+    }
+    {
+        use structural_blanket_super::{Base, Eval, Expr, Term};
+        let mut e = Expr(None);
+        for _ in 0..30 {
+            e = Expr(Some(Box::new(Term(Some(Box::new(e))))));
+        }
+        assert_eq!((e.eval(), e.base()), (60, 9));
     }
 }
 

@@ -200,7 +200,7 @@ mod cycle {
 | Generic arg instantiated with an **anonymous type** (closure, `async` block, `-> impl Trait` value) | ✗ when `support_infinite_cycle = true` (see the note below) | **✓** |
 | Arg mentioning `Self`: **`fn(&Self)`** / **`&dyn Fn(&Self)`** | ✗ | **✓** |
 | Non-`#[decycle]` **supertrait** on the trait | **✓** | ✗ |
-| `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types |
+| `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types (see *Limitations* under the structural unroll) |
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
 | Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | only through the trait's path (`<Stmt as crate::m::Tr>::run(..)`); by the bare name it is an opaque projection | **✓** |
 
@@ -514,6 +514,14 @@ mod ast {
 instantiations** of a generic method. Use the ranked engine for that. See
 [Two algorithms](#two-algorithms) for the full comparison.
 
+A twin implements only the traits its type has on a cycle. So with a `#[decycle]` supertrait
+(`trait Eval: Base`), `Term: Base` must be on a cycle whenever `Term: Eval` is. If the module
+implements `Base` for `Term` but not on a cycle (for example, when the cycle reaches `Base` only
+for another type, through a cross-trait bound), the engine reports this with its own error. Use
+the ranked engine then, or put `Term: Base` on the cycle: a `Self: Base` bound on the `Eval` impl
+does it when `Base`'s impl leads back into the cycle. A supertrait implemented only outside the
+module fails with `E0277` on the twin.
+
 </details>
 
 ### Comparison with `coinduction`
@@ -544,6 +552,14 @@ related bounds into one flat set, which removes the loop at the type level.
     under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
   - The module must be inline and must not be empty. The ranked engine also needs a `#[decycle]`
     trait or `use` in it; the structural engine leaves a module without one unchanged.
+  - A macro call among the module's items (`leaf!(One);`) is emitted as written, in place, and a
+    `macro_rules!` defined there can be used in the impl bodies. decycle does not see what a call
+    expands to, so an impl it writes takes no part in the cycle. The ranked engine moves the impl
+    bodies into a helper module, where the methods of such an impl can be called only by the
+    trait's full path (`<One as crate::m::Tr>::f(..)`), not with method syntax (`One.f()` fails
+    with `E0599`). Such an impl for a type on the cycle makes rustc overflow (`E0275`). So the
+    ranked engine rejects a call whose tokens name a `#[decycle]` trait (`impl_tr!(Tr, One);`).
+    Write that impl out in the module, or make the call outside the module.
 - **Naming cycle participants** (both engines):
   - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait

@@ -4,7 +4,9 @@
 //!
 //! An item-position macro call is re-emitted in place too, as written. What it expands to takes no
 //! part in the cycle. The ranked engine used to reject it ("macro is not supported in #[decycle]
-//! module"), followed by an E0275 per cyclic bound.
+//! module"), followed by an E0275 per cyclic bound. It still rejects a call whose tokens name a
+//! `#[decycle]` trait (the `ranked_module_macro_names_trait` UI cases). Such a call can be made
+//! outside the module instead (`ranked_way_out`).
 
 use decycle::decycle;
 
@@ -164,6 +166,53 @@ mod ranked_use {
     }
 }
 
+// The way out that error gives: the call is made outside the module, and the cycle's body calls
+// the impl's method by the trait's full path.
+macro_rules! impl_for {
+    ($tr:path, $t:path, $v:expr) => {
+        impl $tr for $t {
+            fn step(&self, _n: u32) -> u32 {
+                $v
+            }
+        }
+    };
+}
+impl_for!(ranked_way_out::Loop, ranked_way_out::Leaf, 100);
+
+#[decycle]
+mod ranked_way_out {
+    #[decycle]
+    pub trait Loop {
+        fn step(&self, n: u32) -> u32;
+    }
+
+    pub struct Leaf;
+    pub struct A;
+    pub struct B;
+
+    impl Loop for A
+    where
+        B: Loop,
+    {
+        fn step(&self, n: u32) -> u32 {
+            if n == 0 {
+                <Leaf as crate::ranked_way_out::Loop>::step(&Leaf, 0)
+            } else {
+                B.step(n - 1) + 1
+            }
+        }
+    }
+
+    impl Loop for B
+    where
+        A: Loop,
+    {
+        fn step(&self, n: u32) -> u32 {
+            A.step(n) + 1
+        }
+    }
+}
+
 #[decycle(structural)]
 mod structural {
     macro_rules! dec {
@@ -229,6 +278,15 @@ fn ranked_item_macro_call_is_passed_through() {
     assert_eq!(ranked::D.step(40), 80);
     assert_eq!(ranked_use::A.f(30), 30);
     let _ = ranked_use::One;
+}
+
+#[test]
+fn ranked_item_macro_call_outside_the_module() {
+    use ranked_way_out::Loop;
+    assert_eq!(ranked_way_out::Leaf.step(0), 100);
+    assert_eq!(ranked_way_out::A.step(0), 100);
+    // Far past the floor.
+    assert_eq!(ranked_way_out::B.step(20), 141);
 }
 
 #[test]

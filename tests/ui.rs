@@ -1106,9 +1106,9 @@ mod module_contents {
         fn main() {}
     }
 
-    // An item-position macro call is re-emitted as written, so rustc resolves it, and decycle adds
-    // no error. It used to be rejected ("macro is not supported in #[decycle] module"). A call that
-    // resolves compiles (`tests/macro_rules_in_module.rs`).
+    // An item-position macro call that names no `#[decycle]` trait is re-emitted as written, so
+    // rustc resolves it, and decycle adds no error. It used to be rejected ("macro is not supported
+    // in #[decycle] module"). A call that resolves compiles (`tests/macro_rules_in_module.rs`).
     #[subcrate(
         ::decycle,
         should_error = "cannot find macro `stray_macro` in this scope",
@@ -1132,6 +1132,100 @@ mod module_contents {
             }
 
             stray_macro!();
+        }
+
+        fn main() {}
+    }
+
+    // A call whose tokens name a `#[decycle]` trait is still rejected. Passed through, the impl it
+    // writes takes no part in the cycle, and the body's `Leaf.n()`, which decycle moves into a
+    // helper module, failed with E0599 and a wrong hint to import `Tr`.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this macro call names the #[decycle] trait `Tr`, but decycle does not see what a macro call expands to, so an impl of `Tr` it writes takes no part in the cycle. The cycle's impl bodies, which decycle moves into a helper module, cannot call that impl's methods with method syntax, and such an impl for a type on the cycle makes rustc overflow (E0275)",
+        should_error = "write the impl out in the module, so it takes part in the cycle; or make this call outside the module, and call the impl's methods by the trait's full path (`<Type as path::to::m::Tr>::method(..)`)",
+        should_spanned = "impl_for!(Tr, Leaf);",
+        error_count = 1
+    )]
+    mod ranked_module_macro_names_trait {
+        macro_rules! impl_for {
+            ($tr:ident, $t:ident) => {
+                impl $tr for $t {
+                    fn n(&self) -> usize {
+                        100
+                    }
+                }
+            };
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn n(&self) -> usize;
+            }
+            pub struct Leaf;
+            impl_for!(Tr, Leaf);
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<A>>);
+            impl Tr for A
+            where
+                B: Tr,
+                Leaf: Tr,
+            {
+                fn n(&self) -> usize {
+                    Leaf.n() + self.0.as_ref().map_or(0, |b| b.n())
+                }
+            }
+            impl Tr for B
+            where
+                A: Tr,
+            {
+                fn n(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |a| a.n())
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same for a path to the trait, in a call that writes a member's impl. Passed through, that
+    // impl closed the cycle outside decycle, and rustc gave four E0275 errors.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this macro call names the #[decycle] trait `Tr`, but decycle does not see what a macro call expands to, so an impl of `Tr` it writes takes no part in the cycle. The cycle's impl bodies, which decycle moves into a helper module, cannot call that impl's methods with method syntax, and such an impl for a type on the cycle makes rustc overflow (E0275)",
+        should_spanned = "impl_with!(impl crate::m::Tr for B where A: Tr);",
+        error_count = 1
+    )]
+    mod ranked_module_macro_names_trait_path {
+        macro_rules! impl_with {
+            ($($head:tt)*) => {
+                $($head)* {
+                    fn n(&self) -> usize {
+                        1 + self.0.as_ref().map_or(0, |a| a.n())
+                    }
+                }
+            };
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn n(&self) -> usize;
+            }
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<A>>);
+            impl Tr for A
+            where
+                B: Tr,
+            {
+                fn n(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| b.n())
+                }
+            }
+            impl_with!(impl crate::m::Tr for B where A: Tr);
         }
 
         fn main() {}

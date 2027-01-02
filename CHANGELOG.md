@@ -13,10 +13,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   cycle's method, both engines rejected the module with decycle's "reborrows" error, followed by
   `E0275` errors. That impl is not part of the cycle, so it is no longer checked. An impl for `Out`
   or `self::Out` is still checked.
-- **Ranked: a macro call among the module's items is accepted.** It is emitted as written, in
-  place, as the structural engine does. It used to be rejected with "macro is not supported in
-  #[decycle] module", followed by an `E0275` per cyclic bound. decycle does not see what the call
-  expands to, so an impl it writes takes no part in the cycle.
+- **Ranked: a macro call among the module's items is accepted, unless it names a `#[decycle]`
+  trait.** It is emitted as written, in place, as the structural engine does. It used to be
+  rejected with "macro is not supported in #[decycle] module", followed by an `E0275` per cyclic
+  bound. decycle does not see what the call expands to, so an impl it writes takes no part in the
+  cycle. The impl bodies, which the engine moves into a helper module, can call the methods of such
+  an impl only by the trait's full path, and such an impl for a type on the cycle makes rustc
+  overflow. So a call whose tokens name a `#[decycle]` trait (`impl_tr!(Tr, Leaf);`) is still
+  rejected, now with an error that says why, and to write the impl out or make the call outside the
+  module.
 - **Ranked: an error from the engine no longer comes with an `E0275` per cyclic bound.** After an
   error, the module is emitted without its markers and without the global bounds on its
   `#[decycle]` traits, as it already was for an opt-out bound that closes a cycle. So rustc does not

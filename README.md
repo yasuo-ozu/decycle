@@ -554,7 +554,12 @@ related bounds into one flat set, which removes the loop at the type level.
     trait or `use` in it; the structural engine leaves a module without one unchanged.
   - A macro call among the module's items (`leaf!(One);`) is emitted as written, in place, and a
     `macro_rules!` defined there can be used in the impl bodies. decycle does not see what a call
-    expands to, so an impl it writes takes no part in the cycle.
+    expands to, so an impl it writes takes no part in the cycle. The ranked engine moves the impl
+    bodies into a helper module, where the methods of such an impl can be called only by the
+    trait's full path (`<One as crate::m::Tr>::f(..)`), not with method syntax (`One.f()` fails
+    with `E0599`). Such an impl for a type on the cycle makes rustc overflow (`E0275`). So the
+    ranked engine rejects a call whose tokens name a `#[decycle]` trait (`impl_tr!(Tr, One);`).
+    Write that impl out in the module, or make the call outside the module.
 - **Naming cycle participants** (both engines):
   - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait

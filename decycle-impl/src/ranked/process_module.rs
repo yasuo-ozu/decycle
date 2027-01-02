@@ -38,6 +38,34 @@ fn check_no_deep_super_paths(contents: &[Item]) {
     }
 }
 
+/// The first routed trait that `tokens` name, in any spelling (`Tr`, `self::Tr`, `crate::m::Tr`):
+/// an ident token with its name, at any depth.
+fn named_routed_trait(tokens: TokenStream, routed: &HashSet<Ident>) -> Option<String> {
+    let routed: HashSet<String> = routed.iter().map(crate::helper::unraw).collect();
+    fn find(tokens: TokenStream, routed: &HashSet<String>) -> Option<String> {
+        tokens.into_iter().find_map(|tree| match tree {
+            proc_macro2::TokenTree::Ident(ident) => {
+                Some(crate::helper::unraw(&ident)).filter(|name| routed.contains(name))
+            }
+            proc_macro2::TokenTree::Group(group) => find(group.stream(), routed),
+            _ => None,
+        })
+    }
+    find(tokens, &routed)
+}
+
+/// Report an item-macro call that names the routed trait `name`. decycle does not see what the
+/// call expands to. The impl bodies live in a helper module, where only the ranked traits are in
+/// scope. So a method call on a type whose impl the macro writes fails with `E0599`, whose hint to
+/// import the trait is wrong. A cycle member's impl written by the macro makes rustc overflow.
+fn report_macro_naming_trait(call: &ItemMacro, name: &str, module: &Ident) {
+    emit_error!(
+        call,
+        "decycle: this macro call names the #[decycle] trait `{}`, but decycle does not see what a macro call expands to, so an impl of `{}` it writes takes no part in the cycle. The cycle's impl bodies, which decycle moves into a helper module, cannot call that impl's methods with method syntax, and such an impl for a type on the cycle makes rustc overflow (E0275)", name, name;
+        help = "write the impl out in the module, so it takes part in the cycle; or make this call outside the module, and call the impl's methods by the trait's full path (`<Type as path::to::{}::{}>::method(..)`)", module, name
+    );
+}
+
 /// `(original, alias)` for each `use path::T as R;` in a `#[decycle] use` item. A plain
 /// `use path::T;` needs no entry.
 fn collect_trait_renames(item: &ItemUse) -> Vec<(Ident, Ident)> {
@@ -650,12 +678,19 @@ fn process_module_inner(
     // A macro definition or call in the module is re-emitted as written, in place, as the
     // structural engine does. It comes before the helper modules, so the textual scope of a
     // `macro_rules!` still covers them. What a call expands to is not seen: an impl it writes
-    // takes no part in the cycle.
+    // takes no part in the cycle. So a call whose tokens name a routed trait is reported.
     for item in contents.iter() {
-        if let Item::Mod(item_mod) = item {
-            crate::markers::check_submodule(item_mod, decycle_crate);
+        match item {
+            Item::Mod(item_mod) => crate::markers::check_submodule(item_mod, decycle_crate),
+            Item::Macro(call) if !call.mac.path.is_ident("macro_rules") => {
+                if let Some(name) = named_routed_trait(call.mac.tokens.clone(), &all_traits) {
+                    report_macro_naming_trait(call, &name, &module.ident);
+                }
+            }
+            _ => (),
         }
     }
+    abort_if_dirty();
     check_no_deep_super_paths(contents);
     if traits.is_empty() && working_list.is_empty() {
         abort!(Span::call_site(), crate::NO_DECYCLE_TRAITS_MSG)

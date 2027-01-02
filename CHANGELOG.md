@@ -73,7 +73,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     is `Wrap<Expr>` (which reaches `impl Tr for Wrap<Expr>`), and a whole `Self: TrB` is
     `Expr: TrB`, a candidate like any other. A `Self` in a target's trait arguments is that
     target's type (`impl Tr<Self> for Stmt` is `Stmt: Tr<Stmt>`). The `Self` of a projection
-    (`Self::Out`) is left as written.
+    (`Self::Out`) is left as written. When the impl's type leaves a lifetime out (`Sub<'_>`,
+    `Leaf<&u8>`), `Self` is read as that type with the lifetime named (`Sub<'__decycle_self_0>`),
+    and the nodes keep `Self`: a where clause cannot have `'_` or a bare `&`. Such a part is never
+    trimmed (`Self: Tr` stays a node of its own).
   - A bound on any type takes part, not only one on a path: on an array
     (`[Box<Value<S>>; 2]: Parse<A>`), a tuple (`(Stmt<S>, Leaf): Parse<A>`), a reference
     (`&Stmt: Tr`) or a qualified path (`<Wrap<Stmt> as Proj>::Y: Tr`). Such a type reaches no
@@ -104,8 +107,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   bare wherever it is in it (`[Box<self::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`); nothing
   is put in or taken out. A `Self` in a bound is written as the impl's type (`Box<Self>: Tr` in
   `impl Tr for List` is `Box<List>: Tr`), so the ranked engine takes a cycle through `Box<Self>`,
-  on which it overflows in a plain module. A `Self` in a header's trait arguments is written as its
-  self type (`impl Tr<Stmt> for Stmt`). Each bound is located at the `where` of the impl it is
+  on which it overflows in a plain module. So is a `Self` in a header's trait arguments
+  (`impl Tr<Stmt> for Stmt`). When the impl's type leaves a lifetime out (`Sub<'_>`), that
+  lifetime is named in the header first (`impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>`),
+  since a where clause cannot have `'_`. Each bound is located at the `where` of the impl it is
   written into (its self type when it has none), so a diagnostic about it points into that impl,
   not at the impl whose header it was copied from. Only nodes with `in_module = true` are matched to
   impls, since an `in_module = false` node can have the same header. The impl's own where clause is

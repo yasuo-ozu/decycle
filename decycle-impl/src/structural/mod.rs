@@ -58,7 +58,9 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// node the impl's node has an edge to: an `in_module = false` node's bound as the graph holds it
 /// (its `for<..>` binder too), or an `in_module = true` node's self type and trait as written. In
 /// each bound the trait and every node type written `self::X` are spelled bare, wherever the node
-/// type is (`[Box<Value<S>>; 2]`). A node type is spelled bare only when it is written bare or
+/// type is (`[Box<Value<S>>; 2]`). A `Self` in a bound or in the trait's arguments is written as
+/// the self type, its left-out lifetimes named in the header first (`Sub<'_>` is
+/// `Sub<'__decycle_self_0>`). A node type is spelled bare only when it is written bare or
 /// `self::X`; any other path (`crate::ast::Expr`, also in `mod ast`, or `crate::other::Leaf`) is
 /// left as written, and its impl is emitted as written. Such an impl on a cycle of the graph is a
 /// compile error at its self type, which says to spell the module's own types bare or `self::X`.

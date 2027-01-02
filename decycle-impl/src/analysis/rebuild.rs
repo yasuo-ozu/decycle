@@ -6,12 +6,16 @@
 //! from the graph alone. It reads the impl headers, to find each node's impl, but never an impl's
 //! own where clause.
 
-use super::items::{node_header, Graph, ObligationNode, PathKey, SelfIs};
+use super::items::{
+    add_lifetime_params, name_left_out_lifetimes, node_header, path_mentions_self, FindsSelf,
+    Graph, ObligationNode, PathKey, SelfIs,
+};
 use crate::written::written;
 use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
     GenericParam, Item, ItemImpl, ItemMod, Path, PathArguments, PathSegment, PredicateType, Token,
@@ -31,9 +35,15 @@ use template_quote::{quote, ToTokens};
 ///   bound toward it spell a node type alike, wherever it is (`Wrap<Leaf>` in both, never
 ///   `Wrap<self::Leaf>` in one). That holds in a bounded type that is not a path too:
 ///   `[Box<self::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`. Bounds are not changed in any
-///   other way: no argument is put in or taken out. `analyze_items` holds a bound with its impl's
-///   type in place of `Self`, so it is written so: `Box<Self>: Tr` in `impl Tr for List` is written
-///   `Box<List>: Tr`, which the ranked engine takes (it overflows on `Box<Self>: Tr`).
+///   other way: no argument is put in or taken out. A `Self` in a bound is written as the impl's
+///   self type: `Box<Self>: Tr` in `impl Tr for List` is written `Box<List>: Tr`, which the ranked
+///   engine takes (it overflows on `Box<Self>: Tr`). `analyze_items` holds most bounds so already.
+///   It keeps `Self` when the self type leaves a lifetime out (`Sub<'_>`, `Leaf<&u8>`), since a
+///   where clause cannot have `'_` or a bare `&`. Then those lifetimes are named in the header
+///   first, and `Self` is written as the named type: `impl Tr for Sub<'_> where Box<Self>: Tr` is
+///   written `impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>` with the bound
+///   `Box<Sub<'__decycle_self_0>>: Tr`. So is a `Self` in the trait's arguments, which written as
+///   `Sub<'_>` would be a lifetime of its own.
 ///
 /// A node type is spelled bare only when it is written bare or `self::X`: only then does its last
 /// segment name it in the module. Any other path is left as written, in the header and in every
@@ -68,9 +78,10 @@ use template_quote::{quote, ToTokens};
 /// trait of each bound written into one.
 ///
 /// For an edge to an `in_module = false` node, the bound is the node as the graph holds it. For an
-/// edge to an `in_module = true` node, it is that impl's self type and trait. Each bound is located
-/// in the impl it is written into, at its `where` (its self type when it has none), so a diagnostic
-/// about it points there, not at the impl whose header it was copied from. Only the location moves: names
+/// edge to an `in_module = true` node, it is that impl's self type and trait, with a `Self` in the
+/// trait's arguments read as that self type, as in its header. Each bound is located in the impl it
+/// is written into, at its `where` (its self type when it has none), so a diagnostic about it
+/// points there, not at the impl whose header it was copied from. Only the location moves: names
 /// in it resolve as before. [`analyze_items`](super::analyze_items) makes an edge to an
 /// `in_module = true` node only for a bound spelled as that self type and trait, token for token,
 /// so the bound comes out as written. A caller who builds a graph by hand should add an edge to an
@@ -315,22 +326,37 @@ fn rewrite_impl(
     });
     respell.visit_type_mut(&mut self_path);
     let Type::Path(TypePath {
-        path: self_path, ..
+        path: mut self_path,
+        ..
     }) = self_path
     else {
         unreachable!("a path type is respelled to a path type")
     };
     let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
     *trait_path = respell.trait_path(trait_path);
-    let bounds: Vec<WherePredicate> = edges
+    let mut bounds: Vec<WherePredicate> = edges
         .iter()
         .filter(|(from, _, ())| *from == n)
         .map(|(_, to, ())| respell.bound(&nodes[*to]))
         .collect();
     respell.done()?;
-    // `Self` in the trait's arguments is written as the self type, which the engines read there
-    // and `Self` they do not: `impl Tr<Self> for Stmt` is `impl Tr<Stmt> for Stmt`.
-    SelfIs::written(&self_path).visit_path_mut(trait_path);
+    // `Self` in the trait's arguments, and in a bound the graph keeps it in, is written as the
+    // self type, which the engines read there and `Self` they do not: `impl Tr<Self> for Stmt` is
+    // `impl Tr<Stmt> for Stmt`. A self type that leaves a lifetime out (`Sub<'_>`) cannot be
+    // written in a where clause, and `'_` in the trait would be a lifetime of its own, so then its
+    // lifetimes are named first: `impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>`.
+    let mut finds = FindsSelf::default();
+    bounds.iter().for_each(|b| finds.visit_where_predicate(b));
+    if finds.0 || path_mentions_self(trait_path) {
+        let named = name_left_out_lifetimes(&mut self_path);
+        add_lifetime_params(&mut im.generics, named);
+    }
+    let mut self_is = SelfIs::written(&self_path);
+    let (_, trait_path, _) = im.trait_.as_mut().expect("matched only trait impls");
+    self_is.visit_path_mut(trait_path);
+    bounds
+        .iter_mut()
+        .for_each(|b| self_is.visit_where_predicate_mut(b));
     *im.self_ty = Type::Path(TypePath {
         qself: None,
         path: self_path,
@@ -742,9 +768,17 @@ impl<'a> Respell<'a> {
 
     /// The bound an edge to `node` stands for, whatever its `in_module`: its `ty: trait_path` as
     /// written, under its `binder` (on the predicate), with the trait spelled bare and the node
-    /// types in it respelled, wherever they are in `ty`.
+    /// types in it respelled, wherever they are in `ty`. A `Self` in the trait's arguments of an
+    /// `in_module = true` node is that node's self type, so it is written as that type, as in the
+    /// node's header; a `Self` in another node is the `Self` of the impl the bound is written into.
     fn bound(&mut self, node: &ObligationNode) -> WherePredicate {
-        let trait_path = self.trait_path(&node.trait_path);
+        let mut trait_path = node.trait_path.clone();
+        if node.in_module {
+            if let Some(self_path) = path_of(&node.ty) {
+                SelfIs::written(self_path).visit_path_mut(&mut trait_path);
+            }
+        }
+        let trait_path = self.trait_path(&trait_path);
         let mut bound = predicate(node, trait_path);
         if let WherePredicate::Type(pt) = &mut bound {
             self.visit_type_mut(&mut pt.bounded_ty);

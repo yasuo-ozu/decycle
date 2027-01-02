@@ -505,7 +505,10 @@ pub fn process_module_at(
 /// an `in_module = true` node, it is that impl's self type and trait, as written: `analyze_items`
 /// makes such an edge only for a bound spelled as them. Either way the trait is spelled bare, and
 /// so is each node type written `self::X`, wherever it is in the bound (`[Box<self::Value<S>>; 2]`
-/// is written `[Box<Value<S>>; 2]`): no argument is put in or taken out. Each bound is located at the
+/// is written `[Box<Value<S>>; 2]`): no argument is put in or taken out. A `Self` in a bound or in
+/// the trait's arguments is written as the impl's self type. When that type leaves a lifetime out
+/// (`Sub<'_>`, `Leaf<&u8>`), which a where clause cannot, the lifetime is named in the header
+/// first (`impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>`). Each bound is located at the
 /// impl's `where` (its self type when it has none), so a diagnostic about it points into that
 /// impl. The impl's own where clause is not read. A node with `in_module = false` is never matched
 /// to an impl, even when it has the header of one, and other items stay as written.

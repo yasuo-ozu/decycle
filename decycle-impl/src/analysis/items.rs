@@ -12,8 +12,9 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
-    BoundLifetimes, GenericArgument, GenericParam, Generics, Item, ItemImpl, Path, PathArguments,
-    PredicateType, Token, TraitBound, TraitBoundModifier, Type, TypeParamBound, TypePath,
+    BoundLifetimes, Expr, GenericArgument, GenericParam, Generics, Item, ItemImpl, Lifetime,
+    LifetimeParam, ParenthesizedGenericArguments, Path, PathArguments, PredicateType, Token,
+    TraitBound, TraitBoundModifier, Type, TypeBareFn, TypeParamBound, TypePath, TypeReference,
     WherePredicate,
 };
 use template_quote::ToTokens;
@@ -183,7 +184,9 @@ pub struct ObligationNode {
     /// the bounded type as the bound spells it, whatever kind of type it is (`Vec<Box<Stmt<S>>>`,
     /// `[Box<Value<S>>; 2]`, `(Stmt<S>, Leaf)`, `<X as T>::Y`), or a part that `peel` returned
     /// below it (`Stmt<S>`). A `Self` in it is the impl's self type, written in its place
-    /// (`Box<List>` for `Box<Self>` in `impl Tr for List`).
+    /// (`Box<List>` for `Box<Self>` in `impl Tr for List`), unless that type leaves a lifetime out
+    /// (`Sub<'_>`, `Leaf<&u8>`): then it stays `Self` (`Box<Self>`), since a where clause cannot
+    /// have `'_` or a bare `&`.
     pub ty: Type,
     /// The trait, arguments kept. With `in_module = true`, the impl's, as written (`Parse<A>`).
     /// With `in_module = false`, the bound's, as written, associated-type constraints too
@@ -258,6 +261,13 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 /// left as written, so `Self::Out: Tr` reaches nothing, and in the trait's arguments it is this
 /// impl's projection, matched against a target's only by a parameter of the target.
 ///
+/// A self type that leaves a lifetime out (`impl Tr for Sub<'_>`, `impl Tr for Leaf<&u8>`) cannot
+/// be written in a where clause, where `'_` and a bare `&` are not allowed. Then `Self` is read as
+/// that type with each such lifetime named, `'__decycle_self_0`, `'__decycle_self_1`, and so on
+/// (`Sub<'__decycle_self_0>`), a lifetime parameter of the impl when matching, and `peel` gets it
+/// so. The nodes keep `Self` where the bound has it: `Box<Self>: Tr`, and its part `Self: Tr`. Such
+/// a node is never trimmed, since the edge in its place would write the header's `Sub<'_>`.
+///
 /// A bound that reaches nothing is a premise: it goes in the where clause of the impl's node. These
 /// never reach anything: a `?Trait` bound, and a bound under two `for<..>` (see below). These
 /// candidates reach nothing, but are still peeled: a type that is not a path
@@ -323,8 +333,9 @@ pub type Graph = VecGraph<ObligationNode, ()>;
 ///
 /// # `peel`
 ///
-/// `peel` gets each candidate's type as the bound spells it, `Self` read as the impl's type
-/// (`[Box<Value<S>>; 2]` and `<X as T>::Y` included), at most once per type within one impl.
+/// `peel` gets each candidate's type as the bound spells it, `Self` read as the impl's type (with
+/// the lifetimes it leaves out named, see above), `[Box<Value<S>>; 2]` and `<X as T>::Y` included,
+/// at most once per type within one impl.
 /// [`peel_generic_args`] gives the path types in the generic arguments, one level at a time:
 /// `Vec<Box<Stmt<S>>>` gives `Box<Stmt<S>>`, which gives `Stmt<S>`, which gives `S`. For a type
 /// that is not a path, it gives the path types in the type itself: `[Box<Value<S>>; 2]` gives
@@ -430,6 +441,8 @@ pub fn analyze_items<'a>(
         .map(|((_, binder, ty, trait_path), out)| match out[..] {
             [End::Impl(t)]
                 if binder.is_none()
+                    && !type_mentions_self(ty)
+                    && !path_mentions_self(trait_path)
                     && same_tokens(ty, impls[t].ty.as_ref())
                     && same_tokens(trait_path, impls[t].trait_path.as_ref()) =>
             {
@@ -570,6 +583,15 @@ struct NodeImpl {
     /// `impl Tr<Self> for Stmt` is `Tr<Stmt>`), for matching. `trait_path` stays as written.
     matched_trait: Path,
     generics: Generics,
+    /// The self type that `Self` in a bound is read as: `ty`, with each lifetime it leaves out
+    /// named (`Sub<'__decycle_self_0>` for `Sub<'_>`).
+    self_read: Path,
+    /// `generics`' parameters, and the lifetimes named in `self_read`: the parameters of the
+    /// bounds as they are read, for matching.
+    read_params: Punctuated<GenericParam, Token![,]>,
+    /// Whether `ty` leaves a lifetime out, so that a `Self` in a bound is kept as `Self`: written
+    /// out, the type would have a `'_` or a bare `&` in a where clause (`E0637`).
+    keeps_self: bool,
 }
 
 impl NodeImpl {
@@ -589,11 +611,19 @@ impl NodeImpl {
         }
         let mut matched_trait = trait_path.as_ref().clone();
         SelfIs::matching(&self_path).visit_path_mut(&mut matched_trait);
+        let mut self_read = self_path.clone();
+        let named = name_left_out_lifetimes(&mut self_read);
+        let mut read_generics = generics.clone();
+        let keeps_self = !named.is_empty();
+        add_lifetime_params(&mut read_generics, named);
         Some(NodeImpl {
             ty: PathKey::new(self_path),
             trait_path,
             matched_trait,
             generics,
+            self_read,
+            read_params: read_generics.params,
+            keeps_self,
         })
     }
 }
@@ -621,7 +651,8 @@ struct Source<'a> {
 /// A part of a bound that becomes an `in_module = false` node, unless it is trimmed: the bounded
 /// type, or a type below it.
 struct Part<N> {
-    /// The part as the bound spells it.
+    /// The part as the bound spells it, `Self` read as the impl's self type, except when that
+    /// type leaves a lifetime out: then `Self` is kept.
     ty: Type,
     /// The positions, among the parts, of the parts `peel` returned for this one.
     inside: Vec<usize>,
@@ -668,9 +699,11 @@ impl<'a> Source<'a> {
             return None;
         }
         // `Self` is the impl's self type, in the bounded type and in the trait's arguments: the
-        // bound is read, and kept, with that type in its place. Any type is a candidate, not only
-        // a path: `[Box<Value<S>>; 2]` reaches no node itself, but its parts can.
-        let mut self_is = SelfIs::written(self.im.ty.as_ref());
+        // bound is read, and kept, with that type in its place, unless the type leaves a lifetime
+        // out. Then it is read with those lifetimes named, and kept as `Self` (see `Part::ty`).
+        // Any type is a candidate, not only a path: `[Box<Value<S>>; 2]` reaches no node itself,
+        // but its parts can.
+        let mut self_is = SelfIs::written(&self.im.self_read);
         let mut root = strip_parens(&pred.bounded_ty).clone();
         self_is.visit_type_mut(&mut root);
         let mut trait_path = trait_path.clone();
@@ -754,6 +787,15 @@ impl<'a> Source<'a> {
         for (count, i) in (0..found.len()).filter(|&i| kept[i]).enumerate() {
             position[i] = Some(count);
         }
+        // A type that leaves a lifetime out is put back as `Self`, where it was read in: written
+        // out, it cannot be in a where clause. Its named lifetimes are in no other type.
+        let mut self_back = self.im.keeps_self.then(|| SelfBack::of(&self.im.self_read));
+        let mut kept_as = |mut ty: Type| {
+            if let Some(back) = &mut self_back {
+                back.visit_type_mut(&mut ty);
+            }
+            ty
+        };
         let parts = found
             .into_iter()
             .zip(inside)
@@ -761,12 +803,16 @@ impl<'a> Source<'a> {
             .enumerate()
             .filter(|(i, _)| kept[*i])
             .map(|(_, ((ty, inside), reaches))| Part {
-                ty,
+                ty: kept_as(ty),
                 inside: inside.iter().filter_map(|&j| position[j]).collect(),
                 reaches,
             })
             .collect();
-        Some((binder, trait_path.clone(), parts))
+        let mut trait_path = trait_path.clone();
+        if let Some(back) = &mut self_back {
+            back.visit_path_mut(&mut trait_path);
+        }
+        Some((binder, trait_path, parts))
     }
 
     /// What `peel` returns for `ty`, path types with no segments left out. `peel` is called once
@@ -797,12 +843,12 @@ impl<'a> Source<'a> {
         let key = (PathKey::from_ref(ty), PathKey::from_ref(trait_path));
         // `Self::Out` in the trait's arguments is this impl's, not the target's.
         let mut trait_path = trait_path.clone();
-        SelfIs::matching(self.im.ty.as_ref()).visit_path_mut(&mut trait_path);
+        SelfIs::matching(&self.im.self_read).visit_path_mut(&mut trait_path);
         index
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|(_, target)| header_matches(target, ty, &trait_path, &self.im.generics.params))
+            .filter(|(_, target)| header_matches(target, ty, &trait_path, &self.im.read_params))
             .map(|&(ix, _)| ix)
             .collect()
     }
@@ -962,6 +1008,124 @@ impl VisitMut for SelfIs<'_> {
             }
         }
         syn::visit_mut::visit_type_mut(self, ty);
+    }
+}
+
+/// Puts `Self` back where a type that leaves a lifetime out was read in: each type that is that
+/// type, with its lifetimes named, token for token, becomes `Self`. The names are reserved, so only
+/// a type read in from `Self` has them.
+struct SelfBack(String);
+
+impl SelfBack {
+    fn of(self_read: &Path) -> Self {
+        SelfBack(self_read.to_token_stream().to_string())
+    }
+}
+
+impl VisitMut for SelfBack {
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Type::Path(TypePath { qself: None, path }) = ty {
+            if path.to_token_stream().to_string() == self.0 {
+                *ty = Type::Path(TypePath {
+                    qself: None,
+                    path: Path::from(Ident::new("Self", proc_macro2::Span::call_site())),
+                });
+                return;
+            }
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
+}
+
+/// Finds `Self` as a whole type: `Self`, `Box<Self>`, `Tr<Self>`. The `Self` of a projection
+/// (`Self::Out`) does not count. Visit a node with it, then read `.0`.
+#[derive(Default)]
+pub(crate) struct FindsSelf(pub(crate) bool);
+
+impl<'ast> Visit<'ast> for FindsSelf {
+    fn visit_type_path(&mut self, tp: &'ast TypePath) {
+        if tp.qself.is_none() && tp.path.leading_colon.is_none() && tp.path.is_ident("Self") {
+            self.0 = true;
+        }
+        syn::visit::visit_type_path(self, tp);
+    }
+}
+
+/// Whether `Self` is a whole type somewhere in `ty` ([`FindsSelf`]).
+fn type_mentions_self(ty: &Type) -> bool {
+    let mut finds = FindsSelf::default();
+    finds.visit_type(ty);
+    finds.0
+}
+
+/// Whether `Self` is a whole type somewhere in the arguments of `path` ([`FindsSelf`]).
+pub(crate) fn path_mentions_self(path: &Path) -> bool {
+    let mut finds = FindsSelf::default();
+    finds.visit_path(path);
+    finds.0
+}
+
+/// The prefix of the names [`name_left_out_lifetimes`] gives.
+pub(crate) const LEFT_OUT: &str = "__decycle_self_";
+
+/// Names each lifetime that `path` leaves out where a where clause cannot: a `'_`, and the lifetime
+/// of a reference written without one (`&u8`), `'__decycle_self_0`, `'__decycle_self_1`, and so on
+/// in order, and returns the names. One left out in a function pointer type or in the `Fn(..)`
+/// sugar is that type's own, and is left as it is. An impl header can leave these out, and then
+/// each is a lifetime parameter of the impl of its own.
+pub(crate) fn name_left_out_lifetimes(path: &mut Path) -> Vec<Lifetime> {
+    struct Namer(Vec<Lifetime>);
+    impl Namer {
+        fn fresh(&mut self, span: proc_macro2::Span) -> Lifetime {
+            let lifetime = Lifetime::new(&format!("'{LEFT_OUT}{}", self.0.len()), span);
+            self.0.push(lifetime.clone());
+            lifetime
+        }
+    }
+    impl VisitMut for Namer {
+        fn visit_type_reference_mut(&mut self, r: &mut TypeReference) {
+            if r.lifetime.is_none() {
+                r.lifetime = Some(self.fresh(r.and_token.span));
+            }
+            syn::visit_mut::visit_type_reference_mut(self, r);
+        }
+        fn visit_lifetime_mut(&mut self, l: &mut Lifetime) {
+            if l.ident == "_" {
+                *l = self.fresh(l.ident.span());
+            }
+        }
+        fn visit_type_bare_fn_mut(&mut self, _: &mut TypeBareFn) {}
+        fn visit_parenthesized_generic_arguments_mut(
+            &mut self,
+            _: &mut ParenthesizedGenericArguments,
+        ) {
+        }
+        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+    }
+    let mut namer = Namer(Vec::new());
+    namer.visit_path_mut(path);
+    namer.0
+}
+
+/// Declares `lifetimes` in `generics`, after the lifetimes it declares and before its other
+/// parameters.
+pub(crate) fn add_lifetime_params(generics: &mut Generics, lifetimes: Vec<Lifetime>) {
+    if lifetimes.is_empty() {
+        return;
+    }
+    let at = generics
+        .params
+        .iter()
+        .take_while(|p| matches!(p, GenericParam::Lifetime(_)))
+        .count();
+    let mut params: Vec<GenericParam> = std::mem::take(&mut generics.params).into_iter().collect();
+    for (i, lifetime) in lifetimes.into_iter().enumerate() {
+        params.insert(at + i, GenericParam::Lifetime(LifetimeParam::new(lifetime)));
+    }
+    generics.params = params.into_iter().collect();
+    if generics.lt_token.is_none() {
+        generics.lt_token = Some(Default::default());
+        generics.gt_token = Some(Default::default());
     }
 }
 

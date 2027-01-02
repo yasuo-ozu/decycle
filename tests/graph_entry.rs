@@ -793,6 +793,60 @@ fn structural_takes_a_cycle_through_box_of_self() {
     check_self_list!(self_list_structural);
 }
 
+/// The same through a self type that leaves its lifetime out (`Sub<'_>`). `Self` cannot be written
+/// as `Sub<'_>` in a where clause, so the rebuild names the lifetime in the header and writes the
+/// bound with it (`Box<Sub<'__decycle_self_0>>: Tr`). It used to write `Box<Sub<'_>>: Tr`, which
+/// failed with `E0637` on the ranked engine.
+macro_rules! self_sub {
+    ($m:ident, $bridge:ident) => {
+        #[expand_bridge::$bridge(crate::boxed::Tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::boxed::Tr;
+
+            pub struct List(pub Option<Box<List>>);
+            pub struct Sub<'a>(pub &'a List);
+
+            impl crate::boxed::Tr for Sub<'_>
+            where
+                Box<Self>: crate::boxed::Tr,
+            {
+                fn depth(&self) -> usize {
+                    let next = (self.0).0.as_ref();
+                    next.map_or(0, |l| {
+                        let boxed: Box<Self> = ::std::boxed::Box::new(Sub(l));
+                        boxed.depth() + 1
+                    })
+                }
+            }
+        }
+    };
+}
+
+self_sub!(self_sub_ranked, ranked_with_graph);
+self_sub!(self_sub_structural, structural_with_graph);
+
+macro_rules! check_self_sub {
+    ($m:ident) => {{
+        use crate::boxed::Tr;
+        let mut l = $m::List(None);
+        for _ in 0..30 {
+            l = $m::List(Some(Box::new(l)));
+        }
+        assert_eq!($m::Sub(&l).depth(), 30, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_box_of_self_with_a_lifetime_left_out() {
+    check_self_sub!(self_sub_ranked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_box_of_self_with_a_lifetime_left_out() {
+    check_self_sub!(self_sub_structural);
+}
+
 pub mod generic_tr {
     #[decycle::decycle]
     pub trait Tr<A> {

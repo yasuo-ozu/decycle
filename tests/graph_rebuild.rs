@@ -1242,6 +1242,48 @@ fn an_edge_to_an_in_module_true_node_writes_its_type_and_trait() {
     );
 }
 
+/// An edge to an `in_module = true` node whose trait has `Self` in its arguments writes that `Self`
+/// as the target's own type, as its header is written (`Stmt: Tr<Stmt>`), respelled like it. Copied
+/// as `Tr<Self>` into another impl, `Self` would have been that impl's type.
+#[test]
+fn an_edge_to_a_header_with_self_in_its_trait_writes_the_targets_type() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl Tr<Self> for self::Stmt {}
+            impl Tr<u8> for Expr {}
+        }
+    };
+    let g = hand_built(
+        vec![
+            node(
+                true,
+                Default::default(),
+                parse_quote!(self::Stmt),
+                parse_quote!(Tr<Self>),
+            ),
+            node(
+                true,
+                Default::default(),
+                parse_quote!(Expr),
+                parse_quote!(Tr<u8>),
+            ),
+        ],
+        &[(1, 0)],
+    );
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            pub trait Tr<X> {}
+            impl Tr<Stmt> for Stmt {}
+            impl Tr<u8> for Expr where Stmt: Tr<Stmt> {}
+        }
+    };
+    assert_eq!(
+        expanded_with(&g, module),
+        expected.to_token_stream().to_string()
+    );
+}
+
 /// An impl whose bound is spelled as its own header has an edge to itself, which writes that
 /// bound back, after the premises. The structural engine passes the module through as it is.
 #[test]

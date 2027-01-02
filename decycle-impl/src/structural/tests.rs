@@ -193,3 +193,67 @@ fn self_in_an_array_length_a_const_argument_or_an_attribute_is_cast() {
         );
     }
 }
+
+/// A module of `n` members `M0..`, each with `k` `#[decycle]` traits `T0..`. Member `Mi`'s impl
+/// of each trait is bounded by a `d`-deep nested tuple around the next member,
+/// `(((M1, L), L), ..)`, and each tuple impl asks both parts for all `k` traits. With `every`,
+/// each bound names all `k` traits. With `inside`, `L`'s impls are in the module.
+fn nested_tuples(n: usize, d: usize, k: usize, every: bool, inside: bool) -> String {
+    let traits: Vec<String> = (0..k).map(|t| format!("T{t}<A>")).collect();
+    let all = traits.join(" + ");
+    let mut src = String::from("mod m { use super::L;\n");
+    for t in 0..k {
+        src += &format!(
+            "#[decycle] pub trait T{t}<A> {{ fn f{t}(&self) -> u32; }}\n\
+             impl<A, X: {all}, Y: {all}> T{t}<A> for (X, Y) {{ \
+             fn f{t}(&self) -> u32 {{ self.0.f{t}() + self.1.f{t}() }} }}\n"
+        );
+        if inside {
+            src += &format!("impl T{t}<u8> for L {{ fn f{t}(&self) -> u32 {{ 1 }} }}\n");
+        }
+    }
+    for i in 0..n {
+        let mut ty = format!("M{}", (i + 1) % n);
+        for _ in 0..d {
+            ty = format!("({ty}, L)");
+        }
+        src += &format!("pub struct M{i};\n");
+        for t in 0..k {
+            let bound = if every {
+                all.clone()
+            } else {
+                format!("T{t}<A>")
+            };
+            src += &format!(
+                "impl<A> T{t}<A> for M{i} where {ty}: {bound} {{ fn f{t}(&self) -> u32 {{ 1 }} }}\n"
+            );
+        }
+    }
+    src + "}"
+}
+
+/// The walks over what the module's wrappers demand remember what they read. A nested tuple that
+/// asks several traits of each part reaches the same part under the same trait along `k^d` ways:
+/// `(1, 8, 5)` took minutes, and main's `(1, 7, 4)` with every trait in each bound half a minute.
+#[test]
+fn nested_wrappers_that_ask_several_traits_expand_in_time() {
+    let shapes = [
+        (1, 8, 5, false, true),
+        (1, 8, 5, false, false),
+        (10, 7, 4, false, true),
+        (1, 7, 4, true, false),
+        (1, 7, 4, true, true),
+    ];
+    for (n, d, k, every, inside) in shapes {
+        let src = nested_tuples(n, d, k, every, inside);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let module: syn::ItemMod = syn::parse_str(&src).expect("the module parses");
+            let _ = tx.send(expand(module).contains("__M0Term_"));
+        });
+        let unrolled = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{:?} expands within 20 s", (n, d, k, every, inside)));
+        assert!(unrolled, "{:?} is unrolled", (n, d, k, every, inside));
+    }
+}

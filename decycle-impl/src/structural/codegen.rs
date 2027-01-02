@@ -125,8 +125,7 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
     let natural: Type = parse_quote!(#m_ident #args);
     let term_ty: Type = parse_quote!(#term #args);
 
-    let (reduced, local, stripped_wrapped) =
-        reduce_generics(&im.item.generics, &im.item.self_ty, scc, model);
+    let (reduced, local, stripped_wrapped) = reduce_generics(&im.item, scc, model);
     let (impl_g, _, where_g) = reduced.split_for_impl();
 
     // Copy `unsafe impl` onto both trait impls. The local `__DecycleBody` trait is safe.
@@ -134,7 +133,7 @@ fn make_impls(model: &Model, scc: &Scc, im: &ImplBlock) -> syn::Result<TokenStre
 
     let assertions: TokenStream = stripped_wrapped
         .iter()
-        .map(|sw| emit_forwarding_assertion(sw, scc, &reduced))
+        .map(|sw| emit_forwarding_assertion(sw, scc, &reduced, model))
         .collect();
 
     // Associated types and consts go on both impls, and into each `__DecycleBody` as declarations,
@@ -1207,12 +1206,16 @@ pub(crate) struct StrippedWrapped {
 ///    generics the body cannot infer (`N` in `B.frob(n)`).
 ///  * `wrapped`: the stripped wrapped bounds, for forwarding assertions. They stay out of `local`,
 ///    so a bound reached through `Deref` need not be provable.
+///
+/// A cyclic bound more general than the member's impls (`A: Tr<V>` with only
+/// `impl<T> Tr<Vec<T>> for A`) is not dropped: the natural impl cannot prove it for every `V`, so
+/// it stays in both as a premise (`strip::outruns_headers`).
 fn reduce_generics(
-    generics: &syn::Generics,
-    self_ty: &Type,
+    im: &ItemImpl,
     scc: &Scc,
     model: &Model,
 ) -> (syn::Generics, syn::Generics, Vec<StrippedWrapped>) {
+    let (generics, self_ty) = (&im.generics, &*im.self_ty);
     let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
     let member_set = scc.types();
     let mut reduced = generics.clone();
@@ -1238,11 +1241,10 @@ fn reduce_generics(
         let mut cyclic_paths: Vec<syn::Path> = Vec::new();
         let mut noncyclic: Punctuated<syn::TypeParamBound, syn::Token![+]> = Punctuated::new();
         for b in &pt.bounds {
-            let is_cyclic_bound = matches!(b,
-                syn::TypeParamBound::Trait(tb) if trait_key(&tb.path)
-                    .is_some_and(|key| refs.iter().any(|r| scc.contains(r, &key))));
             match b {
-                syn::TypeParamBound::Trait(tb) if is_cyclic_bound => {
+                syn::TypeParamBound::Trait(tb)
+                    if is_stripped_bound(im, &pt.bounded_ty, tb, scc, model, &adt_names) =>
+                {
                     cyclic_paths.push(tb.path.clone())
                 }
                 _ => noncyclic.push(b.clone()),
@@ -1340,7 +1342,7 @@ fn is_wrapped_member(ty: &Type, members: &HashSet<String>) -> bool {
     !is_member_path(ty, members)
 }
 
-fn is_member_path(ty: &Type, members: &HashSet<String>) -> bool {
+pub(crate) fn is_member_path(ty: &Type, members: &HashSet<String>) -> bool {
     match ty {
         Type::Path(tp) if tp.qself.is_none() => {
             bare_ident(&tp.path).is_some_and(|h| members.contains(&h.to_string()))
@@ -1399,12 +1401,18 @@ fn generalize_members(ty: &Type, members: &HashSet<String>) -> Type {
 /// HRTB cannot carry trait bounds. If it fails, the container does not forward the trait.
 /// Skipped when the trait or container still mentions an impl generic, which is out of scope there.
 ///
+/// A wrapper inside the container that the module implements may ask its element for more than
+/// `Trait`: `Box<Wrap<Stmt>>: Tr` with `impl<T: Tr + Clone> Tr for Wrap<T>` holds only for a
+/// `Clone` member. Those bounds go on the element too (`carried_bounds`), so the check asks only
+/// whether the container forwards the trait.
+///
 /// The items are local to the block, so they need no nonce. The helper fn is named as a sentence,
 /// so rustc's "required by a bound in ..." note reads as guidance.
 fn emit_forwarding_assertion(
     sw: &StrippedWrapped,
     scc: &Scc,
     reduced: &syn::Generics,
+    model: &Model,
 ) -> TokenStream {
     let member_set = scc.types();
     let generalized = generalize_members(&sw.container, &member_set);
@@ -1425,15 +1433,126 @@ fn emit_forwarding_assertion(
     let assert = Ident::new("__decycle_check_wrapped_bound_forwards", Span::call_site());
     let u = memberx_ident();
     let x = memberx_ident();
+    let carried = carried_bounds(&generalized, trait_path, model);
     quote! {
         const _: () = {
             #[allow(dead_code, non_snake_case)]
             fn #needs<#u: #trait_path>() {}
             #[allow(dead_code, non_snake_case)]
-            fn #assert<#x: #trait_path>() {
+            fn #assert<#x: #trait_path #(+ #carried)*>() {
                 #needs::<#generalized>()
             }
         };
+    }
+}
+
+/// The bounds that the module's impls of wrappers inside `container` put on its element
+/// (`__DecycleElem`), other than `trait_path`, for the forwarding assertion.
+///
+/// Each wrapper around the element is read through the module's impl of `trait_path` for it,
+/// with its arguments put in (`premise_flow::wrapper_demands`). A demand on the element is carried.
+/// A demand on another type around the element is read the same way. A wrapper with no impl in
+/// the module is taken to ask `trait_path` of each argument.
+fn carried_bounds(container: &Type, trait_path: &syn::Path, model: &Model) -> Vec<syn::TraitBound> {
+    struct Carry<'a> {
+        elem: Ident,
+        probe: ItemImpl,
+        module_impls: Vec<&'a ItemImpl>,
+        out: Vec<syn::TraitBound>,
+        seen: HashSet<String>,
+        /// The types walked already under a trait, by spelling and depth: what they carry is in
+        /// `out`. Nested wrappers that each ask several traits of their parts reach the same part
+        /// along many ways.
+        walked: HashSet<(String, String, usize)>,
+    }
+    impl Carry<'_> {
+        fn walk(&mut self, ty: &Type, tb: &syn::TraitBound, depth: usize) {
+            let elem: HashSet<String> = std::iter::once(self.elem.to_string()).collect();
+            if depth >= WRAPPER_DEPTH || is_elem(ty, &self.elem) || !type_mentions(ty, &elem) {
+                return;
+            }
+            let walked = (
+                ty.to_token_stream().to_string(),
+                tb.to_token_stream().to_string(),
+                depth,
+            );
+            if !self.walked.insert(walked) {
+                return;
+            }
+            let pt = syn::PredicateType {
+                lifetimes: None,
+                bounded_ty: ty.clone(),
+                colon_token: Default::default(),
+                bounds: std::iter::once(syn::TypeParamBound::Trait(tb.clone())).collect(),
+            };
+            let demands =
+                crate::premise_flow::wrapper_demands(&self.probe, &pt, tb, &self.module_impls);
+            let Some(demands) = demands else {
+                for part in type_parts(ty) {
+                    self.walk(part, tb, depth + 1);
+                }
+                return;
+            };
+            for q in demands {
+                let Some(syn::TypeParamBound::Trait(qb)) = q.bounds.first() else {
+                    continue;
+                };
+                if q.lifetimes.is_some() {
+                    continue;
+                }
+                if is_elem(&q.bounded_ty, &self.elem) {
+                    if self.seen.insert(qb.to_token_stream().to_string()) {
+                        self.out.push(qb.clone());
+                    }
+                } else {
+                    self.walk(&q.bounded_ty, qb, depth + 1);
+                }
+            }
+        }
+    }
+    fn is_elem(ty: &Type, elem: &Ident) -> bool {
+        matches!(strip_parens(ty), Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident(elem))
+    }
+    let elem = memberx_ident();
+    let tb: syn::TraitBound = parse_quote!(#trait_path);
+    let mut carry = Carry {
+        probe: parse_quote!(impl<#elem> #trait_path for #elem {}),
+        elem,
+        module_impls: model.module_impls.iter().collect(),
+        out: Vec::new(),
+        seen: std::iter::once(tb.to_token_stream().to_string()).collect(),
+        walked: HashSet::new(),
+    };
+    carry.walk(container, &tb, 0);
+    carry.out
+}
+
+/// The types directly inside `ty`: a path's type arguments, a tuple's elements, and the element of
+/// a reference, pointer, slice or array.
+fn type_parts(ty: &Type) -> Vec<&Type> {
+    match strip_parens(ty) {
+        Type::Path(tp) if tp.qself.is_none() => tp
+            .path
+            .segments
+            .iter()
+            .flat_map(|seg| match &seg.arguments {
+                PathArguments::AngleBracketed(ab) => ab
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        Type::Tuple(t) => t.elems.iter().collect(),
+        Type::Reference(r) => vec![&*r.elem],
+        Type::Ptr(p) => vec![&*p.elem],
+        Type::Slice(s) => vec![&*s.elem],
+        Type::Array(a) => vec![&*a.elem],
+        _ => Vec::new(),
     }
 }
 

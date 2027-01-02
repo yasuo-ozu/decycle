@@ -9,7 +9,7 @@
 //! points at `fn(&Self)` or `&dyn Fn(&Self)`, which the layout cast can carry.
 
 use proc_macro2::{Span, TokenStream};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::{
     parse_quote, spanned::Spanned, Attribute, GenericArgument, Ident, ImplItem, Item, ItemEnum,
     ItemImpl, ItemMod, ItemStruct, Path, PathArguments, ReturnType, Type, WherePredicate,
@@ -21,6 +21,7 @@ mod codegen;
 mod collect;
 mod member_bindings;
 mod rho;
+mod strip;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,7 @@ pub(crate) use analyze::*;
 pub(crate) use codegen::*;
 pub(crate) use collect::*;
 pub(crate) use rho::*;
+pub(crate) use strip::*;
 
 /// Apply `#[decycle(structural)]` to `module`, for macro authors. `decycle` is the path to the
 /// decycle crate; its first segment is used to recognise `#[<crate>::decycle]` on inner items.
@@ -185,12 +187,19 @@ fn expand(
         return Ok(as_written(module, scope));
     }
 
+    // A cyclic bound on a wrapper the module implements becomes what that impl demands of the
+    // wrapper's arguments: bounds on members, and premises (`strip::unfold_wrapped_bounds`). This
+    // comes first, so the premises are shared below like written ones.
+    let unfolded = unfold_wrapped_bounds(brace_items, &sccs, &model, &decycle_traits);
+    if unfolded {
+        model = Model::collect(brace_items, nonce)?;
+    }
     // The impls of one cycle share their non-cyclic premises. A terminator impl reaches the other
     // members through their natural impls, which need their own leaf premises. Plain Rust proves
     // those through the cyclic bound, but the unroll strips that bound, so the member must state
     // them itself. This does not change what a natural impl requires in effect: the stripped bound
     // already required them. Impls outside the cycle get nothing.
-    if share_cycle_premises(brace_items, &sccs, &model) {
+    if share_cycle_premises(brace_items, &sccs, &model) || unfolded {
         items = brace_items.clone();
         model = Model::collect(&items, nonce)?;
     }
@@ -355,10 +364,13 @@ fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool
             .collect();
         let is_edge =
             |im: &ItemImpl, pred: &WherePredicate| is_cycle_edge(im, pred, scc, &adt_names);
-        changed |= crate::premise_flow::share_premises(
+        let kept =
+            |im: &ItemImpl, pred: &WherePredicate| is_kept_edge(im, pred, scc, model, &adt_names);
+        changed |= crate::premise_flow::share_premises_keeping(
             &mut impls,
             &edges,
             &is_edge,
+            &kept,
             crate::premise_flow::Respell::Any,
             &by_name,
         );
@@ -382,12 +394,13 @@ fn cycle_edges(
     scc: &Scc,
     adt_names: &HashSet<String>,
 ) -> Vec<crate::premise_flow::CycleEdge> {
-    let cx = EdgeCx {
+    let mut cx = EdgeCx {
         im,
         impls,
         module_impls,
         scc,
         adt_names,
+        seen: HashSet::new(),
     };
     let mut out = Vec::new();
     for pt in crate::names::type_predicates(&im.generics) {
@@ -409,16 +422,23 @@ struct EdgeCx<'a> {
     module_impls: &'a [&'a ItemImpl],
     scc: &'a Scc,
     adt_names: &'a HashSet<String>,
+    /// The predicates read already, by spelling and depth: their edges are in `out`. Nested
+    /// wrappers that each ask several traits of their parts reach the same predicate along many
+    /// ways, and reading it again only repeats its edges.
+    seen: HashSet<(String, usize)>,
 }
 
 impl EdgeCx<'_> {
     /// The edges of predicate `pt` of `self.im`, `Self` resolved.
     fn edges_of(
-        &self,
+        &mut self,
         pt: &syn::PredicateType,
         depth: usize,
         out: &mut Vec<crate::premise_flow::CycleEdge>,
     ) {
+        if !self.seen.insert((pt.to_token_stream().to_string(), depth)) {
+            return;
+        }
         let members = local_ref_paths(&pt.bounded_ty, self.adt_names);
         let head = crate::names::local_type_head_ident(crate::names::strip_parens(&pt.bounded_ty));
         for bound in &pt.bounds {
@@ -465,20 +485,26 @@ fn reached_impls(
     impls: &[&ItemImpl],
     edges: &[Vec<crate::premise_flow::CycleEdge>],
 ) -> Vec<HashSet<usize>> {
-    let pair = |k: usize| (impl_self_ident(impls[k]), impl_trait_key(impls[k]));
-    let step = |k: usize| -> Vec<usize> {
-        (0..impls.len())
-            .filter(|s| pair(*s) == pair(k))
-            .flat_map(|s| edges[s].iter().flat_map(|e| e.candidates.iter().copied()))
-            .collect()
-    };
+    let pairs: Vec<_> = impls
+        .iter()
+        .map(|im| (impl_self_ident(im), impl_trait_key(im)))
+        .collect();
+    // The impls one step from each impl, worked out once.
+    let steps: Vec<Vec<usize>> = (0..impls.len())
+        .map(|k| {
+            (0..impls.len())
+                .filter(|s| pairs[*s] == pairs[k])
+                .flat_map(|s| edges[s].iter().flat_map(|e| e.candidates.iter().copied()))
+                .collect()
+        })
+        .collect();
     (0..impls.len())
         .map(|i| {
             let mut seen = HashSet::new();
-            let mut todo = step(i);
+            let mut todo = steps[i].clone();
             while let Some(j) = todo.pop() {
                 if seen.insert(j) {
-                    todo.extend(step(j));
+                    todo.extend(steps[j].iter().copied());
                 }
             }
             seen
@@ -486,7 +512,8 @@ fn reached_impls(
         .collect()
 }
 
-/// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these.
+/// Does `pred` carry a bound that is an edge of `scc`? `reduce_generics` strips these, unless
+/// `is_kept_edge`.
 fn is_cycle_edge(
     im: &ItemImpl,
     pred: &WherePredicate,
@@ -496,11 +523,33 @@ fn is_cycle_edge(
     let WherePredicate::Type(pt) = pred else {
         return false;
     };
-    let refs = local_refs(&subst_self(&pt.bounded_ty, &im.self_ty), adt_names);
+    let bounded = subst_self(&pt.bounded_ty, &im.self_ty);
     pt.bounds.iter().any(|b| {
-        matches!(b, syn::TypeParamBound::Trait(tb) if trait_key(&tb.path)
-            .is_some_and(|key| refs.iter().any(|r| scc.contains(r, &key))))
+        matches!(b, syn::TypeParamBound::Trait(tb) if is_cyclic_bound(&bounded, tb, scc, adt_names))
     })
+}
+
+/// Is `pred`, a bound on a member, more general than the member's impls, so that `reduce_generics`
+/// keeps it (`strip::outruns_headers`)? Premise sharing passes such a bound on along the bounds.
+fn is_kept_edge(
+    im: &ItemImpl,
+    pred: &WherePredicate,
+    scc: &Scc,
+    model: &Model,
+    adt_names: &HashSet<String>,
+) -> bool {
+    let WherePredicate::Type(pt) = pred else {
+        return false;
+    };
+    let bounded = subst_self(&pt.bounded_ty, &im.self_ty);
+    let mut cyclic = pt.bounds.iter().filter_map(|b| match b {
+        syn::TypeParamBound::Trait(tb) if is_cyclic_bound(&bounded, tb, scc, adt_names) => Some(tb),
+        _ => None,
+    });
+    cyclic
+        .next()
+        .is_some_and(|tb| outruns_headers(im, &bounded, tb, model))
+        && cyclic.all(|tb| outruns_headers(im, &bounded, tb, model))
 }
 
 /// Collect the traits marked `#[decycle]` (on a `trait` or a `use`) and strip the markers.

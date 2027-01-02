@@ -639,7 +639,9 @@ impl VisitMut for SelfAs<'_> {
 /// The check compares a `for<..>` premise up to the names it binds, so `translate` may rename them
 /// apart from the receiver's lifetimes. It maps no other lifetime. So every lifetime of `p` but
 /// `'static` must be bound by `p` itself, and the binder of the bound `p` travels along must add
-/// none to `q`.
+/// none to `q`. A lifetime of the receiver in `q` is then one a type parameter's value brought in
+/// (`for<'x> &'x A: Debug` with `A = &'x str`, the binder renamed apart), which the check
+/// substitutes alike.
 fn spelled_alike_by_ranked(p: &WherePredicate, q: &WherePredicate, params: &Params) -> bool {
     let WherePredicate::Type(pt) = q else {
         return true;
@@ -651,15 +653,15 @@ fn spelled_alike_by_ranked(p: &WherePredicate, q: &WherePredicate, params: &Para
     {
         return true;
     }
-    let only_own_binders = |names: &Names| {
+    let only_own_binders = |names: &Names, also: &HashSet<String>| {
         names
             .lifetimes
             .iter()
-            .all(|l| l == "'static" || names.bound.contains(l))
+            .all(|l| l == "'static" || names.bound.contains(l) || also.contains(l))
     };
     let (reached, names) = (Names::of_predicate(p), Names::of_predicate(q));
-    if !only_own_binders(&reached)
-        || !only_own_binders(&names)
+    if !only_own_binders(&reached, &HashSet::new())
+        || !only_own_binders(&names, &params.lifetimes)
         || names.bound.len() != reached.bound.len()
         || names.idents.iter().any(|i| params.consts.contains(i))
     {
@@ -1226,6 +1228,32 @@ mod tests {
             Respell::TypeParams,
         );
         assert_eq!(got[0], vec!["for<'y>&'yT:Clone"]);
+    }
+
+    #[test]
+    fn the_ranked_spelling_shares_a_lifetime_a_type_argument_brings() {
+        // `A = &'x str` brings `Stmt`'s own `'x`, which the check substitutes alike. The premise's
+        // binder is renamed apart from it.
+        let got = run(
+            &[
+                parse_quote!(
+                    impl<'x> Parse<&'x str> for Stmt where Group: Parse<&'x str> {}
+                ),
+                parse_quote!(
+                    impl<A> Parse<A> for Group
+                    where
+                        Stmt: Parse<A>,
+                        for<'x> &'x A: Debug,
+                    {
+                    }
+                ),
+            ],
+            Respell::TypeParams,
+        );
+        assert_eq!(
+            got[0],
+            vec!["for<'x__decycle_hr>&'x__decycle_hr&'xstr:Debug"]
+        );
     }
 
     #[test]

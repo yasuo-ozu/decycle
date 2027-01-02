@@ -302,3 +302,59 @@ engines! {
         fresh(|| assert_eq!(B(1i32).cb(50), 50));
     }
 }
+
+// `Group`'s premise `for<'x> &'x A: Debug` reaches `Stmt` with `A = &'x str`, and `'x` is `Stmt`'s
+// own lifetime. It arrives with its binder renamed apart
+// (`for<'x__decycle_hr> &'x__decycle_hr &'x str: Debug`). It used to be left out, and decycle
+// reported the bound, with a hint whose binder captured `Stmt`'s `'x` (`for<'x> &'x &'x str`).
+// Ranked only: the structural engine drops `Group`'s bound `Stmt: Parse<A>`, which only
+// `A = &'x str` meets.
+macro_rules! own_lifetime {
+    ($m:ident [$($args:tt)*]) => {
+        #[decycle::decycle($($args)*)]
+        pub mod $m {
+            #[decycle]
+            pub trait Parse<A> {
+                fn parse(&self, input: &A, n: u32) -> i64;
+            }
+            pub struct Stmt;
+            pub struct Group;
+            impl<'x> Parse<&'x str> for Stmt where Group: Parse<&'x str> {
+                fn parse(&self, input: &&'x str, n: u32) -> i64 {
+                    if n == 0 { 0 } else { Group.parse(input, n - 1) + 1 }
+                }
+            }
+            impl<A> Parse<A> for Group
+            where
+                Stmt: Parse<A>,
+                for<'x> &'x A: ::core::fmt::Debug,
+            {
+                fn parse(&self, input: &A, n: u32) -> i64 {
+                    let _shown = ::std::format!("{:?}", &input);
+                    if n == 0 { 0 } else { Stmt.parse(input, n - 1) + 1 }
+                }
+            }
+        }
+    };
+}
+
+own_lifetime!(own_lifetime_ranked []);
+own_lifetime!(own_lifetime_ranked_l1[recurse_level = 1]);
+own_lifetime!(own_lifetime_ranked_l2[recurse_level = 2]);
+
+macro_rules! parse_own_lifetime {
+    ($m:ident) => {{
+        use $m::{Parse, Stmt};
+        fresh(|| {
+            let s = String::from("a");
+            assert_eq!(Stmt.parse(&s.as_str(), 30), 30, "{}", stringify!($m));
+        });
+    }};
+}
+
+#[test]
+fn own_lifetime_in_the_reached_argument() {
+    parse_own_lifetime!(own_lifetime_ranked);
+    parse_own_lifetime!(own_lifetime_ranked_l1);
+    parse_own_lifetime!(own_lifetime_ranked_l2);
+}

@@ -13,8 +13,13 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   `for<'x> &'x B: Debug`), so its frames could not register `Group`'s re-entry fn, and a run past
   the floor panicked ("re-entry fn not registered"). It worked only when the parameters had the
   same name. Now a `for<..>` premise follows the cycle's bounds like any other, with its binder
-  renamed apart from the receiving impl's lifetimes where needed. A bound on `Self`
-  (`Self: Send`) is carried too, as a bound on the reached impl's self type.
+  renamed apart from the receiving impl's lifetimes where needed. That holds also when the
+  parameter stands for a type with the receiving impl's own lifetime: with
+  `impl<'x> Parse<&'x str> for Stmt where Group: Parse<&'x str>`, `Stmt` gets the premise as
+  `for<'y> &'y &'x str: Debug`, the binder renamed. Before, it got nothing, and the new error
+  below suggested `for<'x> &'x &'x str: Debug`, whose `'x` shadows the impl's (`E0496`). The
+  error renames such a binder too now. A bound on `Self` (`Self: Send`) is carried too, as a
+  bound on the reached impl's self type.
 - **Ranked: a run past the floor that would find no re-entry fn is a compile error.** A premise
   that decycle cannot carry to another impl (one naming a lifetime or a const parameter of that
   impl, a projection such as `T::Out`, or an opt-out bound by path) still leaves that impl's

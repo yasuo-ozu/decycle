@@ -1515,14 +1515,18 @@ struct SideBound {
 /// reads in its own terms.
 ///
 /// The binder's names are made canonical before `subst`, so a substituted type cannot capture
-/// them. The key drops a top-level leading `::`, so `::core::fmt::Debug` and `core::fmt::Debug`
-/// are one bound; nested paths keep theirs.
+/// them. In `written` they are the user's again, except one the substituted bound uses freely or
+/// `avoid` holds (the registering impl's lifetimes), which gets a new name: the reached
+/// `for<'x> &'x A: Debug` with `A = &'x str` is written `for<'x1> &'x1 &'x str: Debug`. The key
+/// drops a top-level leading `::`, so `::core::fmt::Debug` and `core::fmt::Debug` are one bound;
+/// nested paths keep theirs.
 fn side_bound(
     bt: &Type,
     binder: Option<&BoundLifetimes>,
     tb: &TraitBound,
     self_ty: &Type,
     subst: Option<&Subst>,
+    avoid: &HashSet<String>,
 ) -> SideBound {
     use syn::visit_mut::VisitMut;
     let (mut bt, mut tb) = (bt.clone(), tb.clone());
@@ -1575,6 +1579,24 @@ fn side_bound(
             quote!(#tb)
         )
     };
+    let mut free = crate::unify::Names::default();
+    syn::visit::Visit::visit_type(&mut free, &bt);
+    syn::visit::Visit::visit_trait_bound(&mut free, &tb);
+    let mut taken: HashSet<String> = free.lifetimes.iter().chain(avoid).cloned().collect();
+    let bound: Vec<Lifetime> = bound
+        .iter()
+        .map(|b| {
+            if !taken.contains(&b.to_string()) {
+                return b.clone();
+            }
+            let fresh = (1..)
+                .map(|n| format!("{b}{n}"))
+                .find(|c| !taken.contains(c) && !bound.iter().any(|o| o.to_string() == *c))
+                .unwrap();
+            taken.insert(fresh.clone());
+            Lifetime::new(&fresh, b.span())
+        })
+        .collect();
     let from_canonical = renames(&canonical, &bound);
     let mut rename = crate::premise_flow::RenameLifetimes(&from_canonical);
     rename.visit_type_mut(&mut bt);
@@ -1591,12 +1613,12 @@ fn side_bound(
 /// The key of the side bound `bt: tb` of the impl whose self type is `self_ty`, as `side_bound`
 /// spells it.
 fn side_bound_key(bt: &Type, tb: &TraitBound, self_ty: &Type) -> String {
-    side_bound(bt, None, tb, self_ty, None).key
+    side_bound(bt, None, tb, self_ty, None, &HashSet::new()).key
 }
 
 /// `generics`' non-cyclic ("side") trait bounds, optionally substituted, with `Self` read as
 /// `self_ty`. Used for the registering impl's own facts (`subst = None`) and for what a reached
-/// impl needs (`subst = Some(..)`).
+/// impl needs (`subst = Some(..)`, with the registering impl's lifetimes in `avoid`).
 ///
 /// A relaxed bound (`T: ?Sized`) removes a requirement rather than adding one, so it is skipped
 /// on both sides. Otherwise a reached `impl<T: ?Sized>` would demand `u32 : ?Sized` from the
@@ -1606,6 +1628,7 @@ fn side_bounds(
     self_ty: &Type,
     replacing_table: &Table,
     subst: Option<&Subst>,
+    avoid: &HashSet<String>,
 ) -> Vec<SideBound> {
     let g = remove_cyclic_bounds(generics, replacing_table, false);
     let mut out = Vec::new();
@@ -1620,7 +1643,7 @@ fn side_bounds(
         for b in bounds {
             if let TypeParamBound::Trait(tb) = b {
                 if !matches!(tb.modifier, TraitBoundModifier::Maybe(_)) {
-                    out.push(side_bound(&ty, binder, tb, self_ty, subst));
+                    out.push(side_bound(&ty, binder, tb, self_ty, subst, avoid));
                 }
             }
         }
@@ -1630,10 +1653,16 @@ fn side_bounds(
 
 /// The keys of `impl_`'s own side bounds, in its own terms.
 fn own_side_keys(impl_: &ItemImpl, replacing_table: &Table) -> HashSet<String> {
-    side_bounds(&impl_.generics, &impl_.self_ty, replacing_table, None)
-        .into_iter()
-        .map(|b| b.key)
-        .collect()
+    side_bounds(
+        &impl_.generics,
+        &impl_.self_ty,
+        replacing_table,
+        None,
+        &HashSet::new(),
+    )
+    .into_iter()
+    .map(|b| b.key)
+    .collect()
 }
 
 /// Applies `subst` to each type argument in `targs`, so a reached bound's trait args follow its
@@ -1702,6 +1731,7 @@ fn reachable_side_bounds(
     replacing_table: &Table,
 ) -> Reach {
     let own_side = own_side_keys(registering_impl, replacing_table);
+    let own_lifetimes = crate::unify::Params::of(registering_impl).lifetimes;
 
     let mut visited: HashSet<(Ident, String)> = Default::default();
     let mut queue: std::collections::VecDeque<(Ident, Type, Vec<GenericArgument>)> =
@@ -1768,6 +1798,7 @@ fn reachable_side_bounds(
                 &cand.self_ty,
                 replacing_table,
                 Some(&subst),
+                &own_lifetimes,
             ));
             for cb in cyclic_where_bounds(cand, replacing_table) {
                 queue.push_back((
@@ -4094,5 +4125,38 @@ mod tests {
         let ranked_ca = super::ranked_trait_name(&ca_trait.ident);
         let expected_path: Path = parse_quote!(#shadowing::#ranked_mod::#ranked_ca);
         assert_eq!(path, expected_path);
+    }
+
+    #[test]
+    fn a_side_bound_is_written_with_its_binder_apart_from_the_registering_impl() {
+        // `Group`'s `for<'x> &'x A: Debug`, reached from `impl<'x> .. for Stmt` with `A = &'x str`.
+        // Written back with the user's `'x` it would capture `Stmt`'s (`for<'x> &'x &'x str`, and
+        // E0496 where `Stmt` states it).
+        let written = |bt: syn::Type, a: syn::Type| {
+            let binder: syn::BoundLifetimes = parse_quote!(for<'x>);
+            let tb: syn::TraitBound = parse_quote!(::core::fmt::Debug);
+            let mut subst = crate::unify::Subst::new();
+            subst.insert("A".to_string(), crate::unify::Value::Type(a));
+            let avoid = ["'x".to_string()].into_iter().collect();
+            let group: syn::Type = parse_quote!(Group);
+            let b = super::side_bound(&bt, Some(&binder), &tb, &group, Some(&subst), &avoid);
+            (squish(&b.key), squish(&b.written.to_string()))
+        };
+        let (key, shown) = written(parse_quote!(&'x A), parse_quote!(&'x str));
+        assert_eq!(shown, "for<'x1>&'x1&'xstr:::core::fmt::Debug");
+        assert_eq!(
+            key,
+            "for<'__decycle_b0>&'__decycle_b0&'xstr:core::fmt::Debug"
+        );
+        // The registering impl's `'x` alone is reason enough.
+        let (_, shown) = written(parse_quote!(&'x A), parse_quote!(u8));
+        assert_eq!(shown, "for<'x1>&'x1u8:::core::fmt::Debug");
+        // A binder that clashes with nothing keeps its name.
+        let binder: syn::BoundLifetimes = parse_quote!(for<'y>);
+        let tb: syn::TraitBound = parse_quote!(Clone);
+        let bt: syn::Type = parse_quote!(&'y u8);
+        let group: syn::Type = parse_quote!(Group);
+        let b = super::side_bound(&bt, Some(&binder), &tb, &group, None, &Default::default());
+        assert_eq!(squish(&b.written.to_string()), "for<'y>&'yu8:Clone");
     }
 }

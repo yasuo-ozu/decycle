@@ -39,23 +39,23 @@
 //!
 //! ```text
 //! mod ast {
-//!     #[decycle] pub trait Tr<A> { fn f(&self); }
-//!     impl<A> crate::ast::Tr<A> for Expr where Vec<Box<Stmt>>: crate::ast::Tr<A> { … }
-//!     impl<A> crate::ast::Tr<A> for Stmt where Expr: crate::ast::Tr<Vec<A>>, Expr: Clone { … }
+//!     #[decycle] use crate::p::Tr;
+//!     impl<A> crate::p::Tr<A> for Expr where Vec<Box<Stmt>>: crate::p::Tr<A> { … }
+//!     impl<A> crate::p::Tr<A> for Stmt where Expr: crate::p::Tr<Vec<A>>, Expr: Clone { … }
 //! }
-//! traits: { crate::ast::Tr }
+//! traits: { crate::p::Tr }
 //! peel:   peel_generic_args
-//! nodes:  0: in_module = true   <A> Expr: crate::ast::Tr<A>
-//!         1: in_module = true   <A> Stmt: crate::ast::Tr<A>    where Expr: Clone
-//!         2: in_module = false  <A> Vec<Box<Stmt>>: crate::ast::Tr<A>
-//!         3: in_module = false  <A> Box<Stmt>: crate::ast::Tr<A>
-//!         4: in_module = false  <A> Expr: crate::ast::Tr<Vec<A>>
+//! nodes:  0: in_module = true   <A> Expr: crate::p::Tr<A>
+//!         1: in_module = true   <A> Stmt: crate::p::Tr<A>    where Expr: Clone
+//!         2: in_module = false  <A> Vec<Box<Stmt>>: crate::p::Tr<A>
+//!         3: in_module = false  <A> Box<Stmt>: crate::p::Tr<A>
+//!         4: in_module = false  <A> Expr: crate::p::Tr<Vec<A>>
 //! edges:  0 -> 2 -> 3 -> 1
 //!         1 -> 4 -> 0
 //! ```
 //!
-//! The part `Stmt: crate::ast::Tr<A>` has the self type and trait of node 1, so it is trimmed,
-//! and node 3 has the edge to node 1. `Expr: crate::ast::Tr<Vec<A>>` has another trait than node
+//! The part `Stmt: crate::p::Tr<A>` has the self type and trait of node 1, so it is trimmed,
+//! and node 3 has the edge to node 1. `Expr: crate::p::Tr<Vec<A>>` has another trait than node
 //! 0, so it is kept.
 //!
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
@@ -65,7 +65,7 @@ mod items;
 mod rebuild;
 
 pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
-pub(crate) use rebuild::{rebuild, with_module_as_given};
+pub(crate) use rebuild::rebuild;
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;
 

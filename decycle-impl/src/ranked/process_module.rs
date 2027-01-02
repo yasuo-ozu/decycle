@@ -499,38 +499,44 @@ pub fn process_module_at(
 /// impl of each `in_module = true` node is rewritten before the engine runs. An impl is found by
 /// its whole header: its generic parameters, self type and trait equal the node's, token for token.
 /// Its trait is spelled bare, and so are its self type and each node type in their arguments, when
-/// they are the module's own types (below). Its where clause is replaced by the node's where clause
-/// (its premises) and one bound for each node the impl's node has an edge to. For an
-/// `in_module = false` node, the bound is copied as the graph holds it, under its `for<..>` binder
-/// if it has one. For an `in_module = true` node, it is that impl's self type and trait, as
-/// written: `analyze_items` makes such an edge only for a bound spelled as them. Either way the
-/// trait is spelled bare, and so is each of the module's own node types, wherever it is in the
-/// bound (`[Box<crate::m::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`): no argument is put in or
-/// taken out. Each bound is located at the impl's `where` (its self type when it has none), so a
-/// diagnostic about it points into that impl. The impl's own where clause is not read. A node with
-/// `in_module = false` is never matched to an impl, even when it has the header of one, and other
-/// items stay as written.
+/// they are written `self::X` (below). Its where clause is replaced by the node's where clause (its
+/// premises) and one bound for each node the impl's node has an edge to. For an `in_module = false`
+/// node, the bound is copied as the graph holds it, under its `for<..>` binder if it has one. For
+/// an `in_module = true` node, it is that impl's self type and trait, as written: `analyze_items`
+/// makes such an edge only for a bound spelled as them. Either way the trait is spelled bare, and
+/// so is each node type written `self::X`, wherever it is in the bound (`[Box<self::Value<S>>; 2]`
+/// is written `[Box<Value<S>>; 2]`): no argument is put in or taken out. Each bound is located at the
+/// impl's `where` (its self type when it has none), so a diagnostic about it points into that
+/// impl. The impl's own where clause is not read. A node with `in_module = false` is never matched
+/// to an impl, even when it has the header of one, and other items stay as written.
 ///
-/// A node type is one of the module's own, and spelled bare, when it is written bare or `self::X`,
-/// or through a module of this module's name to a type the module declares (`crate::ast::Expr<S>`
-/// in a `mod ast` with its own `struct Expr`). Any other path is left as written, in the header and
-/// in the bounds: `crate::other::Leaf` stays so even when the module has a `Leaf` of its own. The
-/// engine reads such a type as no cycle member, so its impl is emitted as written. That is right
-/// off a cycle, and for a wrapper on one (`impl<T: Tr> Tr for ::std::boxed::Box<T>`), but a cycle
-/// through an impl for another module's type fails with `E0275`, as in a plain module.
+/// A node type is spelled bare only when it is written bare or `self::X`. Any other path is left as
+/// written, in the header and in the bounds: `crate::ast::Expr` stays so even in `mod ast`, and
+/// `crate::other::Leaf` stays so even when the module has a `Leaf` of its own. Where a path leads
+/// cannot be seen from inside the module, so it is not guessed. The engine reads such a type as no
+/// cycle member, so its impl is emitted as written. That is right off a cycle, and for a wrapper on
+/// one (`impl<T: Tr> Tr for ::std::boxed::Box<T>`). An impl on a cycle of the graph whose self type
+/// is spelled by a path is a compile error at that self type, which says to spell the module's own
+/// types bare or `self::X`: the engine would leave it out of the cycle, and rustc would overflow
+/// (`E0275`).
 ///
 /// Limits:
 /// - two node types spelled bare with one last segment (`Stmt` and `self::Stmt`) are a compile
 ///   error, and so is a bare spelling that would name a type parameter of the impl it is written
 ///   into;
-/// - each node's trait must be routed in the module by its last segment, with `#[decycle] trait`
-///   or `#[decycle] use`, and that name must be the trait: the module's own trait for a path to the
-///   module's own item, or a `#[decycle] use` of the same path. A `#[decycle] use` under another
-///   name, such as a trampoline announced with `macro_name`
-///   (`#[decycle] use ::syan::__tramp_Parse as Parse;`), is taken for any trait of that name,
-///   spelled by its own path or by a re-export, unless the module declares a trait of that name
-///   itself. Otherwise the result is a compile error that says so. Two node traits with one last
-///   segment are a compile error too;
+/// - each node's trait, and the trait of each bound written, must be routed in the module by its
+///   last segment, with `#[decycle] trait` or `#[decycle] use`, and that name must be the trait. A
+///   trait spelled bare or `self::Tr` is spelled by that name already. Any other path must be
+///   routed by a `#[decycle] use` of the same path, or by a `#[decycle] use` under another name,
+///   such as a trampoline announced with `macro_name`
+///   (`#[decycle] use ::syan::__tramp_Parse as Parse;`), which is taken for any trait of that
+///   name, spelled by its own path or by a re-export, unless the module declares a trait of that
+///   name itself. A `use` without `#[decycle]` that binds the name to another path
+///   (`use crate::a::Tr;` for the trait `crate::b::Tr`) is a compile error, since the name then
+///   means that other trait; a glob `use` is not seen. A path to the module's own trait through the
+///   crate (`crate::ast::Tr` in `mod ast`) is not taken for it: spell it `Tr` or `self::Tr`.
+///   Otherwise the result is a compile error that says so. Two node traits with one last segment
+///   are a compile error too;
 /// - premises are copied as written. A premise that names a routed trait bare, on a type the
 ///   engine takes part in the cycle, is read by the engine as a cycle bound;
 /// - a bound on a type parameter is copied as written too, inline or in the where clause. When it
@@ -551,7 +557,9 @@ pub fn process_module_at(
 /// - there is no `module = path` form.
 ///
 /// Each of these compile errors comes with the module as given, its `#[decycle]` markers taken, so
-/// the code that uses its items gets no follow-on errors.
+/// the code that uses its items gets no follow-on errors. The impls of the nodes keep only their
+/// premises in their where clauses there, so the cycle the engine did not take over does not
+/// overflow (`E0275`) on top.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,
@@ -562,9 +570,9 @@ pub fn process_module_with_graph(
     if recurse_level == 0 {
         return recurse_level_zero(module, decycle);
     }
-    match crate::analysis::rebuild(module.clone(), graph, decycle) {
+    match crate::analysis::rebuild(module, graph, decycle) {
         Ok(module) => process_module(module, decycle, recurse_level, support_infinite_cycle),
-        Err(e) => crate::analysis::with_module_as_given(e, module, decycle),
+        Err(out) => out,
     }
 }
 

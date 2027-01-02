@@ -53,34 +53,37 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 ///
 /// The module is rewritten from `graph` first, as `crate::ranked::process_module_with_graph` does,
 /// with the same limits: the impl of each `in_module = true` node (found by its whole header) gets
-/// its trait spelled bare, and its self type too when it is one of the module's own types (node
-/// types in their arguments too), and its where clause replaced by the node's where clause and one
-/// bound for each node the impl's node has an edge to: an `in_module = false` node's bound as the
-/// graph holds it (its `for<..>` binder too), or an `in_module = true` node's self type and trait
-/// as written. In each bound the trait and every node type of the module's own are spelled bare,
-/// wherever the node type is (`[Box<Value<S>>; 2]`). A node type is the module's own when it is
-/// written bare or `self::X`, or through a module of this module's name to a type the module
-/// declares (`crate::ast::Expr` in `mod ast`); any other path (`crate::other::Leaf`) is left as
-/// written, and its impl is emitted as written. A node's trait must be routed by its last segment
-/// and be that trait: the module's own `#[decycle] trait` for a path to the module's own item, a
-/// `#[decycle] use` of the same path, or a `#[decycle] use` under another name, such as a
-/// trampoline announced with `macro_name` (`#[decycle] use path::to::__tramp_Tr as Tr;`), which is
-/// taken for any trait named `Tr` unless the module declares a trait `Tr` itself. `analyze_items`
-/// makes an edge to an `in_module = true` node only for a bound spelled as its self type and trait;
-/// a hand-built graph should too. The impl's own where clause is not read. A bound on a type
-/// parameter that spells a node's trait by path is copied as written, and the engine reads it as an
-/// opt-out; spell such a bound bare. A bound on a projection that names no node type
-/// (`<Alias as Proj>::Y: Tr`) is no cycle bound to the engine, even when a custom `peel` puts it in
-/// the graph, and the cycle fails with `E0275`. A compile error of the rewrite comes with the
-/// module as given, its `#[decycle]` markers taken.
+/// its trait spelled bare, and its self type too when it is written `self::X` (node types in their
+/// arguments too), and its where clause replaced by the node's where clause and one bound for each
+/// node the impl's node has an edge to: an `in_module = false` node's bound as the graph holds it
+/// (its `for<..>` binder too), or an `in_module = true` node's self type and trait as written. In
+/// each bound the trait and every node type written `self::X` are spelled bare, wherever the node
+/// type is (`[Box<Value<S>>; 2]`). A node type is spelled bare only when it is written bare or
+/// `self::X`; any other path (`crate::ast::Expr`, also in `mod ast`, or `crate::other::Leaf`) is
+/// left as written, and its impl is emitted as written. Such an impl on a cycle of the graph is a
+/// compile error at its self type, which says to spell the module's own types bare or `self::X`.
+/// A node's trait, and the trait of each bound written, must be routed by its last segment and be
+/// that trait: spelled bare or `self::Tr`, or routed by a `#[decycle] use` of the same path, or by
+/// a `#[decycle] use` under another name, such as a trampoline announced with `macro_name`
+/// (`#[decycle] use path::to::__tramp_Tr as Tr;`), which is taken for any trait named `Tr` unless
+/// the module declares a trait `Tr` itself, or a `use` without `#[decycle]` binds `Tr` to another
+/// path (a compile error). A path to the module's own trait through the crate (`crate::ast::Tr` in
+/// `mod ast`) is not taken for it. `analyze_items` makes an edge to an `in_module = true` node only for a bound
+/// spelled as its self type and trait; a hand-built graph should too. The impl's own where clause
+/// is not read. A bound on a type parameter that spells a node's trait by path is copied as
+/// written, and the engine reads it as an opt-out; spell such a bound bare. A bound on a projection
+/// that names no node type (`<Alias as Proj>::Y: Tr`) is no cycle bound to the engine, even when a
+/// custom `peel` puts it in the graph, and the cycle fails with `E0275`. A compile error of the
+/// rewrite comes with the module as given, its `#[decycle]` markers taken, and only the premises
+/// in the where clauses of the nodes' impls, so the cycle does not overflow on top.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,
     decycle: &Path,
 ) -> TokenStream {
-    match crate::analysis::rebuild(module.clone(), graph, decycle) {
+    match crate::analysis::rebuild(module, graph, decycle) {
         Ok(module) => process_module(module, decycle),
-        Err(e) => crate::analysis::with_module_as_given(e, module, decycle),
+        Err(out) => out,
     }
 }
 

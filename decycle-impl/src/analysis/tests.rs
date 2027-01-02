@@ -612,7 +612,7 @@ fn rebuilt(module: syn::ItemMod, listed: &[syn::Path]) -> String {
     let graph = super::analyze_items(items, &traits, super::peel_generic_args);
     match super::rebuild(module.clone(), &graph, &parse_quote!(::decycle)) {
         Ok(m) => m.to_token_stream().to_string(),
-        Err(e) => panic!("{e}"),
+        Err(out) => panic!("{out}"),
     }
 }
 
@@ -627,7 +627,7 @@ fn rebuild_writes_self_as_the_impls_type() {
         mod m {
             #[decycle] use crate::outer::Tr;
             pub struct List;
-            impl crate::outer::Tr<Self> for crate::m::List
+            impl crate::outer::Tr<Self> for self::List
             where
                 Box<Self>: crate::outer::Tr<Self>,
                 Vec<Self>: Clone,

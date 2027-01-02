@@ -1,18 +1,19 @@
 //! `process_module_with_graph` in both engines: the cycle comes from `analysis::analyze_items`, not
 //! from how the module spells it.
 //!
-//! Every module here spells its traits by full path, in impl headers and in bounds, as generated
-//! code does. The plain engines read such a module as "no cycle" (a path is the opt-out), so it
-//! would overflow (`E0275`). `expand_bridge::ranked_with_graph(..)` and
-//! `expand_bridge::structural_with_graph(..)` build the graph for the listed traits and expand the
-//! module with it.
+//! Every module here spells its traits by path, in impl headers and in bounds, as generated code
+//! does: a trait outside the module by its full path (`crate::boxed::Tr`), and the module's own
+//! trait and types as `self::X`, the only path to them that the rebuild takes for them. The plain
+//! engines read such a module as "no cycle" (a path is the opt-out), so it would overflow
+//! (`E0275`). `expand_bridge::ranked_with_graph(..)` and `expand_bridge::structural_with_graph(..)`
+//! build the graph for the listed traits and expand the module with it.
 
 #![allow(dead_code)]
 
-/// A two-type cycle through `Box`, with the module's own trait spelled `crate::$m::Tr`.
+/// A two-type cycle through `Box`, with the module's own trait spelled `self::Tr`.
 macro_rules! qualified {
     ($m:ident, $bridge:ident) => {
-        #[expand_bridge::$bridge(crate::$m::Tr)]
+        #[expand_bridge::$bridge(self::Tr)]
         pub mod $m {
             #[decycle]
             pub trait Tr {
@@ -28,9 +29,9 @@ macro_rules! qualified {
                 E(Box<Expr>),
             }
 
-            impl crate::$m::Tr for Expr
+            impl self::Tr for Expr
             where
-                Stmt: crate::$m::Tr,
+                Stmt: self::Tr,
             {
                 fn depth(&self) -> usize {
                     match self {
@@ -40,9 +41,9 @@ macro_rules! qualified {
                 }
             }
 
-            impl crate::$m::Tr for Stmt
+            impl self::Tr for Stmt
             where
-                Expr: crate::$m::Tr,
+                Expr: self::Tr,
             {
                 fn depth(&self) -> usize {
                     match self {
@@ -222,7 +223,7 @@ fn structural_peels_wrappers_from_the_graph() {
 /// arguments (`<A>`), which differ from the target impl's own names (`S2`, `A2`).
 macro_rules! generic {
     ($m:ident, $bridge:ident) => {
-        #[expand_bridge::$bridge(crate::$m::Parse)]
+        #[expand_bridge::$bridge(self::Parse)]
         pub mod $m {
             #[decycle]
             pub trait Parse<A> {
@@ -232,9 +233,9 @@ macro_rules! generic {
             pub struct Expr<S>(pub S, pub Option<Box<Stmt<S>>>);
             pub struct Stmt<S>(pub Option<Box<Expr<S>>>);
 
-            impl<S: ::core::clone::Clone, A> crate::$m::Parse<A> for crate::$m::Expr<S>
+            impl<S: ::core::clone::Clone, A> self::Parse<A> for self::Expr<S>
             where
-                crate::$m::Stmt<S>: crate::$m::Parse<A>,
+                self::Stmt<S>: self::Parse<A>,
                 A: ::core::fmt::Debug,
             {
                 fn parse(&self, input: &A) -> usize {
@@ -244,9 +245,9 @@ macro_rules! generic {
                 }
             }
 
-            impl<S2, A2> crate::$m::Parse<A2> for crate::$m::Stmt<S2>
+            impl<S2, A2> self::Parse<A2> for self::Stmt<S2>
             where
-                crate::$m::Expr<S2>: crate::$m::Parse<A2>,
+                self::Expr<S2>: self::Parse<A2>,
             {
                 fn parse(&self, input: &A2) -> usize {
                     self.0.as_ref().map_or(0, |e| e.parse(input))
@@ -283,7 +284,7 @@ fn structural_keeps_the_arguments_of_a_generic_cycle() {
 /// A cycle through two traits: `Expr: Eval` needs `Term: Size`, which needs `Expr: Eval`.
 macro_rules! cross {
     ($m:ident, $bridge:ident) => {
-        #[expand_bridge::$bridge(crate::$m::Eval, crate::$m::Size)]
+        #[expand_bridge::$bridge(self::Eval, self::Size)]
         pub mod $m {
             #[decycle]
             pub trait Eval {
@@ -302,9 +303,9 @@ macro_rules! cross {
 
             pub struct Term(pub Vec<Expr>);
 
-            impl crate::$m::Eval for Expr
+            impl self::Eval for Expr
             where
-                Term: crate::$m::Size,
+                Term: self::Size,
             {
                 fn eval(&self) -> i64 {
                     match self {
@@ -314,9 +315,9 @@ macro_rules! cross {
                 }
             }
 
-            impl crate::$m::Size for Term
+            impl self::Size for Term
             where
-                Expr: crate::$m::Eval,
+                Expr: self::Eval,
             {
                 fn size(&self) -> usize {
                     self.0.iter().map(|e| e.eval() as usize).sum::<usize>() + 1
@@ -355,7 +356,7 @@ fn structural_takes_a_cross_trait_cycle_from_the_graph() {
 /// (`<Stmt as self::Other>::Out`, never `<Stmt as Other::Out>`).
 macro_rules! qualified_premise {
     ($m:ident, $bridge:ident) => {
-        #[expand_bridge::$bridge(crate::$m::Tr)]
+        #[expand_bridge::$bridge(self::Tr)]
         pub mod $m {
             #[decycle]
             pub trait Tr {
@@ -373,9 +374,9 @@ macro_rules! qualified_premise {
                 type Out = u8;
             }
 
-            impl crate::$m::Tr for Expr
+            impl self::Tr for Expr
             where
-                Stmt: crate::$m::Tr,
+                Stmt: self::Tr,
                 <Stmt as self::Other>::Out: ::core::clone::Clone,
             {
                 fn depth(&self) -> usize {
@@ -383,9 +384,9 @@ macro_rules! qualified_premise {
                 }
             }
 
-            impl crate::$m::Tr for Stmt
+            impl self::Tr for Stmt
             where
-                Expr: crate::$m::Tr,
+                Expr: self::Tr,
             {
                 fn depth(&self) -> usize {
                     self.0.as_ref().map_or(0, |e| e.depth())
@@ -420,12 +421,12 @@ fn structural_keeps_a_qualified_path_through_a_self_trait() {
 }
 
 /// A node's header names another node type by path inside its arguments
-/// (`crate::m::Wrap<crate::m::Leaf>`). The bound toward it spells that type bare (`Wrap<Leaf>`), so
-/// the header must too: the ranked engine panicked at run time ("re-entry fn not registered") when
-/// it did not.
+/// (`self::Wrap<self::Leaf>`). The bound toward it spells that type bare (`Wrap<Leaf>`), so the
+/// header must too: the ranked engine panicked at run time ("re-entry fn not registered") when it
+/// did not.
 macro_rules! qualified_args {
     ($m:ident, $bridge:ident) => {
-        #[expand_bridge::$bridge(crate::$m::Tr)]
+        #[expand_bridge::$bridge(self::Tr)]
         pub mod $m {
             #[decycle]
             pub trait Tr {
@@ -436,25 +437,25 @@ macro_rules! qualified_args {
             pub struct Wrap<T>(pub T, pub Option<Box<Expr>>);
             pub struct Expr(pub Option<Box<Wrap<Leaf>>>);
 
-            impl crate::$m::Tr for crate::$m::Leaf {
+            impl self::Tr for self::Leaf {
                 fn depth(&self) -> usize {
                     0
                 }
             }
 
-            impl crate::$m::Tr for crate::$m::Wrap<crate::$m::Leaf>
+            impl self::Tr for self::Wrap<self::Leaf>
             where
-                crate::$m::Expr: crate::$m::Tr,
-                crate::$m::Leaf: crate::$m::Tr,
+                self::Expr: self::Tr,
+                self::Leaf: self::Tr,
             {
                 fn depth(&self) -> usize {
                     self.0.depth() + self.1.as_ref().map_or(0, |e| e.depth() + 1)
                 }
             }
 
-            impl crate::$m::Tr for crate::$m::Expr
+            impl self::Tr for self::Expr
             where
-                crate::$m::Wrap<crate::$m::Leaf>: crate::$m::Tr,
+                self::Wrap<self::Leaf>: self::Tr,
             {
                 fn depth(&self) -> usize {
                     self.0.as_ref().map_or(0, |w| w.depth())
@@ -493,7 +494,7 @@ fn structural_spells_node_types_in_a_headers_arguments_bare() {
 /// Now the bound is copied as written (`Stmt<'a>`, `Leaf<&'a u8>`).
 macro_rules! anon_lifetime {
     ($m:ident, $bridge:ident) => {
-        #[expand_bridge::$bridge(crate::$m::Tr)]
+        #[expand_bridge::$bridge(self::Tr)]
         pub mod $m {
             #[decycle]
             pub trait Tr {
@@ -505,34 +506,34 @@ macro_rules! anon_lifetime {
             pub struct Wrap<'a>(pub Option<Box<Leaf<&'a u8>>>);
             pub struct Leaf<T>(pub T);
 
-            impl<'a> crate::$m::Tr for Expr<'a>
+            impl<'a> self::Tr for Expr<'a>
             where
-                Stmt<'a>: crate::$m::Tr,
+                Stmt<'a>: self::Tr,
             {
                 fn depth(&self) -> usize {
                     self.0.map_or(0, |s| s.depth() + 1)
                 }
             }
 
-            impl crate::$m::Tr for Stmt<'_>
+            impl self::Tr for Stmt<'_>
             where
-                Expr<'static>: crate::$m::Tr,
+                Expr<'static>: self::Tr,
             {
                 fn depth(&self) -> usize {
                     0
                 }
             }
 
-            impl<'a> crate::$m::Tr for Wrap<'a>
+            impl<'a> self::Tr for Wrap<'a>
             where
-                Leaf<&'a u8>: crate::$m::Tr,
+                Leaf<&'a u8>: self::Tr,
             {
                 fn depth(&self) -> usize {
                     self.0.as_ref().map_or(0, |l| l.depth() + 1)
                 }
             }
 
-            impl crate::$m::Tr for Leaf<&u8> {
+            impl self::Tr for Leaf<&u8> {
                 fn depth(&self) -> usize {
                     *self.0 as usize
                 }
@@ -572,7 +573,7 @@ fn structural_copies_a_bound_toward_a_header_that_leaves_a_lifetime_out() {
 /// A target header with `'_` in its trait (`impl Tr<'_> for Stmt`). The bound toward it used to
 /// get `Tr<'_>` (`E0637`). The ranked engine rejects such a header even in a plain module
 /// (`E0637`), so this runs on the structural engine only.
-#[expand_bridge::structural_with_graph(crate::anon_trait_lifetime::Tr)]
+#[expand_bridge::structural_with_graph(self::Tr)]
 pub mod anon_trait_lifetime {
     #[decycle]
     pub trait Tr<'x> {
@@ -582,16 +583,16 @@ pub mod anon_trait_lifetime {
     pub struct Expr(pub Option<Box<Stmt>>);
     pub struct Stmt(pub Option<Box<Expr>>);
 
-    impl<'a> crate::anon_trait_lifetime::Tr<'a> for Expr
+    impl<'a> self::Tr<'a> for Expr
     where
-        Stmt: crate::anon_trait_lifetime::Tr<'a>,
+        Stmt: self::Tr<'a>,
     {
         fn depth(&self, s: &'a str) -> usize {
             self.0.as_ref().map_or(0, |t| t.depth(s) + 1)
         }
     }
 
-    impl crate::anon_trait_lifetime::Tr<'_> for Stmt {
+    impl self::Tr<'_> for Stmt {
         fn depth(&self, s: &str) -> usize {
             s.len()
         }
@@ -625,6 +626,20 @@ pub mod other_structural {
     pub struct Leaf(pub u8);
 }
 
+/// Modules with the names of the modules below, so a path to their `Leaf` goes through a module
+/// named as the one it is written in.
+pub mod outer_ranked {
+    pub mod foreign_named_ranked {
+        pub struct Leaf(pub u8);
+    }
+}
+
+pub mod outer_structural {
+    pub mod foreign_named_structural {
+        pub struct Leaf(pub u8);
+    }
+}
+
 /// Whether `T: crate::boxed::Tr`, asked without requiring it: the inherent `IMPLS` exists only when
 /// `T: Tr`, and then shadows the trait's.
 struct Impls<T>(::core::marker::PhantomData<T>);
@@ -639,8 +654,11 @@ impl<T: crate::boxed::Tr> Impls<T> {
 /// An impl for another module's type, spelled by path, in a module with a type of the same name.
 /// The rebuild leaves `crate::$other::Leaf` as written. It used to spell it `Leaf`, which moved the
 /// impl to the module's own `Leaf`: `crate::$other::Leaf` lost it, and the module's `Leaf` got it.
+/// It did so still for a path through a module named as this one
+/// (`crate::outer_ranked::foreign_named_ranked::Leaf` in `mod foreign_named_ranked`), taken on
+/// trust to be this module's own: the body's call on that `Leaf` failed (`E0277`).
 macro_rules! foreign_leaf {
-    ($m:ident, $bridge:ident, $other:ident) => {
+    ($m:ident, $bridge:ident, $($other:ident)::+) => {
         #[expand_bridge::$bridge(crate::boxed::Tr)]
         pub mod $m {
             #[decycle]
@@ -648,10 +666,10 @@ macro_rules! foreign_leaf {
 
             /// Unrelated to `crate::$other::Leaf`.
             pub struct Leaf;
-            pub struct Expr(pub crate::$other::Leaf, pub Option<Box<Stmt>>);
+            pub struct Expr(pub crate::$($other)::+::Leaf, pub Option<Box<Stmt>>);
             pub struct Stmt(pub Box<Expr>);
 
-            impl crate::boxed::Tr for crate::$other::Leaf {
+            impl crate::boxed::Tr for crate::$($other)::+::Leaf {
                 fn depth(&self) -> usize {
                     self.0 as usize
                 }
@@ -660,10 +678,10 @@ macro_rules! foreign_leaf {
             impl crate::boxed::Tr for Expr
             where
                 Stmt: crate::boxed::Tr,
-                crate::$other::Leaf: crate::boxed::Tr,
+                crate::$($other)::+::Leaf: crate::boxed::Tr,
             {
                 fn depth(&self) -> usize {
-                    <crate::$other::Leaf as crate::boxed::Tr>::depth(&self.0)
+                    <crate::$($other)::+::Leaf as crate::boxed::Tr>::depth(&self.0)
                         + self.1.as_ref().map_or(0, |s| s.depth() + 1)
                 }
             }
@@ -686,16 +704,26 @@ foreign_leaf!(
     structural_with_graph,
     other_structural
 );
+foreign_leaf!(
+    foreign_named_ranked,
+    ranked_with_graph,
+    outer_ranked::foreign_named_ranked
+);
+foreign_leaf!(
+    foreign_named_structural,
+    structural_with_graph,
+    outer_structural::foreign_named_structural
+);
 
 macro_rules! check_foreign_leaf {
-    ($m:ident, $other:ident) => {{
+    ($m:ident, $($other:ident)::+) => {{
         use $m::{Expr, Leaf, Stmt};
-        let mut e = Expr($other::Leaf(1), None);
+        let mut e = Expr($($other)::+::Leaf(1), None);
         for _ in 0..30 {
-            e = Expr($other::Leaf(0), Some(Box::new(Stmt(Box::new(e)))));
+            e = Expr($($other)::+::Leaf(0), Some(Box::new(Stmt(Box::new(e)))));
         }
         assert_eq!(crate::boxed::Tr::depth(&e), 31, "{}", stringify!($m));
-        assert!(Impls::<$other::Leaf>::IMPLS, "{}", stringify!($m));
+        assert!(Impls::<$($other)::+::Leaf>::IMPLS, "{}", stringify!($m));
         assert!(!Impls::<Leaf>::IMPLS, "{}", stringify!($m));
     }};
 }
@@ -703,11 +731,16 @@ macro_rules! check_foreign_leaf {
 #[test]
 fn ranked_keeps_an_impl_for_another_modules_type_on_it() {
     check_foreign_leaf!(foreign_leaf_ranked, other_ranked);
+    check_foreign_leaf!(foreign_named_ranked, outer_ranked::foreign_named_ranked);
 }
 
 #[test]
 fn structural_keeps_an_impl_for_another_modules_type_on_it() {
     check_foreign_leaf!(foreign_leaf_structural, other_structural);
+    check_foreign_leaf!(
+        foreign_named_structural,
+        outer_structural::foreign_named_structural
+    );
 }
 
 /// A cycle written with `Self` inside the bound (`Box<Self>: Tr`). `Self` there is the impl's type,
@@ -931,7 +964,7 @@ fn structural_reads_self_in_a_header_as_its_own_type() {
 /// keeps its own where clause (they used to share one, which named the other impl's parameters:
 /// `E0425`), and `A: Tr<V>` reaches both. The structural engine rejects `A: Tr<V>` toward these
 /// two impls even in a plain module (`E0277`), so this runs on the ranked engine only.
-#[expand_bridge::ranked_with_graph(crate::two_impls::Tr)]
+#[expand_bridge::ranked_with_graph(self::Tr)]
 pub mod two_impls {
     #[decycle]
     pub trait Tr<X> {
@@ -941,9 +974,9 @@ pub mod two_impls {
     pub struct A;
     pub struct B;
 
-    impl<T: ::core::clone::Clone> crate::two_impls::Tr<Vec<T>> for A
+    impl<T: ::core::clone::Clone> self::Tr<Vec<T>> for A
     where
-        B: crate::two_impls::Tr<Vec<T>>,
+        B: self::Tr<Vec<T>>,
     {
         fn f(&self, n: usize) -> usize {
             if n == 0 {
@@ -954,7 +987,7 @@ pub mod two_impls {
         }
     }
 
-    impl<U> crate::two_impls::Tr<Option<U>> for A
+    impl<U> self::Tr<Option<U>> for A
     where
         U: ::core::marker::Copy + ::core::default::Default,
     {
@@ -964,9 +997,9 @@ pub mod two_impls {
         }
     }
 
-    impl<V> crate::two_impls::Tr<V> for B
+    impl<V> self::Tr<V> for B
     where
-        A: crate::two_impls::Tr<V>,
+        A: self::Tr<V>,
     {
         fn f(&self, n: usize) -> usize {
             A.f(n)
@@ -1298,9 +1331,9 @@ fn parse_shaped<T: crate::shaped::Parse<u8>>(t: &T) -> usize {
 }
 
 /// A cycle through a bound on an array, `[Box<Value<S>>; 2]: Parse<A>`, with node types spelled by
-/// path inside it. The graph reaches `Value` through the parts `Box<Value<S>>` and `Value<S>`, and
-/// the rebuild writes the bound with `Value` spelled bare. It used to stay a premise, with the
-/// trait spelled by path, so the engines saw no cycle (`E0275`).
+/// path inside it (`self::Value`). The graph reaches `Value` through the parts `Box<Value<S>>` and
+/// `Value<S>`, and the rebuild writes the bound with `Value` spelled bare. It used to stay a
+/// premise, with the trait spelled by path, so the engines saw no cycle (`E0275`).
 macro_rules! array {
     ($m:ident, $bridge:ident) => {
         #[expand_bridge::$bridge(crate::shaped::Parse)]
@@ -1315,9 +1348,9 @@ macro_rules! array {
 
             pub struct Value<S>(pub Expr<S>);
 
-            impl<S, A> crate::shaped::Parse<A> for crate::$m::Expr<S>
+            impl<S, A> crate::shaped::Parse<A> for self::Expr<S>
             where
-                [Box<crate::$m::Value<S>>; 2]: crate::shaped::Parse<A>,
+                [Box<self::Value<S>>; 2]: crate::shaped::Parse<A>,
             {
                 fn parse(&self, input: &A) -> usize {
                     match self {
@@ -1327,9 +1360,9 @@ macro_rules! array {
                 }
             }
 
-            impl<S, A> crate::shaped::Parse<A> for crate::$m::Value<S>
+            impl<S, A> crate::shaped::Parse<A> for self::Value<S>
             where
-                crate::$m::Expr<S>: crate::shaped::Parse<A>,
+                self::Expr<S>: crate::shaped::Parse<A>,
             {
                 fn parse(&self, input: &A) -> usize {
                     self.0.parse(input)
@@ -1686,11 +1719,13 @@ pub mod tramp_route {
 /// A cycle through `Box` in a trait announced with `macro_name = __tramp_Tr`, with the impls'
 /// trait spelled `crate::$via::Tr`. `$route` routes the trait in the module. By default, the
 /// trampoline is routed under the trait's name, as `tests/announced_traits.rs` (`via_macro_name`)
-/// does.
+/// does, and a `use` of the path the impls spell brings the trait into scope for the method calls.
+/// A `use` of another path to it (`crate::tramp_defs::Tr` for `crate::tramp_api::Tr`) would be an
+/// error: it cannot be told from a `use` of another trait.
 macro_rules! via_trampoline {
     ($m:ident, $bridge:ident, $via:ident) => {
         via_trampoline!($m, $bridge, $via, {
-            use crate::tramp_defs::Tr;
+            use crate::$via::Tr;
             #[decycle]
             use crate::tramp_defs::__tramp_Tr as Tr;
         });

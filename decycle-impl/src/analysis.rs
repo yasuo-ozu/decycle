@@ -183,7 +183,7 @@ fn has_decycle_attr(attrs: &[Attribute], decycle_crate: &Ident) -> bool {
 }
 
 /// Head idents of the types implementing a routed trait here.
-fn participants(items: &[Item], routed: &HashSet<Ident>) -> HashSet<Ident> {
+pub(crate) fn participants(items: &[Item], routed: &HashSet<Ident>) -> HashSet<Ident> {
     items
         .iter()
         .filter_map(|item| {
@@ -197,13 +197,13 @@ fn participants(items: &[Item], routed: &HashSet<Ident>) -> HashSet<Ident> {
 
 /// The head ident of the impl's self type. A self type spelled by a path
 /// (`impl Tr for crate::m::Term`) is the opt-out and is no node.
-fn self_head(im: &ItemImpl) -> Option<Ident> {
+pub(crate) fn self_head(im: &ItemImpl) -> Option<Ident> {
     crate::names::local_type_head_ident(&im.self_ty)
 }
 
 /// Whether this impl's trait is a routed trait spelled bare or with `self::`. Any other spelling
 /// (`crate::m::Tr`, `super::Tr`, `::Tr`) is the opt-out.
-fn impls_routed_trait(im: &ItemImpl, routed: &HashSet<Ident>) -> bool {
+pub(crate) fn impls_routed_trait(im: &ItemImpl, routed: &HashSet<Ident>) -> bool {
     im.trait_
         .as_ref()
         .and_then(|(_, path, _)| bare_ident(path))
@@ -245,7 +245,7 @@ fn bound_edges(
 /// (`crate::other::Stmt`, `super::Stmt`) names a different item, so a bound on it is a plain
 /// premise, as in the engines. A foreign wrapper's arguments are still visited:
 /// `crate::other::Wrap<Stmt>` reaches the local `Stmt`. Idents are cloned, so raw idents survive.
-fn nested_participants(ty: &Type, participants: &HashSet<Ident>) -> Vec<Ident> {
+pub(crate) fn nested_participants(ty: &Type, participants: &HashSet<Ident>) -> Vec<Ident> {
     let mut seen: HashSet<String> = HashSet::new();
     crate::names::bare_named_in(ty, &|i| participants.contains(i))
         .into_iter()

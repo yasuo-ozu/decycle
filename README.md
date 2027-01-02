@@ -202,7 +202,7 @@ mod cycle {
 | Non-`#[decycle]` **supertrait** on the trait | **✓** | ✗ |
 | `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types |
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
-| Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | only through the trait's path (`<Stmt as crate::m::Tr>::run(..)`); by the bare name it is an opaque projection | **✓** |
+| Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | through a qualified call (`<Stmt as Tr>::run(..)`) and the qualified paths around it; a method call, a call through the type (`Stmt::run(..)`) or on `Self` sees an opaque projection | **✓** |
 
 > **Note on closures (ranked engine, unbounded mode only).** With `support_infinite_cycle = true`
 > (the default), a cyclic method whose generic argument is a closure or an `async` block panics on
@@ -431,9 +431,32 @@ bound fails with `E0283` ("type annotations needed", on `…BaseRanked…<_>`). 
 **Calls on a type outside the cycle.** Only the cycle members implement the ranked twin. A qualified
 call names its type, so `<Leaf as Eval>::eval(&leaf)`, with the premise `Leaf: Eval`, goes to the
 public trait, as the premise does. A member, bare or `self::` (`<self::B as Eval>`), stays on the
-ranked twin. A call that names no type (`Eval::eval(&leaf)`) and a method call (`leaf.eval()`) go to
-the ranked twin, and fail with `E0277` and `E0599`. Name the type, or the trait by its path
-(`crate::m::Eval::eval(&leaf)`).
+ranked twin, except as the next paragraph says. A call that names no type (`Eval::eval(&leaf)`) and
+a method call (`leaf.eval()`) go to the ranked twin, and fail with `E0277` and `E0599`. Name the
+type, or the trait by its path (`crate::m::Eval::eval(&leaf)`).
+
+**Associated types of other members.** Through the ranked twin, another member's associated type is
+opaque in a body: at a generic rank, rustc knows only the trait's bounds on it. So a qualified call
+on a member of a method whose signature names an associated type (`<Stmt<S> as Tr<A>>::run(a)` with
+`fn run(a: &A) -> Result<Self, Self::Error>`) goes to the public trait. There the type is the
+member's own, so `<Stmt<S> as Tr<A>>::run(a)?` can convert `Stmt`'s error. Such a call enters the
+cycle again from the top, so it never reaches the floor. The qualified paths on the same member and
+trait go there too, so that they name the type the call returns: those in the same body
+(`let r: Result<Stmt<S>, <Stmt<S> as Tr<A>>::Error> = <Stmt<S> as Tr<A>>::run(a)`), and those in the
+impl's associated types and signatures (`type Error = <Stmt<S> as Tr<A>>::Error;`). Everything else
+stays on the ranked twin: a call that names no associated type; a qualified path on a member that no
+such call names, so that it agrees with a method call's result
+(`let r: .. <Stmt<S> as Tr<A>>::Error = stmt.run(a)`); a call on `Self`, and on a member whose impl
+bounds a bare parameter (`impl<A, T: Tr<A>> Tr<A> for Wrap<T>`), since the ranked copy cannot prove
+their public impl (for `Self`, name the trait by its path: `<Self as crate::m::Tr<A>>::run(a)`). A
+method call (`stmt.run(..)`) and a call through the type (`Stmt::<S>::run(a)`) stay on the ranked
+twin too: decycle cannot tell from the syntax which trait they call, and an inherent method of the
+same name would come first. So do not mix the two on one member in a body whose types must agree
+(`CHANGELOG.md` lists the shapes). As on the structural engine, a conversion that rustc would infer
+from the trait's bound on the opaque type (`.map_err(Into::into)?`) may need its target named
+(`.map_err(String::from)?`) after a call that goes to the public trait. A binding on the bound
+(`Stmt<S>: Tr<A, Error = String>`) works too, but on a two-member cycle with a binding on both
+bounds, a method call overflows (`E0275`) on stable.
 
 **Bounds on wrapper types.** A bound on a wrapper, such as `(B, crate::other::Leaf): Loop`, becomes
 a bound on the bare cycle members inside it (`B: Loop`). The other parts get no bound, so a body
@@ -639,6 +662,9 @@ related bounds into one flat set, which removes the loop at the type level.
     fails with `E0275`, which may name internal `…Ranked` traits. This holds for a type the module
     imports as well (`use crate::p1::B;` with `where crate::p1::B: Eval`). For bounds on wrapper
     types, see *Bounds on wrapper types* above.
+  - A type that reaches the module through a `macro_rules!` fragment (`$t:ty`) is read as the same
+    tokens written out, in an impl's self type, trait and bounds. A `dyn A + B` fragment behind `&`
+    (`&'static $t`) is emitted as `&'static (dyn A + B)`.
   - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
     that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
     `C`'s impl leads back to the impl with the bound through impls without generics:
@@ -655,6 +681,25 @@ related bounds into one flat set, which removes the loop at the type level.
     first, so rustc does not overflow. But past the floor, its frames cannot state the bound the
     chain opts out of, so they cannot register the floor's re-entry fn. That is an error too (see
     "Side bounds of the impls a frame reaches"), unless `support_infinite_cycle = false`.
+- **Bounds on a member's associated type** (both engines): a bound such as
+  `<Stmt<S> as Tr<A>>::Error: Into<String>` is an error when `Stmt`'s impl of `Tr` leads back to
+  the impl with the bound. To prove it, rustc normalizes the projection through `Stmt`'s impl,
+  which needs the bound again, and overflows (`E0275`). Bound the associated type on the trait
+  (`type Error: Into<String>;`), or give its type in the bound on the member
+  (`Stmt<S>: Tr<A, Error = String>`):
+
+  ```text
+  error: decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt`,
+         whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot
+         prove such a bound (E0275)
+           = help: bound the associated type on the trait (`type Error: Into<String>;`), or give
+             its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)
+  ```
+
+  A bound on the impl's own associated type (`Self::Error: Into<String>`) is an error too. A bound
+  on a projection of a type parameter (`T::Out: Clone`), or of a type whose impl does not lead back,
+  is left as written. The projection is read against each impl of the module that may be its
+  (`<Stmt as Tr<u16>>::Error` against `impl Tr<u16> for Stmt`, not against `impl Tr<u8> for Stmt`).
 - **Trait** (outside a module):
   - `#[decycle::decycle(decycle = path)]` announces the trait with
     [`#[announce]`](https://docs.rs/announce)

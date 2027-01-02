@@ -24,6 +24,23 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   add the premise the error names, or set `support_infinite_cycle = false` if its calls stay above
   the floor (`tests/module_path_opt_out.rs` does this for `past_the_floor`).
 
+- **Ranked: a qualified call of another member's method that names an associated type goes to the
+  public trait** (see **Fixed**). Its result is the member's own type then, no longer the ranked
+  twin's opaque one. So:
+  - a conversion that rustc inferred from the trait's bound on the opaque type may need its target
+    named: `<Stmt<S> as Tr<A>>::run(a, d).map_err(Into::into)?` becomes `.map_err(String::from)?`
+    (`E0283`: the member's own `String` has many `Into` targets). The structural engine has always
+    worked this way;
+  - in a body that makes such a call, a qualified path on the same member and trait names the public
+    trait's type. If the body also annotates a method call's result with it
+    (`let r: Result<u32, <Stmt as Tr<A>>::Error> = s.run(a, d)`, where `s.run` stays ranked), the
+    two differ (`E0308`). Annotate the qualified call instead, or call the method by its qualified
+    path;
+  - in an impl whose bodies make such a call, the associated types and signatures name the public
+    trait's type too. A body of the same impl that returns a method call's result as `Self::Error`
+    (`s.run(a, d)` with `type Error = <Stmt as Tr<A>>::Error`) then fails with `E0308`. Call the
+    method by its qualified path there.
+
 ### Fixed
 
 - **Ranked: a `for<..>` premise reaches the impls of a cycle that name their parameters
@@ -180,6 +197,63 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   may be on `Self`, and an error it leads to points at the call and asks for its qualified path. One
   call of the cycle's methods either calls `Self` or goes down a bound, never both. Cycles whose
   frames all register what they call emit the same code as before.
+- **Ranked: a body sees another member's associated types through a qualified path.** Take
+  `trait Tr<A> { type Error: Into<String>; fn run(a: &A, d: u32) -> Result<Self, Self::Error>; }`
+  and `impl<A, S> Tr<A> for Expr<S> where Stmt<S>: Tr<A>`, whose `Error` is the same type as
+  `Stmt`'s. The body's `<Stmt<S> as Tr<A>>::run(a, d - 1)?` failed with `E0277` ("`?` couldn't
+  convert the error"). The call went to the ranked twin, where `Stmt`'s `Error` is opaque: rustc
+  knows only the trait's bound on it. Calling through the trait's path
+  (`<Stmt<S> as crate::Tr<A>>::run`) was the workaround. Now a qualified call on a member, of a
+  method whose signature names an associated type, goes to the public trait, also across traits.
+  There the type is the member's own. Such a call enters the cycle again from the top, so it never
+  reaches the floor. The qualified paths around it on the same member and trait go there too, so
+  that they name the type it returns: in its body
+  (`let r: Result<Stmt<S>, <Stmt<S> as Tr<A>>::Error> = <Stmt<S> as Tr<A>>::run(..)`), and in the
+  impl's associated types and signatures (`type Error = <Stmt as Tr<A>>::Error;` for a body that
+  returns the call's result). Everything else stays on the ranked twin, as before: a call that names
+  no associated type, a qualified path on a member that no such call names, and a call on `Self` or
+  on a member whose impl bounds a bare parameter (`impl<T: Tr<A>> Tr<A> for Wrap<T>`), whose public
+  impl the ranked copy cannot prove. A method call (`Stmt(..).run(a, d)`) and a call through the
+  type (`Stmt::<S>::run(a, d)`) also stay on the ranked twin: decycle cannot tell from the syntax
+  which trait they call. Write the qualified path there, or the trait's path for a call on `Self`
+  (`<Self as crate::Tr<A>>::run`). See **Changed** for what this changes.
+- **A bound on a cycle member's associated type is a decycle error, on both engines.** Take
+  `trait Tr<A> { type Error; .. }` and
+  `impl<A, S> Tr<A> for Expr<S> where Stmt<S>: Tr<A>, <Stmt<S> as Tr<A>>::Error: Into<String>`, on
+  a cycle with `impl<A, S> Tr<A> for Stmt<S> where Expr<S>: Tr<A>`. To prove the bound, rustc
+  normalizes the projection through `Stmt`'s impl, which leads back to it, so both engines failed
+  with `E0275`, naming generated items. The ranked engine also gave `E0576` for the bare spelling,
+  and on nightly it did not finish. No engine can prove such a bound, so decycle now reports it at
+  the bound, with the two ways to write it:
+
+  ```text
+  error: decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt`, whose impl of `Tr` leads back to this impl (`Expr` → `Stmt` → `Expr`): rustc cannot prove such a bound (E0275)
+           = help: bound the associated type on the trait (`type Error: Into<String>;`), or give its type in the bound on the member (`Stmt<S>: Tr<A, Error = String>`)
+  ```
+
+  This holds for the trait named by its path (`<Stmt<S> as crate::Tr<A>>::Error`), for the
+  projection in a bound's argument (`String: From<<Stmt<S> as Tr<A>>::Error>`), and for a bound on
+  the impl's own associated type (`Self::Error: Into<String>`), which fails without decycle too.
+  A projection is read against each impl of the module whose header may be its (the header and
+  `<M as Tr<..>>` match, one as an instance of the other), so a bound on `<Stmt as Tr<u16>>::Error`
+  beside an `impl Tr<u16> for Stmt` that does not lead back is left as written, though
+  `impl Tr<u8> for Stmt` does. After the errors, the module is emitted without its cyclic bounds,
+  so no `E0275` follows them.
+- **A type passed as a `macro_rules!` fragment is read as the same tokens written out.** A `$t:ty`
+  fragment reaches the module as an invisible group around the type, and the engines read the group
+  as a type with no head. On the ranked engine, with `$t` = `Pair<Item, Sep>` and
+  `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module, `where $t: Tr<A>` gave the part
+  outside the cycle no premise, and the module failed with `E0277` (`Sep: Tr<A>`). With `$t` =
+  `Tag<Term>` and `impl<T, X> Size<T> for Tag<X>`, which needs nothing of `Term`, the bound was read
+  as `Term: Size<T>` too, so the impl naming it took `Term`'s side bounds and a caller failed with
+  `E0277`. On the structural engine, a bound on a member as a fragment was dropped from the body, so
+  a call that only that bound pins failed with `E0282`. On both engines, an impl whose self type was
+  a fragment was not taken over (`E0275`). Now both engines take the invisible groups and
+  parentheses off each type in an impl's header first. A group around `dyn ..` or `impl ..` stays,
+  and the ranked engine's test of a bound sees through it. Behind `&` or a raw pointer, anywhere in
+  the impl, it becomes parentheses: rustc did not read the group as delimiting the `+` of
+  `&'static $t` with `$t` = `dyn Fn(u8) -> u8 + Send + Sync` in the impl the engines emit, and both
+  failed with "ambiguous `+` in a type".
 
 ## [0.9.2] — 2027-01-02
 

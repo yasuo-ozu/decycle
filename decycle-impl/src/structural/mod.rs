@@ -136,11 +136,44 @@ fn expand(
         .map(|s| s.ident.clone())
         .ok_or_else(|| syn::Error::new(decycle.span(), "empty decycle path"))?;
 
+    // Read a type passed as a `$t:ty` fragment as the same tokens written out, in every pass.
+    for item in module.content.iter_mut().flat_map(|(_, items)| items) {
+        if let Item::Impl(im) = item {
+            crate::names::ungroup_impl_header(im);
+        }
+    }
+
     // Reject value-level generic growth first. No engine can break it, and left alone it shows up
     // as a monomorphisation limit that names generated internals.
     crate::growth::check_value_generic_growth(&module, decycle)?;
 
-    // Hash the module before any change, so the nonce is stable.
+    // A bound on a cycle member's associated type: no engine can break it either. The fallback
+    // has neither the rejected bounds nor the cyclic ones, so its impls do not lead back to each
+    // other, and the errors stand alone.
+    let projections = crate::member_projection::check(&module, decycle);
+    if !projections.rejected.is_empty() {
+        let errors = projections.rejected.iter().map(|r| {
+            syn::Error::new_spanned(&r.at, format!("{}\n\nhelp: {}", r.message, r.help))
+                .to_compile_error()
+        });
+        let mut quiet = module.clone();
+        if let Some((_, items)) = &mut quiet.content {
+            *items = projections.quiet(items);
+            for item in items.iter_mut() {
+                let attrs = match item {
+                    Item::Trait(t) => &mut t.attrs,
+                    Item::TraitAlias(a) => &mut a.attrs,
+                    Item::Use(u) => &mut u.attrs,
+                    _ => continue,
+                };
+                attrs.retain(|a| !crate::is_decycle_attribute(a, &decycle_crate));
+            }
+        }
+        let quiet = as_written(quiet, scope);
+        return Ok(quote! { #(for e in errors) { #e } #quiet });
+    }
+
+    // Hash the module before any change but the one above, so the nonce is stable.
     let nonce = make_nonce(&module.to_token_stream());
 
     let brace_items = match &mut module.content {

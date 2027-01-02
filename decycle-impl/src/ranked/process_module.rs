@@ -669,6 +669,12 @@ fn process_module_inner(
     if recurse_level == 0 {
         return recurse_level_zero(module, decycle);
     }
+    // Read a type passed as a `$t:ty` fragment as the same tokens written out, in every pass.
+    for item in module.content.iter_mut().flat_map(|(_, items)| items) {
+        if let Item::Impl(im) = item {
+            crate::names::ungroup_impl_header(im);
+        }
+    }
     // Under `module = path`, the cycle is solved on the module as written, and re-emitted items
     // are qualified only on output.
     let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));
@@ -681,6 +687,9 @@ fn process_module_inner(
     // needs are stripped. Reported after `set_dummy` installs the stripped module; otherwise the
     // fallback adds a spurious "cannot find attribute `decycle`".
     let growth = crate::growth::check_value_generic_growth(&module, decycle);
+    // A bound on a cycle member's associated type: no engine can break it either. Read before the
+    // markers are taken, and reported after the dummy is installed, as growth is.
+    let projections = crate::member_projection::check(&module, decycle);
     let contents = &mut module
         .content
         .as_mut()
@@ -727,6 +736,20 @@ fn process_module_inner(
     });
     if let Err(e) = growth {
         abort!(e.span(), "{}", e);
+    }
+    if !projections.rejected.is_empty() {
+        // The fallback has neither the rejected bounds nor the cyclic ones, so its impls do not
+        // lead back to each other, and the errors stand alone.
+        proc_macro_error::set_dummy(quote! {
+            #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
+                #(for content in projections.quiet(contents)) { #{qualify(&content)} }
+                #path_check
+            }
+        });
+        for r in &projections.rejected {
+            emit_error!(r.at, "{}", r.message; help = "{}", r.help);
+        }
+        abort_if_dirty();
     }
     for item in contents.iter() {
         match item {

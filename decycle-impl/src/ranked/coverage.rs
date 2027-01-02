@@ -2064,100 +2064,7 @@ impl Aliases {
     /// `tokens` as a user would write them (`for<'x> &'x B: core::fmt::Debug`): without the token
     /// spacing, and with each member alias read back as its name.
     fn shown(&self, tokens: &TokenStream) -> String {
-        let mut out = String::new();
-        self.render(tokens.clone(), &mut out, &mut Last::Start);
-        out.trim_end().to_string()
-    }
-
-    fn render(&self, tokens: TokenStream, out: &mut String, last: &mut Last) {
-        use proc_macro2::{Delimiter, Spacing, TokenTree};
-        for tt in tokens {
-            match tt {
-                TokenTree::Ident(i) => {
-                    if *last == Last::Word {
-                        out.push(' ');
-                    }
-                    out.push_str(&self.name(&i.to_string()));
-                    *last = Last::Word;
-                }
-                TokenTree::Literal(l) => {
-                    if *last == Last::Word {
-                        out.push(' ');
-                    }
-                    out.push_str(&l.to_string());
-                    *last = Last::Word;
-                }
-                TokenTree::Group(g) => {
-                    let (open, close) = match g.delimiter() {
-                        Delimiter::Parenthesis => ("(", ")"),
-                        Delimiter::Bracket => ("[", "]"),
-                        Delimiter::Brace => ("{ ", " }"),
-                        Delimiter::None => ("", ""),
-                    };
-                    out.push_str(open);
-                    *last = if open.is_empty() { *last } else { Last::Open };
-                    self.render(g.stream(), out, last);
-                    out.push_str(close);
-                    if !close.is_empty() {
-                        *last = Last::Word;
-                    }
-                }
-                TokenTree::Punct(p) => {
-                    let c = p.as_char();
-                    let joint = p.spacing() == Spacing::Joint;
-                    match (c, *last) {
-                        // The second `:` of `::`, or the `>` of `->`.
-                        (':', Last::Colon) => {
-                            out.push(':');
-                            *last = Last::Open;
-                        }
-                        ('>', Last::Minus) => {
-                            out.push_str("> ");
-                            *last = Last::Spaced;
-                        }
-                        (':', _) if joint => {
-                            out.push(':');
-                            *last = Last::Colon;
-                        }
-                        ('-', _) if joint => {
-                            if *last == Last::Word {
-                                out.push(' ');
-                            }
-                            out.push('-');
-                            *last = Last::Minus;
-                        }
-                        (':' | ',' | ';', _) => {
-                            out.push(c);
-                            out.push(' ');
-                            *last = Last::Spaced;
-                        }
-                        ('+' | '=', _) => {
-                            if *last == Last::Word {
-                                out.push(' ');
-                            }
-                            out.push(c);
-                            out.push(' ');
-                            *last = Last::Spaced;
-                        }
-                        ('<', _) => {
-                            out.push('<');
-                            *last = Last::Open;
-                        }
-                        ('>', _) => {
-                            out.push('>');
-                            *last = Last::Word;
-                        }
-                        _ => {
-                            if *last == Last::Word {
-                                out.push(' ');
-                            }
-                            out.push(c);
-                            *last = Last::Open;
-                        }
-                    }
-                }
-            }
-        }
+        crate::names::shown_as(tokens, &|ident| self.name(ident))
     }
 
     /// `ident`, or the name it aliases.
@@ -2170,22 +2077,6 @@ impl Aliases {
             _ => ident.to_string(),
         }
     }
-}
-
-/// What `Aliases::render` printed last, for the spacing of what follows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Last {
-    Start,
-    /// An ident, literal, closing delimiter or `>`: a word follows after a space.
-    Word,
-    /// An opening delimiter, `<`, `::`, `&` or `'`: what follows is tight.
-    Open,
-    /// `, `, `: `, ` + ` and the like, already followed by a space.
-    Spaced,
-    /// The first `:` of `::`.
-    Colon,
-    /// The `-` of `->`.
-    Minus,
 }
 
 #[cfg(test)]

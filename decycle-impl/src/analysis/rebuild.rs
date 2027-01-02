@@ -10,6 +10,7 @@ use super::items::{
     add_lifetime_params, name_left_out_lifetimes, node_header, path_mentions_self, FindsSelf,
     Graph, ObligationNode, PathKey, SelfIs,
 };
+use crate::names::strip_parens;
 use crate::written::written;
 use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
@@ -76,6 +77,13 @@ use template_quote::{quote, ToTokens};
 ///
 /// Otherwise it is an error. This holds for the trait of each `in_module = true` node, and for the
 /// trait of each bound written into one.
+///
+/// An impl of the module for a type that is not a path (`(X, Y)`, `&'x X`, `[X; 2]`) is no node,
+/// but when its trait is the trait of an `in_module = true` node (as a [`PathKey`]), that trait is
+/// spelled bare in its header too, its arguments respelled as in a node's header. The engines read
+/// such an impl by its trait, as they read a node's, so a cycle through it (`(Stmt, Leaf): Tr`)
+/// then is one to them. Its self type and where clause are left as written. An impl for a type
+/// that is a path but no node is left as written.
 ///
 /// For an edge to an `in_module = false` node, the bound is the node as the graph holds it. For an
 /// edge to an `in_module = true` node, it is that impl's self type and trait, with a `Self` in the
@@ -173,12 +181,16 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
     }
     // The trait of each node that is written: each `in_module = true` node's, and each trait of a
     // bound written into one. Each is spelled by its last segment.
+    let mut impl_traits: HashSet<&PathKey> = HashSet::new();
     let mut traits_by_name: HashMap<String, &PathKey> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         if !node.in_module && !bounded[i] {
             continue;
         }
         let trait_path = PathKey::from_ref(&node.trait_path);
+        if node.in_module {
+            impl_traits.insert(trait_path);
+        }
         let trait_ident = last_ident(&node.trait_path);
         match traits_by_name.insert(trait_ident.to_string(), trait_path) {
             Some(other) if other == trait_path => continue,
@@ -285,6 +297,29 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
         }
     }
 
+    // An impl of a node's trait for a type that is not a path (`(X, Y)`, `&'x X`) is no node, but
+    // the engines read its trait as they read a node's: it is spelled bare too, so that a cycle
+    // through it is one. Its trait is a node's, so it passed `check_trait`.
+    let mut traits_respelled: Vec<(usize, Path)> = Vec::new();
+    for (k, item) in items.iter().enumerate() {
+        let Item::Impl(im) = item else { continue };
+        let Some((None, trait_path, _)) = &im.trait_ else {
+            continue;
+        };
+        let is_path = matches!(
+            strip_parens(&im.self_ty),
+            Type::Path(TypePath { qself: None, .. })
+        );
+        if is_path || !impl_traits.contains(PathKey::from_ref(trait_path)) {
+            continue;
+        }
+        let mut respell = Respell::new(&bare_types, &im.generics);
+        traits_respelled.push((k, respell.trait_path(trait_path)));
+        if let Err(e) = respell.done() {
+            errors.push(e);
+        }
+    }
+
     // Each matched impl as it is written, computed before any is changed, so that an error leaves
     // the module as given.
     let mut rewritten: Vec<(usize, ItemImpl)> = Vec::with_capacity(matched.len());
@@ -307,6 +342,15 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
             }
         }
         return Err(e);
+    }
+    for (k, trait_path) in traits_respelled {
+        if let Item::Impl(ItemImpl {
+            trait_: Some((_, path, _)),
+            ..
+        }) = &mut items[k]
+        {
+            *path = trait_path;
+        }
     }
     for (k, im) in rewritten {
         items[k] = Item::Impl(im);

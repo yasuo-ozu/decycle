@@ -624,6 +624,41 @@ fn a_type_spelled_bare_and_by_path_is_no_clash_of_names() {
     );
 }
 
+/// An impl of the module for a type that is not a path is no node, but when its trait is a node's,
+/// the trait is spelled bare in its header too, its arguments respelled as a node's: the engines
+/// read such a wrapper by its trait. Its self type and where clause stay as written. An impl of
+/// another trait, and one for a path type that is no node, are left as they are.
+#[test]
+fn a_wrapper_for_a_type_that_is_not_a_path_gets_its_trait_spelled_bare() {
+    let m: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct Leaf;
+            impl<X: Tr, Y: Tr> crate::outer::Tr<self::Leaf> for (X, Y) {}
+            impl<'x, X> crate::outer::Tr<u8> for &'x X where X: crate::outer::Tr<u8> {}
+            impl<X> crate::outer::Other for [X; 2] {}
+            impl<T> crate::outer::Tr<u8> for T {}
+            impl crate::outer::Tr<u8> for self::Leaf {}
+        }
+    };
+    let expected: ItemMod = parse_quote! {
+        mod m {
+            #[allow(unused_imports)]
+            use crate::outer::Tr;
+            pub struct Leaf;
+            impl<X: Tr, Y: Tr> Tr<Leaf> for (X, Y) {}
+            impl<'x, X> Tr<u8> for &'x X where X: crate::outer::Tr<u8> {}
+            impl<X> crate::outer::Other for [X; 2] {}
+            impl<T> crate::outer::Tr<u8> for T {}
+            impl Tr<u8> for Leaf {}
+        }
+    };
+    assert_eq!(
+        rewritten(m, &[parse_quote!(crate::outer::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
 /// The trait of a bound written into an impl is checked as a node's trait is: a hand-built
 /// `in_module = false` node with a trait that is not routed here is an error, not a bound on
 /// whatever the last segment names. It used to be written `Leaf: Other`.

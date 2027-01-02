@@ -114,7 +114,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   written into (its self type when it has none), so a diagnostic about it points into that impl,
   not at the impl whose header it was copied from. Only nodes with `in_module = true` are matched to
   impls, since an `in_module = false` node can have the same header. The impl's own where clause is
-  not read. Then the plain engine runs.
+  not read. An impl of the module for a type that is not a path (`(X, Y)`, `&'x X`) is no node, but
+  when its trait is a node's, that trait is spelled bare too, so the engines read the wrapper as in
+  a plain module. Then the plain engine runs.
 
   A node type is spelled by its last segment only when it is written bare or `self::X`. Any other
   path is left as written, in the header and in every bound: where a path leads cannot be seen from

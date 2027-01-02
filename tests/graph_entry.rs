@@ -743,6 +743,97 @@ fn structural_keeps_an_impl_for_another_modules_type_on_it() {
     );
 }
 
+pub mod tupled {
+    #[decycle::decycle]
+    pub trait ForRanked {
+        fn depth(&self) -> usize;
+    }
+
+    #[decycle::decycle]
+    pub trait ForStructural {
+        fn depth(&self) -> usize;
+    }
+}
+
+/// A wrapper the module implements for a type that is not a path, `(X, Y)`, with the trait spelled
+/// by path as generated code spells it. Such an impl is no node, but the rebuild spells its trait
+/// bare, as a node's, since the engines read the wrapper by its trait: the cycle through
+/// `(Stmt, Leaf): Tr` is one to them. Left as written, it was an opt-out to the ranked engine,
+/// which then found no method for the tuple (`E0599`). Each engine has a trait of its own, as the
+/// two impls for `(X, Y)` would overlap.
+macro_rules! tuple_wrapper {
+    ($m:ident, $bridge:ident, $tr:ident) => {
+        #[expand_bridge::$bridge(crate::tupled::$tr)]
+        pub mod $m {
+            #[decycle]
+            use crate::tupled::$tr;
+
+            pub struct Expr(pub Option<Box<(Stmt, Leaf)>>);
+            pub struct Stmt(pub Expr);
+            pub struct Leaf;
+
+            impl<X: $tr, Y: $tr> crate::tupled::$tr for (X, Y) {
+                fn depth(&self) -> usize {
+                    self.0.depth() + self.1.depth()
+                }
+            }
+
+            impl crate::tupled::$tr for Leaf {
+                fn depth(&self) -> usize {
+                    10
+                }
+            }
+
+            impl crate::tupled::$tr for Expr
+            where
+                (Stmt, Leaf): crate::tupled::$tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |pair| pair.depth() + 1)
+                }
+            }
+
+            impl crate::tupled::$tr for Stmt
+            where
+                Expr: crate::tupled::$tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.depth()
+                }
+            }
+        }
+    };
+}
+
+tuple_wrapper!(tuple_wrapper_ranked, ranked_with_graph, ForRanked);
+tuple_wrapper!(
+    tuple_wrapper_structural,
+    structural_with_graph,
+    ForStructural
+);
+
+macro_rules! check_tuple_wrapper {
+    ($m:ident, $tr:ident) => {{
+        use $m::{Expr, Leaf, Stmt};
+        let mut e = Expr(None);
+        for _ in 0..30 {
+            e = Expr(Some(Box::new((Stmt(e), Leaf))));
+        }
+        // Each level adds the `Leaf` and the `+ 1` of `Expr`.
+        assert_eq!(crate::tupled::$tr::depth(&e), 30 * 11, "{}", stringify!($m));
+    }};
+}
+
+#[test]
+fn ranked_takes_a_cycle_through_a_tuple_wrapper_spelled_by_path() {
+    check_tuple_wrapper!(tuple_wrapper_ranked, ForRanked);
+}
+
+#[test]
+fn structural_takes_a_cycle_through_a_tuple_wrapper_spelled_by_path() {
+    check_tuple_wrapper!(tuple_wrapper_structural, ForStructural);
+}
+
 /// A cycle written with `Self` inside the bound (`Box<Self>: Tr`). `Self` there is the impl's type,
 /// so the bound reaches the impl, and the rebuild writes it `Box<List>: Tr`. It used to stay a
 /// premise, spelled `crate::boxed::Tr`, which the engine read as an opt-out (`E0275`). The ranked

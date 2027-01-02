@@ -511,7 +511,10 @@ pub fn process_module_at(
 /// first (`impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>`). Each bound is located at the
 /// impl's `where` (its self type when it has none), so a diagnostic about it points into that
 /// impl. The impl's own where clause is not read. A node with `in_module = false` is never matched
-/// to an impl, even when it has the header of one, and other items stay as written.
+/// to an impl, even when it has the header of one. An impl of the module for a type that is not a
+/// path (`(X, Y)`, `&'x X`) is no node, but when its trait is a node's, that trait is spelled bare
+/// too, so the engine reads the wrapper as it reads one in a plain module. Other items stay as
+/// written.
 ///
 /// A node type is spelled bare only when it is written bare or `self::X`. Any other path is left as
 /// written, in the header and in the bounds: `crate::ast::Expr` stays so even in `mod ast`, and

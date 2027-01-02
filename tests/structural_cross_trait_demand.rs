@@ -854,3 +854,143 @@ fn a_pair_outside_the_module_with_the_demand_written_by_hand() {
     assert_eq!(Expr.size(&Bare, DEPTH), DEPTH);
     assert_eq!(Term.other(&Bare, DEPTH), DEPTH);
 }
+
+// The pair asks `X: OtherAlias<T>`, a trait alias whose blanket impl asks `Other<T>`, or spells
+// `Other` by path. The member's demand is left out, as for the pair's own trait, and the bound is
+// still replaced: kept, it would be shared with `Term` and overflow there.
+macro_rules! through {
+    ($name:ident, $demand:path) => {
+        #[decycle::decycle(structural)]
+        pub mod $name {
+            #[decycle]
+            pub trait Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32;
+            }
+            #[decycle]
+            pub trait Other<T> {
+                fn other(&self, t: &T, n: u32) -> u32;
+            }
+            pub trait OtherAlias<T>: Other<T> {}
+            impl<T, X: Other<T>> OtherAlias<T> for X {}
+            pub struct Term;
+            pub struct Leaf;
+            pub struct Expr;
+            impl<T, X: $demand, Y> Size<T> for (X, Y) {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    self.0.other(t, n)
+                }
+            }
+            impl<T> Size<T> for Expr
+            where
+                (Term, Leaf): Size<T>,
+            {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        (Term, Leaf).size(t, n - 1) + 1
+                    }
+                }
+            }
+            impl<T> Other<T> for Term
+            where
+                Expr: Size<T>,
+            {
+                fn other(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        Expr.size(t, n - 1) + 1
+                    }
+                }
+            }
+        }
+    };
+}
+through!(alias, OtherAlias<T>);
+through!(by_path, crate::by_path::Other<T>);
+
+#[test]
+fn a_demand_through_a_trait_alias_or_a_path() {
+    {
+        use alias::*;
+        assert_eq!(Expr.size(&Bare, DEPTH), DEPTH);
+        assert_eq!(Term.other(&Bare, DEPTH), DEPTH);
+    }
+    {
+        use by_path::*;
+        assert_eq!(Expr.size(&Bare, DEPTH), DEPTH);
+        assert_eq!(Term.other(&Bare, DEPTH), DEPTH);
+    }
+}
+
+// The pair also asks `Y: Size<T>`, and `Leaf`'s impl is outside the module and needs `Expr`. `Leaf`
+// gets no premise: shared with `Term`, it would make `Term`'s impl need itself through `Leaf`'s.
+pub mod leaf_back {
+    pub struct Leaf;
+}
+
+impl<T> back::Size<T> for leaf_back::Leaf
+where
+    back::Expr: back::Size<T>,
+{
+    fn size(&self, t: &T, n: u32) -> u32 {
+        100 + if n > 0 { back::Expr.size(t, n - 1) } else { 0 }
+    }
+}
+
+#[decycle::decycle(structural)]
+pub mod back {
+    #[decycle]
+    pub trait Size<T> {
+        fn size(&self, t: &T, n: u32) -> u32;
+    }
+    #[decycle]
+    pub trait Other<T> {
+        fn other(&self, t: &T, n: u32) -> u32;
+    }
+    pub struct Term;
+    pub struct Expr;
+    impl<T, X: Other<T>, Y: Size<T>> Size<T> for (X, Y) {
+        fn size(&self, t: &T, n: u32) -> u32 {
+            if n == 0 {
+                self.1.size(t, n)
+            } else {
+                self.0.other(t, n)
+            }
+        }
+    }
+    impl<T> Size<T> for Expr
+    where
+        (Term, crate::leaf_back::Leaf): Size<T>,
+    {
+        fn size(&self, t: &T, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                (Term, crate::leaf_back::Leaf).size(t, n - 1) + 1
+            }
+        }
+    }
+    impl<T> Other<T> for Term
+    where
+        Expr: Size<T>,
+    {
+        fn other(&self, t: &T, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                Expr.size(t, n - 1) + 1
+            }
+        }
+    }
+}
+
+#[test]
+fn a_parts_impl_outside_the_module_that_needs_a_member() {
+    use back::*;
+    // An even depth ends at `Expr`. An odd one ends at the pair, whose `Leaf` gives 100.
+    assert_eq!(Expr.size(&Bare, DEPTH), DEPTH);
+    assert_eq!(Expr.size(&Bare, 1), 101);
+    assert_eq!(Term.other(&0u8, DEPTH), DEPTH + 100);
+}

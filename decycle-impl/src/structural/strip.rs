@@ -261,7 +261,7 @@ struct Unfold<'a> {
 #[derive(Default)]
 struct Known {
     /// `unfold`'s answers, also by depth.
-    unfolded: RefCell<HashMap<ReadKey, Option<Vec<PredicateType>>>>,
+    unfolded: RefCell<HashMap<ReadKey, Option<Unfolded>>>,
     /// `premise_in_sight`'s answers.
     in_sight: RefCell<HashMap<(String, String), bool>>,
 }
@@ -301,6 +301,7 @@ impl Unfold<'_> {
                         (!is_member_path(&bounded, self.members))
                             .then(|| self.unfold(&one, tb, 0))
                             .flatten()
+                            .map(|u| u.list)
                     } else {
                         self.unfold_reaching(&one, tb, 0)
                     };
@@ -331,12 +332,7 @@ impl Unfold<'_> {
     /// What the module's impl of the wrapper in `pt` (one bound, `tb`) demands, each demand on a
     /// wrapper around a member, or one that reaches the cycle (`unfold_reaching`), replaced in
     /// turn, without repeats. `None` if that impl is not in sight.
-    fn unfold(
-        &self,
-        pt: &PredicateType,
-        tb: &TraitBound,
-        depth: usize,
-    ) -> Option<Vec<PredicateType>> {
+    fn unfold(&self, pt: &PredicateType, tb: &TraitBound, depth: usize) -> Option<Unfolded> {
         let key = (self.generics.clone(), spelling(pt), depth);
         if let Some(known) = self.known.unfolded.borrow().get(&key) {
             return known.clone();
@@ -346,12 +342,7 @@ impl Unfold<'_> {
         out
     }
 
-    fn unfold_once(
-        &self,
-        pt: &PredicateType,
-        tb: &TraitBound,
-        depth: usize,
-    ) -> Option<Vec<PredicateType>> {
+    fn unfold_once(&self, pt: &PredicateType, tb: &TraitBound, depth: usize) -> Option<Unfolded> {
         let demands = self.model.all_wrapper_demands(self.receiver, pt, tb)?;
         let mut out = Demands::default();
         for q in demands {
@@ -361,21 +352,32 @@ impl Unfold<'_> {
             if is_cyclic_bound(&q.bounded_ty, qb, self.scc, self.adt_names) {
                 if !is_member_path(&q.bounded_ty, self.members) && depth + 1 < WRAPPER_DEPTH {
                     if let Some(inner) = self.unfold(&q, qb, depth + 1) {
-                        out.extend(inner);
+                        out.reaches |= inner.reaches;
+                        out.extend(inner.list);
                         continue;
                     }
                 }
+                out.reaches = true;
                 out.push(q);
             } else if let Some(inner) = (depth + 1 < WRAPPER_DEPTH)
                 .then(|| self.unfold_reaching(&q, qb, depth + 1))
                 .flatten()
             {
+                out.reaches = true;
                 out.extend(inner);
-            } else if !self.names_guarded(&q) && self.premise_in_sight(&q, qb) {
+            } else if self.names_guarded(&q) {
+                // Left out. A member under a trait that may lead to the cycle's (`TrAlias`, or
+                // the trait spelled by path) reaches the cycle, as `EdgeWalk` reads it.
+                out.reaches |=
+                    self.names_in(&q, self.members) && self.reach.of(&qb.path) != Reach::Closed;
+            } else if self.premise_in_sight(&q, qb) {
                 out.push(q);
             }
         }
-        Some(out.list)
+        Some(Unfolded {
+            list: out.list,
+            reaches: out.reaches,
+        })
     }
 
     /// May `q`, a demand on a part outside the cycle, be a premise of the receiver, and so of the
@@ -504,7 +506,19 @@ impl Unfold<'_> {
         tb: &TraitBound,
         depth: usize,
     ) -> Option<Vec<PredicateType>> {
-        let key = trait_key(&tb.path).filter(|key| self.followed.contains(key))?;
+        // The impl's own bound is read under a bare trait only: a path is the opt-out. A demand
+        // spelled by path is read as the `#[decycle]` trait it names, as `EdgeWalk` reads it.
+        let key = match self.reach.of(&tb.path) {
+            Reach::Routed(key) if depth > 0 || trait_key(&tb.path).is_some() => key,
+            _ => return None,
+        };
+        if !self.followed.contains(&key) {
+            return None;
+        }
+        let tb = &crate::structural::bare_trait_bound(tb);
+        let mut pt = pt.clone();
+        pt.bounds = std::iter::once(TypeParamBound::Trait(tb.clone())).collect();
+        let pt = &pt;
         let refs = local_refs(&pt.bounded_ty, self.adt_names);
         let head = crate::names::local_type_head_ident(strip_parens(&pt.bounded_ty));
         let node = match refs.as_slice() {
@@ -517,17 +531,17 @@ impl Unfold<'_> {
             return None;
         }
         let out = self.unfold(pt, tb, depth)?;
-        out.iter()
-            .any(|q| {
-                matches!(q.bounds.first(), Some(TypeParamBound::Trait(qb))
-                    if is_cyclic_bound(&q.bounded_ty, qb, self.scc, self.adt_names))
-            })
-            .then_some(out)
+        out.reaches.then_some(out.list)
     }
 
     /// Does `q` name a member, a type alias or a `use .. as` rename, by the last segment of a path?
     /// A projection's associated type (`<H as Delims>::Item`, `H::Item`) is not a name of its own.
     fn names_guarded(&self, q: &PredicateType) -> bool {
+        self.names_in(q, self.guarded)
+    }
+
+    /// `names_guarded` against `guarded`.
+    fn names_in(&self, q: &PredicateType, guarded: &HashSet<String>) -> bool {
         struct Find<'a> {
             guarded: &'a HashSet<String>,
             params: &'a HashSet<String>,
@@ -553,7 +567,7 @@ impl Unfold<'_> {
             }
         }
         let mut find = Find {
-            guarded: self.guarded,
+            guarded,
             params: &self.params,
             found: false,
         };
@@ -562,11 +576,21 @@ impl Unfold<'_> {
     }
 }
 
+/// What `Unfold::unfold` gives: the demands, and whether they reach the cycle.
+#[derive(Clone)]
+struct Unfolded {
+    list: Vec<PredicateType>,
+    /// Whether a demand is a bound on a member under its trait of the cycle, or names a member
+    /// under a trait that may lead to one (`Reach`) and was left out.
+    reaches: bool,
+}
+
 /// Demands in the order they come, without repeats.
 #[derive(Default)]
 struct Demands {
     list: Vec<PredicateType>,
     seen: HashSet<String>,
+    reaches: bool,
 }
 
 impl Demands {

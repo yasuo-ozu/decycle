@@ -15,8 +15,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   a premise. `Term`'s impl got it too, and then needed itself. Now the bound becomes what the
   pair's impl asks of the member (`Term: Other<T>`), as it already did when that impl asks
   `X: Size<T>`. This also covers wrappers inside wrappers, a demand through a third trait or a
-  blanket impl, and a `Box` around the member. A wrapper implemented outside the module is still
-  not read: write the bound its impl needs (`Term: Other<T>`) instead.
+  blanket impl, a trait alias of `Other` or `Other` spelled by path (`X: crate::m::Other<T>`),
+  and a `Box` around the member. A wrapper implemented outside the module is still not read:
+  write the bound its impl needs (`Term: Other<T>`) instead.
 - **Structural: a bound on a wrapper the module implements keeps what that impl needs of the
   other parts.** With `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module,
   `impl<A> Tr<A> for List where Pair<Item, Sep>: Tr<A>` lost the bound whole. When `Sep`

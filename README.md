@@ -362,6 +362,19 @@ message, which does not affect other cycles or threads:
 
 In the last case, the cycle still has no depth limit through its other impls.
 
+Two limits of the registry hold for every shape:
+
+- **Another thread.** The registry is per thread. A ranked body that calls into the cycle on another
+  thread (`std::thread::scope(|s| { s.spawn(|| b.count()); })`) finds none of this thread's entries
+  there, and can panic at the floor with "re-entry fn not registered".
+- **Two types of one name: unsound.** An entry is keyed by the `type_name` of a marker type and a
+  fingerprint of sizes and alignments. Two types with the same `type_name` and the same size and
+  alignment get the same key, such as two block-local `struct S` in one fn (`struct S(Box<usize>)`
+  and `struct S(usize)`). Then one can find the other's re-entry fn, and a call runs the wrong impl:
+  a wrong result, or memory unsafety (a SIGSEGV from safe code). Give such types distinct names, or
+  put them in modules of their own, or set `support_infinite_cycle = false` (with a `recurse_level`
+  deep enough for your data), so that no registry is used.
+
 **Side bounds of the impls a frame reaches.** A frame registers the re-entry fn of each impl its
 bounds reach, which it can only if its own impl states that impl's side bounds. decycle copies them
 over along the bounds, with the parameters renamed, `for<..>` bounds and bounds on `Self` included.

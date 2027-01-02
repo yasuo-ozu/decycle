@@ -352,9 +352,13 @@ message, which does not affect other cycles or threads:
   ran on this thread before the floor. The type argument is chosen inside the caller's body, so no
   frame can name it ("re-entry fn not registered"). A caller with the same generics works;
 - an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`), called
-  at a type that no bound in the module names (`Wrap<Wrap<Leaf>>`). A wrapper that a bound names,
-  such as `Wrap<Leaf>: Ca` or `(B, Leaf): Loop`, is registered by the frame of that bound, with
-  each type below it.
+  at a type that no bound in the module names (`Wrap<Wrap<Wrap<Leaf>>>`), when the floor comes two
+  or more ranks below the call with only the frames of such impls in between. Their frames register
+  nothing, and the public impl the call enters registers its own fn and its parameter's
+  (`Wrap<Wrap<Leaf>>: Cb`), so a floor one rank down is covered. A wrapper that a bound names, such
+  as `Wrap<Leaf>: Ca` or `(B, Leaf): Loop`, is registered by the frame of that bound, with each type
+  below it. A public call at such a wrapper that would reach a floor through wrapper frames alone
+  is a compile error (see below).
 
 In the last case, the cycle still has no depth limit through its other impls.
 
@@ -368,9 +372,10 @@ covers the bound only at some types: with `impl<T> Tr<(T, u8)> for B`, `B: Tr<V>
 one further up the cycle, at the types the descent reaches there, or, for an impl's own fn, its
 public impl when a call enters the cycle there. decycle follows each descent from a public entry at
 `recurse_level`: through the bounds, calls on `Self`, supertrait methods called on another member,
-and the wrappers the module implements. If a run past the floor could reach an impl before any frame
-registered its fn, decycle reports an error at the bound instead of a panic at run time, with the
-side bound to add:
+and the wrappers the module implements. A public call at a wrapper that a bound names
+(`Tr::f(&Some(Box::new(expr)))` with `Option<Box<Expr>>: Tr`) is such an entry too. If a run past
+the floor could reach an impl before any frame registered its fn, decycle reports an error at the
+bound instead of a panic at run time, with the side bound to add:
 
 ```text
 error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not
@@ -381,7 +386,9 @@ error: decycle: past the floor, a call here finds no re-entry fn and panics: thi
 ```
 
 A note names the impl at which such a run enters the cycle, and, where there is one, the
-`recurse_level` from which a frame that registers the fn always comes first.
+`recurse_level` from which a frame that registers the fn always comes first. For a public call at a
+wrapper, the error is at the bound that names the wrapper; raising `recurse_level` as it says puts
+a frame of a cycle member first.
 
 decycle reads a call on `Self` from the body. A call is on `Self` when its receiver is `self`,
 `*self`, `&self` or `&mut self`, a local bound to one of them (`let s = &*self;`), or a value of the

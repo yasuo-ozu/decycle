@@ -4734,6 +4734,57 @@ mod floor_coverage {
         }
     }
 
+    // A public call at `Option<Box<Expr>>`, which `Stmt`'s bound names, runs only wrapper frames
+    // down to `Expr`: at `recurse_level = 2`, `Expr`'s floor comes below `Box<Expr>`'s frame. The
+    // final impl of `Option` registers its own fn and `Box<Expr>`'s, not `Expr`'s, and the wrapper
+    // frames register nothing. At 1 and from 3 on it runs (`tests/ranked_floor_coverage.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a run that enters the cycle at `Option<Box<Expr>>: Tr` finds no re-entry fn for `Expr: Tr` and panics: the frames of the wrappers in between register nothing, and the wrapper's own impl registers only its own fn and those of the types one rank down",
+        should_error = "set `recurse_level = 3` or more, so that a frame of a cycle member comes first, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)",
+        should_spanned = "Option<Box<Expr>>",
+        error_count = 1
+    )]
+    mod ranked_floor_wrapper_entry {
+        #[decycle::decycle(recurse_level = 2)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> usize;
+            }
+            impl<T: Tr> Tr for Option<T> {
+                fn f(&self) -> usize {
+                    self.as_ref().map_or(0, |x| x.f())
+                }
+            }
+            impl<T: Tr> Tr for Box<T> {
+                fn f(&self) -> usize {
+                    (**self).f()
+                }
+            }
+            pub struct Expr(pub Option<Box<Expr>>);
+            impl Tr for Expr
+            where
+                Box<Expr>: Tr,
+            {
+                fn f(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| b.f())
+                }
+            }
+            pub struct Stmt(pub Option<Box<Expr>>);
+            impl Tr for Stmt
+            where
+                Option<Box<Expr>>: Tr,
+            {
+                fn f(&self) -> usize {
+                    1 + self.0.f()
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // The `ranked_floor_general_bound` cycle, with `A`'s body calling `B` through a macro decycle
     // cannot see into. Such a call may be on `Self`, and on `Self` it would find no re-entry fn.
     // The error is at the call, and says to write the qualified path. Called as `b.count()`, it

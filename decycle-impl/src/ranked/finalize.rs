@@ -807,8 +807,8 @@ fn emit_impl_items_delegate(
     path: TokenStream,
     // `Some` for the final delegating impl of a bare-param impl, or of an impl whose ranked
     // frames cannot register their own `Self: T` (rule 1): prepend those registrations to each
-    // method body.
-    bareparam: Option<(&ItemTrait, &Path)>,
+    // method body, with those of the bare-param bounds (`entry_param_registrations`).
+    bareparam: Option<(&ItemTrait, &Path, TokenStream)>,
 ) -> TokenStream {
     let mut output = TokenStream::new();
     for item in &impl_.items {
@@ -838,8 +838,8 @@ fn emit_impl_items_delegate(
                 // `build_self_registrations`. The scope also bounds the undo log: a `register`
                 // outside any scope would log a record nothing reclaims. Priming survives,
                 // because closing a scope rolls back only displaced keys, not new ones.
-                let prologue = match bareparam {
-                    Some((trait_, decycle)) => {
+                let prologue = match &bareparam {
+                    Some((trait_, decycle, below)) => {
                         // The impl's own `Self: T` re-entry registrations. Rule 1 skips them
                         // for a bare-param impl, because the rank-rewritten inductive frame
                         // cannot prove `Wrap<T>: Ca`, and for an impl that does not state a side
@@ -854,6 +854,7 @@ fn emit_impl_items_delegate(
                         quote! {
                             let #scope_guard = #decycle::__reentry::scope();
                             #regs
+                            #below
                         }
                     }
                     None => TokenStream::new(),
@@ -2370,6 +2371,91 @@ fn build_self_registrations(
     )
 }
 
+/// The bare-param cyclic bounds of `impl_` whose re-entry fns its final impl registers on entry,
+/// besides its own `Self: T`: `T: Tr` for `impl<T: Tr> Tr for Box<T>`. The final impl has the real
+/// `T: Tr`, which the ranked frames lack, so a run that enters the cycle at `Box<Expr>` finds
+/// `Expr`'s re-entry fn at a floor one rank down. Wrapper frames further down register nothing.
+///
+/// Not under `for<..>`, not for a `?Sized` parameter, and not when an impl of the bound's trait
+/// has a self type that may be unsized: the floor folds the layout of its self type only when its
+/// impl's self type is sized, and which impl serves `T` is not known here.
+fn entry_param_targets(impl_: &ItemImpl, replacing_table: &Table) -> Vec<CyclicBound> {
+    if !impl_has_bare_param_cyclic_bound(impl_, replacing_table) {
+        return Vec::new();
+    }
+    let params = crate::names::type_param_idents(&impl_.generics);
+    let maybe_unsized = maybe_unsized_type_params(&impl_.generics);
+    let heads = cycle_self_heads(replacing_table);
+    let mut out: Vec<CyclicBound> = Vec::new();
+    for (target, trait_ident, targs, binder) in
+        wrapper::cyclic_requirements(impl_, replacing_table, &heads)
+    {
+        let Type::Path(TypePath { qself: None, path }) = &target else {
+            continue;
+        };
+        let Some(param) = path.get_ident() else {
+            continue;
+        };
+        let Some((_, _, impls)) = replacing_table.get(&trait_ident) else {
+            continue;
+        };
+        if binder
+            || !params.contains(param)
+            || maybe_unsized.contains(param)
+            || impls.iter().any(impl_self_may_be_unsized)
+        {
+            continue;
+        }
+        let key = |cb: &CyclicBound| {
+            let (target, targs) = (&cb.target, &cb.targs);
+            format!(
+                "{}|{}|{}",
+                cb.trait_ident,
+                quote!(#target),
+                quote!(#(#targs),*)
+            )
+        };
+        let cb = CyclicBound {
+            binder: Vec::new(),
+            target: target.clone(),
+            trait_ident,
+            targs,
+        };
+        if !out.iter().any(|o| key(o) == key(&cb)) {
+            out.push(cb);
+        }
+    }
+    out
+}
+
+/// The registrations of `entry_param_targets`, for each method of the final impl's prologue. A
+/// generic method of the bound's trait is not registered: nothing here names its generics.
+fn entry_param_registrations(
+    impl_: &ItemImpl,
+    replacing_table: &Table,
+    decycle: &Path,
+) -> TokenStream {
+    let rt = quote!(#{name!("shadowing_module")}::#{name!("ranked_traits")});
+    let mut out = TokenStream::new();
+    for cb in entry_param_targets(impl_, replacing_table) {
+        let Some((trait_, _, _)) = replacing_table.get(&cb.trait_ident) else {
+            continue;
+        };
+        out.extend(emit_registrations(
+            decycle,
+            &rt,
+            trait_,
+            &quote!(#{&cb.target}),
+            false,
+            &cb.targs,
+            trait_fns(trait_)
+                .map(|tf| &tf.sig)
+                .filter(|sig| !method_is_generic(sig)),
+        ));
+    }
+    out
+}
+
 /// The targets rule 2 registers for `impl_`, each past its gate. That is every cyclic bound whose
 /// side bounds are reachable. For a bound whose ranked chain goes through a wrapper, it is also
 /// the wrapper and each type of that chain an impl taken over implements, when `impl_` may name
@@ -3706,7 +3792,11 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                     #(let bareparam = (args.support_infinite_cycle
                         && (impl_has_bare_param_cyclic_bound(impl_, &replacing_table)
                             || coverage.registers_on_entry(&trait_.ident, impl_ix)))
-                        .then_some((trait_, &decycle_path))) {
+                        .then(|| (
+                            trait_,
+                            &decycle_path,
+                            entry_param_registrations(impl_, &replacing_table, &decycle_path),
+                        ))) {
                     #(for attr in &impl_.attrs) { #attr }
                     // This impl only delegates, so a `mut` or binding on a forwarded param is
                     // unused here. Allow it so `#![deny(warnings)]` crates still build.

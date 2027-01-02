@@ -300,6 +300,251 @@ macro_rules! other_instantiation {
 
 other_instantiation!(other_instantiation_level_2[recurse_level = 2]);
 
+// A public call at a wrapper that a bound names (`Tr::f(&Box::new(e))`, `Box<Expr>: Tr`). Its
+// final impl registers its own fn, and now that of `T` too, which its real `T: Tr` can name. At
+// `recurse_level = 1` the ranked frame of `Box<Expr>` meets `Expr`'s floor at once: before, no
+// frame had registered `Expr`'s fn there. Two wrappers deep, at `Option<Box<Expr>>`, the floor one
+// rank further down is `Box<Expr>`'s, which `Option`'s final impl registers. At
+// `recurse_level = 2` the build fails (the `ranked_floor_wrapper_entry` case in `tests/ui.rs`).
+macro_rules! wrapper_entry {
+    ($name:ident [$($args:tt)*]) => {
+        mod $name {
+            #[decycle::decycle($($args)*)]
+            pub mod m {
+                #[decycle]
+                pub trait Tr {
+                    fn f(&self) -> usize;
+                }
+                impl<T: Tr> Tr for Option<T> {
+                    fn f(&self) -> usize {
+                        self.as_ref().map_or(0, |x| x.f())
+                    }
+                }
+                impl<T: Tr> Tr for Box<T> {
+                    fn f(&self) -> usize {
+                        (**self).f()
+                    }
+                }
+                pub struct Expr(pub Option<Box<Expr>>);
+                impl Tr for Expr
+                where
+                    Box<Expr>: Tr,
+                {
+                    fn f(&self) -> usize {
+                        1 + self.0.as_ref().map_or(0, |b| b.f())
+                    }
+                }
+                pub struct Stmt(pub Option<Box<Expr>>);
+                impl Tr for Stmt
+                where
+                    Option<Box<Expr>>: Tr,
+                {
+                    fn f(&self) -> usize {
+                        1 + self.0.f()
+                    }
+                }
+            }
+
+            fn nested(n: usize) -> m::Expr {
+                let mut e = m::Expr(None);
+                for _ in 0..n {
+                    e = m::Expr(Some(Box::new(e)));
+                }
+                e
+            }
+
+            #[test]
+            fn runs_past_the_floor() {
+                use m::Tr;
+                let n = std::thread::spawn(|| Tr::f(&Box::new(nested(20)))).join().unwrap();
+                assert_eq!(n, 21);
+                let n = std::thread::spawn(|| Tr::f(&Some(Box::new(nested(20))))).join().unwrap();
+                assert_eq!(n, 21);
+                let n = std::thread::spawn(|| Tr::f(&m::Stmt(Some(Box::new(nested(20))))))
+                    .join()
+                    .unwrap();
+                assert_eq!(n, 22);
+            }
+        }
+    };
+}
+
+wrapper_entry!(wrapper_entry_level_1[recurse_level = 1]);
+wrapper_entry!(wrapper_entry_default[]);
+
+// `Box<Expr>: Tr` alone, at levels 1 and 2 and the default.
+macro_rules! box_entry {
+    ($name:ident [$($args:tt)*]) => {
+        mod $name {
+            #[decycle::decycle($($args)*)]
+            pub mod m {
+                #[decycle]
+                pub trait Tr {
+                    fn f(&self) -> usize;
+                }
+                impl<T: Tr> Tr for Box<T> {
+                    fn f(&self) -> usize {
+                        (**self).f()
+                    }
+                }
+                pub struct Expr(pub Option<Box<Expr>>);
+                impl Tr for Expr
+                where
+                    Box<Expr>: Tr,
+                {
+                    fn f(&self) -> usize {
+                        1 + self.0.as_ref().map_or(0, |b| b.f())
+                    }
+                }
+            }
+
+            #[test]
+            fn runs_past_the_floor() {
+                use m::Tr;
+                let n = std::thread::spawn(|| {
+                    let mut e = m::Expr(None);
+                    for _ in 0..20 {
+                        e = m::Expr(Some(Box::new(e)));
+                    }
+                    Tr::f(&Box::new(e))
+                })
+                .join()
+                .unwrap();
+                assert_eq!(n, 21);
+            }
+        }
+    };
+}
+
+box_entry!(box_entry_level_1[recurse_level = 1]);
+box_entry!(box_entry_level_2[recurse_level = 2]);
+box_entry!(box_entry_default[]);
+
+// An AST through the wrappers the module implements (`Vec`, `Option`, `Box`), with a supertrait,
+// entered at each type, the wrappers the bounds name included. At `recurse_level = 2` a run that
+// enters at `Option<Box<Expr>>` would meet `Expr`'s floor with only wrapper frames above it, and
+// the build fails; at 1 and from 3 on it runs.
+macro_rules! ast {
+    ($name:ident [$($args:tt)*]) => {
+        mod $name {
+            #[decycle::decycle($($args)*)]
+            pub mod m {
+                #[decycle]
+                pub trait Base {
+                    fn size(&self) -> usize;
+                }
+                #[decycle]
+                pub trait Eval: Base {
+                    fn eval(&self, d: u32) -> i64;
+                }
+                impl<T: Base> Base for Vec<T> {
+                    fn size(&self) -> usize { self.iter().map(|x| x.size()).sum() }
+                }
+                impl<T: Eval> Eval for Vec<T> {
+                    fn eval(&self, d: u32) -> i64 { self.iter().map(|x| x.eval(d)).sum() }
+                }
+                impl<T: Base> Base for Option<T> {
+                    fn size(&self) -> usize { self.as_ref().map_or(0, |x| x.size()) }
+                }
+                impl<T: Eval> Eval for Option<T> {
+                    fn eval(&self, d: u32) -> i64 { self.as_ref().map_or(0, |x| x.eval(d)) }
+                }
+                impl<T: Base> Base for Box<T> {
+                    fn size(&self) -> usize { (**self).size() }
+                }
+                impl<T: Eval> Eval for Box<T> {
+                    fn eval(&self, d: u32) -> i64 { (**self).eval(d) }
+                }
+                pub enum Expr { Lit(i64), Neg(Box<Expr>), Block(Box<Block>) }
+                pub struct Stmt { pub e: Option<Box<Expr>> }
+                pub struct Block { pub stmts: Vec<Stmt>, pub tail: Option<Box<Expr>> }
+                impl Base for Expr where Box<Expr>: Base, Box<Block>: Base {
+                    fn size(&self) -> usize {
+                        match self {
+                            Expr::Lit(_) => 1,
+                            Expr::Neg(e) => 1 + e.size(),
+                            Expr::Block(b) => 1 + b.size(),
+                        }
+                    }
+                }
+                impl Eval for Expr where Box<Expr>: Eval, Box<Block>: Eval {
+                    fn eval(&self, d: u32) -> i64 {
+                        let _ = self.size();
+                        match self {
+                            Expr::Lit(v) => *v,
+                            Expr::Neg(e) => -e.eval(d + 1),
+                            Expr::Block(b) => b.eval(d + 1),
+                        }
+                    }
+                }
+                impl Base for Stmt where Option<Box<Expr>>: Base {
+                    fn size(&self) -> usize { 1 + self.e.size() }
+                }
+                impl Eval for Stmt where Option<Box<Expr>>: Eval {
+                    fn eval(&self, d: u32) -> i64 { self.e.eval(d + 1) }
+                }
+                impl Base for Block where Vec<Stmt>: Base, Option<Box<Expr>>: Base {
+                    fn size(&self) -> usize { 1 + self.stmts.size() + self.tail.size() }
+                }
+                impl Eval for Block where Vec<Stmt>: Eval, Option<Box<Expr>>: Eval {
+                    fn eval(&self, d: u32) -> i64 {
+                        let _ = Base::size(self);
+                        self.stmts.eval(d + 1) + self.tail.eval(d + 1)
+                    }
+                }
+            }
+
+            fn mk(n: u32) -> m::Expr {
+                use m::*;
+                let mut e = Expr::Lit(1);
+                for i in 0..n {
+                    e = match i % 3 {
+                        0 => Expr::Neg(Box::new(e)),
+                        1 => Expr::Block(Box::new(Block {
+                            stmts: vec![Stmt { e: Some(Box::new(Expr::Lit(2))) }],
+                            tail: Some(Box::new(e)),
+                        })),
+                        _ => Expr::Block(Box::new(Block {
+                            stmts: vec![Stmt { e: Some(Box::new(e)) }],
+                            tail: None,
+                        })),
+                    };
+                }
+                e
+            }
+
+            #[test]
+            fn runs_past_the_floor() {
+                use m::*;
+                let runs: Vec<i64> = (0..7)
+                    .map(|k| {
+                        std::thread::spawn(move || {
+                            let e = mk(60);
+                            match k {
+                                0 => Eval::eval(&e, 0),
+                                1 => Base::size(&e) as i64,
+                                2 => Eval::eval(&Stmt { e: Some(Box::new(e)) }, 0),
+                                3 => Base::size(&Block { stmts: vec![], tail: Some(Box::new(e)) })
+                                    as i64,
+                                4 => Eval::eval(&vec![Stmt { e: Some(Box::new(e)) }], 0),
+                                5 => Eval::eval(&Some(Box::new(e)), 0),
+                                _ => Base::size(&Box::new(e)) as i64,
+                            }
+                        })
+                        .join()
+                        .unwrap()
+                    })
+                    .collect();
+                assert_eq!(runs, [1, 161, 1, 162, 1, 1, 161]);
+            }
+        }
+    };
+}
+
+ast!(ast_level_1[recurse_level = 1]);
+ast!(ast_level_3[recurse_level = 3]);
+ast!(ast_default[]);
+
 // The `general_bound` cycle with `A`'s body calling `B` twice by method syntax, on closure
 // parameters. Such a receiver is no value of `A`, so decycle does not read the calls as calls on
 // `Self`. It used to, and reported them ("a call on `Self` here finds no re-entry fn"), though the

@@ -150,13 +150,21 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   above ("a run past the floor that would find no re-entry fn is a compile error") followed only
   the cyclic bounds as written. It missed a call on `Self` (through the rank-lowered `Self`
   bound), the types below a wrapper the module implements, a supertrait's method called on another
-  member (`a.base()` through `A: Eval` with `trait Eval: Base`), and a frame that registered the
-  impl at another instantiation than the floor's. Such programs compiled, and panicked past the
-  floor. Now each of these is followed, with the types the descent fixes, and the build fails with
-  such an error where no frame registers the fn first. Two changes make more of them run instead:
+  member (`a.base()` through `A: Eval` with `trait Eval: Base`), a frame that registered the impl
+  at another instantiation than the floor's, and a public call at a wrapper that a bound names
+  (`Tr::f(&Box::new(expr))` with `impl<T: Tr> Tr for Box<T>` and `Box<Expr>: Tr`). Such programs
+  compiled, and panicked past the floor. Now each of these is followed, with the types the descent
+  fixes, and the build fails with such an error where no frame registers the fn first. Three
+  changes make more of them run instead:
   - an impl whose ranked frames cannot register their own fn (a side bound its chain needs cannot
     be copied to it) registers it in its public impl, on entry. So a descent of calls on `Self`
     from there finds it;
+  - the public impl of an impl with a bare-param cyclic bound (`impl<T: Tr> Tr for Box<T>`)
+    registers, besides its own fn, that of the parameter (`T: Tr`), which it can name. So a call at
+    `Box<Expr>` finds `Expr`'s fn at a floor one rank down, at any `recurse_level` and at a type no
+    bound names too. A floor further down, below wrapper frames only, is the error above: at
+    `recurse_level = 2` for a call at `Option<Box<Expr>>`, with a note of the level from which a
+    frame of a member comes first;
   - a frame registers the types further down the cycle that its chain reaches and another frame
     needs, as in the entry above. With `impl Eval for Expr where Term: Size<Leaf>` and
     `impl<T> Size<T> for Term where Expr: Eval, T::Out: Clone`, `Expr` cannot register

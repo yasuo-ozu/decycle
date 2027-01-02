@@ -31,10 +31,17 @@
 //! The key each frame registers is compared with the floor's at the instantiation the descent
 //! fixes. So a frame that registers the same impl at another instantiation does not count.
 //!
-//! Not followed: a call through a bare-param bound from a public entry at an instantiation no
-//! module bound names (`impl<T: Cb> Ca for Wrap<T>` entered as `Wrap<Wrap<Leaf>>`), and the
-//! method-level shapes. These are the documented limits of the registry (a closure, a generic
-//! method reached from a non-generic caller, a bare-param impl).
+//! A public entry at a wrapper that a bound names (`Tr::f(&Box::new(expr))` with `Box<Expr>: Tr`)
+//! runs only wrapper frames down to the types below it, which register nothing. Its final impl
+//! registers its own key and those of the types its bare-param bounds reach, one rank down
+//! (`entry_param_targets`). Such an entry is followed too (`EntryInto`), from the chain of the
+//! bound that names it.
+//!
+//! Not followed: a public entry at a wrapper's instantiation that no module bound names
+//! (`impl<T: Cb> Ca for Wrap<T>` entered as `Wrap<Wrap<Wrap<Leaf>>>`), and the method-level shapes.
+//! These are the documented limits of the registry (a closure, a generic method reached from a
+//! non-generic caller, a bare-param impl entered where no bound names it). A floor one rank below
+//! such an entry is covered all the same, by the final impl's registrations.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -90,9 +97,7 @@ pub(super) fn analyze(
                 .enumerate()
                 .map(move |(index, im)| (trait_, index, im))
         })
-        .map(|(trait_, index, im)| {
-            Node::new(trait_, index, im, table, settled, &heads, recurse_level)
-        })
+        .map(|(trait_, index, im)| Node::new(trait_, index, im, table, settled, &heads))
         .collect();
     let mut coverage = Coverage::default();
     for node in &mut nodes {
@@ -103,6 +108,7 @@ pub(super) fn analyze(
         }
     }
     let callers = callers(&nodes);
+    let entries = entries_into(&nodes);
 
     // The calls whose floor key the calling frame does not register itself.
     let open: Vec<(usize, usize)> = nodes
@@ -111,12 +117,18 @@ pub(super) fn analyze(
         .flat_map(|(y, node)| (0..node.calls.len()).map(move |c| (y, c)))
         .filter(|&(y, c)| {
             let (node, call) = (&nodes[y], &nodes[y].calls[c]);
-            call.dist <= recurse_level
-                && nodes
-                    .iter()
-                    .any(|x| may_unify(&call.key, node.nvars, &x.header, x.nvars))
-                && !node.regs.contains(&call.key)
-                && !(call.dist == recurse_level && node.entry_regs.contains(&call.key))
+            let reached = nodes
+                .iter()
+                .any(|x| may_unify(&call.key, node.nvars, &x.header, x.nvars));
+            let through_wrapper = call
+                .above
+                .iter()
+                .any(|&(a, r)| r == recurse_level && !node.calls[a].on_entry.contains(&call.key));
+            reached
+                && ((call.dist <= recurse_level
+                    && !node.regs.contains(&call.key)
+                    && !(call.dist == recurse_level && node.entry_regs.contains(&call.key)))
+                    || through_wrapper)
         })
         .collect();
 
@@ -126,7 +138,7 @@ pub(super) fn analyze(
         .into_iter()
         .filter(|&(y, c)| {
             matches!(
-                search(&nodes, &callers, y, c, recurse_level),
+                search(&nodes, &callers, &entries, y, c, recurse_level),
                 Verdict::Uncovered(_)
             )
         })
@@ -147,16 +159,34 @@ pub(super) fn analyze(
             coverage.extra.insert(node.key(), extra);
         }
     }
-
     let aliases = Aliases::of(&heads);
     let mut reported: HashSet<(usize, usize)> = HashSet::new();
     for (y, c) in open {
-        if nodes[y].regs.contains(&nodes[y].calls[c].key) {
-            continue; // registered by what `further_down` added
-        }
-        let Verdict::Uncovered(witness) = search(&nodes, &callers, y, c, recurse_level) else {
+        // Registered by what `further_down` added, if `search` finds it covered now.
+        let Verdict::Uncovered(witness) = search(&nodes, &callers, &entries, y, c, recurse_level)
+        else {
             continue;
         };
+        let hint_for = |nodes: &[Node]| {
+            (recurse_level + 1..=recurse_level + HINT_LEVELS).find(|&level| {
+                (level..=level + HINT_LEVELS)
+                    .all(|l| matches!(search(nodes, &callers, &entries, y, c, l), Verdict::Covered))
+            })
+        };
+        if let Some((wy, wa)) = witness.as_ref().and_then(|w| w.wrapper) {
+            if !reported.insert((wy, usize::MAX - nodes[wy].calls[wa].origin)) {
+                continue;
+            }
+            let hint = hint_for(&nodes);
+            report_entry(
+                &nodes[wy],
+                &nodes[wy].calls[wa],
+                &nodes[y].calls[c],
+                hint,
+                &aliases,
+            );
+            continue;
+        }
         // A wrapper's frames run only below a frame that names the wrapper, and its `Self` is a
         // type of that frame's chain. So the error goes to the bound that names it: the first call
         // up the descent from a frame that is no wrapper.
@@ -172,10 +202,7 @@ pub(super) fn analyze(
         if !reported.insert((ry, nodes[ry].calls[rc].origin)) {
             continue;
         }
-        let hint = (recurse_level + 1..=recurse_level + HINT_LEVELS).find(|&level| {
-            (level..=level + HINT_LEVELS)
-                .all(|l| matches!(search(&nodes, &callers, y, c, l), Verdict::Covered))
-        });
+        let hint = hint_for(&nodes);
         let entry = witness.map(|w| &nodes[w.entry]);
         report(
             &nodes[ry],
@@ -226,6 +253,12 @@ struct Call {
     origin: usize,
     /// The obligation, as the impl spells it.
     obligation: (Ident, Type, Vec<GenericArgument>),
+    /// The wrappers of the same chain above it: `(call, ranks from it to this one)`. A public entry
+    /// at one of them reaches this type through wrapper frames only.
+    above: Vec<(usize, usize)>,
+    /// Should a run enter the cycle at this type, what its final impl registers: its own key, and
+    /// the types of the chain its bare-param bounds reach, one rank down.
+    on_entry: Vec<Term>,
 }
 
 /// What a call comes from.
@@ -244,7 +277,6 @@ impl<'a> Node<'a> {
         table: &Table,
         settled: &wrapper::Settled,
         heads: &HashSet<Ident>,
-        recurse_level: usize,
     ) -> Self {
         let vars: HashMap<String, usize> = im
             .generics
@@ -303,17 +335,26 @@ impl<'a> Node<'a> {
         }
         node.regs = regs;
 
-        let mut calls = Vec::new();
+        let mut calls: Vec<Call> = Vec::new();
         let body = Body::of(im);
         for cb in cyclic_where_bounds(im, table) {
             let origin = node.origins.len();
-            for ChainEntry {
-                trait_ident: tr,
-                ty,
-                targs,
-                dist,
-                root_super,
-            } in chain(im, &cb, table, heads, recurse_level)
+            // Past `recurse_level` too: a public entry at a wrapper of the chain reaches types
+            // further down than the frame naming it does.
+            let entries = chain(im, &cb, table, heads, usize::MAX);
+            // The call each entry of the chain became.
+            let mut call_of: Vec<Option<usize>> = vec![None; entries.len()];
+            for (
+                k,
+                ChainEntry {
+                    trait_ident: tr,
+                    ty,
+                    targs,
+                    dist,
+                    root_super,
+                    ..
+                },
+            ) in entries.iter().cloned().enumerate()
             {
                 // A supertrait method, called on the bound's type only by name.
                 if root_super && !body.may_call(&tr, table) {
@@ -328,13 +369,38 @@ impl<'a> Node<'a> {
                 {
                     continue;
                 }
+                call_of[k] = Some(calls.len());
                 calls.push(Call {
+                    on_entry: vec![key.clone()],
                     key,
                     dist,
                     via_self: false,
                     origin,
                     obligation: (tr, ty, targs),
+                    above: Vec::new(),
                 });
+            }
+            // A public entry at a wrapper of the chain runs only wrapper frames down to the types
+            // below it, which register nothing. Its final impl registers its own key and the
+            // types its bare-param bounds reach.
+            for (k, e) in entries.iter().enumerate() {
+                let Some(ck) = call_of[k] else {
+                    continue;
+                };
+                let mut at = e.parent;
+                while let Some(a) = at {
+                    if let Some(ca) = call_of[a] {
+                        let r = e.dist - entries[a].dist;
+                        calls[ck].above.push((ca, r));
+                    }
+                    at = entries[a].parent;
+                }
+                if let Some(cp) = e.parent.and_then(|a| call_of[a]) {
+                    if e.via_param {
+                        let key = calls[ck].key.clone();
+                        calls[cp].on_entry.push(key);
+                    }
+                }
             }
             node.origins.push(Origin::Bound(Box::new(cb)));
         }
@@ -350,6 +416,8 @@ impl<'a> Node<'a> {
                     via_self: true,
                     origin,
                     obligation: (tr, im.self_ty.as_ref().clone(), targs),
+                    above: Vec::new(),
+                    on_entry: Vec::new(),
                 });
             }
         }
@@ -396,7 +464,9 @@ fn all_ranked_supers(
 /// A bare parameter of `im`, or `Self`, is not followed: the caller chooses it.
 ///
 /// Each type comes with the rank distance from `im`'s frame, and whether it is a supertrait of the
-/// bound's own trait on the bound's own type, which `im`'s body calls only by name.
+/// bound's own trait on the bound's own type, which `im`'s body calls only by name. Further down,
+/// a supertrait of a type that a wrapper's impl reaches is followed only when that impl's body may
+/// call its methods.
 fn chain(
     im: &ItemImpl,
     cb: &CyclicBound,
@@ -405,7 +475,7 @@ fn chain(
     max_dist: usize,
 ) -> Vec<ChainEntry> {
     let own = crate::names::type_param_idents(&im.generics);
-    let mut out = Vec::new();
+    let mut out: Vec<ChainEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut todo = vec![(
         cb.trait_ident.clone(),
@@ -413,8 +483,13 @@ fn chain(
         cb.targs.clone(),
         1,
         false,
+        None,
+        false,
+        None,
     )];
-    while let Some((tr, ty, targs, dist, root_super)) = todo.pop() {
+    // The body of each wrapper impl reached, by its index in `impls`.
+    let mut bodies: HashMap<(String, usize), Body> = HashMap::new();
+    while let Some((tr, ty, targs, dist, root_super, parent, via_param, caller)) = todo.pop() {
         if dist > max_dist || seen.len() >= CHAIN_CAP {
             continue;
         }
@@ -436,10 +511,26 @@ fn chain(
         let Some((trait_, _, impls)) = table.get(&tr) else {
             continue;
         };
+        let here = out.len();
         for (sup, sargs) in wrapper::ranked_supers(trait_, &targs, table) {
-            todo.push((sup, ty.clone(), sargs, dist, dist == 1));
+            // The wrapper impl whose frame reached this type calls it by its body.
+            let called = caller.as_ref().map_or(true, |k: &(String, usize)| {
+                bodies.get(k).map_or(true, |b| b.may_call(&sup, table))
+            });
+            if called {
+                todo.push((
+                    sup,
+                    ty.clone(),
+                    sargs,
+                    dist,
+                    dist == 1,
+                    parent,
+                    false,
+                    caller.clone(),
+                ));
+            }
         }
-        for cand in impls {
+        for (ix, cand) in impls.iter().enumerate() {
             if !impl_has_bare_param_cyclic_bound(cand, table) {
                 continue;
             }
@@ -456,10 +547,19 @@ fn chain(
             if vars.iter().any(|v| !subst.contains_key(&v.to_string())) {
                 continue;
             }
+            let at = (tr.to_string(), ix);
+            bodies.entry(at.clone()).or_insert_with(|| Body::of(cand));
+            // What the wrapper's final impl registers on entry, besides its own `Self: T`.
+            let on_entry: Vec<String> = entry_param_targets(cand, table)
+                .iter()
+                .map(|e| format!("{}|{}", e.trait_ident, quote!(#{&e.target})))
+                .collect();
             for (target, rtr, rargs, _) in wrapper::cyclic_requirements(cand, table, heads) {
                 if !wrapper::mentions(&target, &vars) && !wrapper::mentions_self(&target) {
                     continue; // the same at every instantiation: the impl's own `Node` has it
                 }
+                let registered_on_entry =
+                    on_entry.contains(&format!("{}|{}", rtr, quote!(#target)));
                 let target = crate::unify::substitute(
                     &subst_bare_self_in_type(&target, &cand.self_ty),
                     &subst,
@@ -470,6 +570,9 @@ fn chain(
                     apply_targs_subst(&rargs, &subst),
                     dist + 1,
                     false,
+                    Some(here),
+                    registered_on_entry,
+                    Some(at.clone()),
                 ));
             }
         }
@@ -479,12 +582,15 @@ fn chain(
             targs,
             dist,
             root_super,
+            parent,
+            via_param,
         });
     }
     out
 }
 
 /// One type `chain` reaches.
+#[derive(Clone)]
 struct ChainEntry {
     trait_ident: Ident,
     ty: Type,
@@ -492,6 +598,11 @@ struct ChainEntry {
     dist: usize,
     /// A supertrait of the bound's trait, on the bound's type.
     root_super: bool,
+    /// The wrapper whose impl's bounds reach it, by its index among the entries: a supertrait
+    /// shares its type's.
+    parent: Option<usize>,
+    /// The parent wrapper's final impl registers it on a public entry (`entry_param_targets`).
+    via_param: bool,
 }
 
 /// What `node`'s frames can register further down the cycle that one of the `open` calls (each
@@ -649,6 +760,41 @@ struct Witness {
     entry: usize,
     /// Its calls, from the one that reaches the floor up: `(node, index of the call)`.
     calls: Vec<(usize, usize)>,
+    /// When it enters at a wrapper a bound names: the node of the bound, and the wrapper's call.
+    wrapper: Option<(usize, usize)>,
+}
+
+/// A public entry at a wrapper that a bound of `node` names (its call `wrapper`), which reaches a
+/// frame of another node through wrapper frames only, by the call `reach`, `r` ranks down.
+struct EntryInto {
+    node: usize,
+    wrapper: usize,
+    reach: usize,
+    r: usize,
+}
+
+/// For each node, the public entries at wrappers that may reach one of its frames.
+fn entries_into(nodes: &[Node]) -> Vec<Vec<EntryInto>> {
+    let mut out: Vec<Vec<EntryInto>> = (0..nodes.len()).map(|_| Vec::new()).collect();
+    for (w, node) in nodes.iter().enumerate() {
+        for (c, call) in node.calls.iter().enumerate() {
+            for &(a, r) in &call.above {
+                for (x, target) in nodes.iter().enumerate() {
+                    if !target.bare
+                        && may_unify(&call.key, node.nvars, &target.header, target.nvars)
+                    {
+                        out[x].push(EntryInto {
+                            node: w,
+                            wrapper: a,
+                            reach: c,
+                            r,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A state of the search, by depth and key.
@@ -677,12 +823,24 @@ struct State {
 fn search(
     nodes: &[Node],
     callers: &[Vec<(usize, usize)>],
+    entries: &[Vec<EntryInto>],
     y: usize,
     c: usize,
     recurse_level: usize,
 ) -> Verdict {
     let node = &nodes[y];
     let call = &node.calls[c];
+    // A public entry at a wrapper `recurse_level` ranks above the floor, in the call's own chain:
+    // only wrapper frames run between them.
+    for &(a, r) in &call.above {
+        if r == recurse_level && !node.calls[a].on_entry.contains(&call.key) {
+            return Verdict::Uncovered(Some(Witness {
+                entry: y,
+                calls: vec![(y, c)],
+                wrapper: Some((y, a)),
+            }));
+        }
+    }
     let start = State {
         node: y,
         params: (0..node.nvars).map(Term::Var).collect(),
@@ -699,6 +857,17 @@ fn search(
     };
     layers.entry(call.dist).or_default().insert(key, state);
     let mut visited = 0usize;
+    // The descent from the state at `at` down to the floor: its calls, from the floor up.
+    let descent = |below: &HashMap<At, (At, (usize, usize))>, mut at: At| {
+        let mut calls = Vec::new();
+        while let Some((next, link)) = below.get(&at) {
+            calls.push(*link);
+            at = next.clone();
+        }
+        calls.push((y, c));
+        calls.reverse();
+        calls
+    };
     while let Some((depth, layer)) = layers.pop_first() {
         for (key, state) in layer {
             visited += 1;
@@ -706,6 +875,22 @@ fn search(
                 return Verdict::Uncovered(None);
             }
             let here = &nodes[state.node];
+            if depth < recurse_level {
+                // A public entry at a wrapper, whose wrapper frames reach this frame.
+                if let Some(e) = entered_through_wrapper(
+                    nodes,
+                    &entries[state.node],
+                    &state,
+                    depth,
+                    recurse_level,
+                ) {
+                    return Verdict::Uncovered(Some(Witness {
+                        entry: e.node,
+                        calls: descent(&below, (depth, key)),
+                        wrapper: Some((e.node, e.wrapper)),
+                    }));
+                }
+            }
             if depth == recurse_level {
                 // A public entry: its final impl's registrations count too. A bare-param impl
                 // entered at an instantiation no module bound names is the registry's documented
@@ -721,18 +906,10 @@ fn search(
                     .chain(state.pending.iter().cloned())
                     .any(|k| k == state.floor)
                 {
-                    // The descent, read back down from its entry.
-                    let mut at = (depth, key);
-                    let mut calls = Vec::new();
-                    while let Some((next, link)) = below.get(&at) {
-                        calls.push(*link);
-                        at = next.clone();
-                    }
-                    calls.push((y, c));
-                    calls.reverse();
                     return Verdict::Uncovered(Some(Witness {
                         entry: state.node,
-                        calls,
+                        calls: descent(&below, (depth, key)),
+                        wrapper: None,
                     }));
                 }
                 continue;
@@ -765,6 +942,41 @@ fn search(
         }
     }
     Verdict::Covered
+}
+
+/// A public entry at a wrapper among `entries` that reaches the frame `state` stands for, `depth`
+/// ranks above the floor, with neither its final impl nor a frame on the way registering the
+/// floor's key.
+fn entered_through_wrapper<'e>(
+    nodes: &[Node],
+    entries: &'e [EntryInto],
+    state: &State,
+    depth: usize,
+    recurse_level: usize,
+) -> Option<&'e EntryInto> {
+    let here = &nodes[state.node];
+    let base = vars_of(state);
+    entries.iter().find(|e| {
+        if e.r != recurse_level - depth {
+            return false;
+        }
+        let by = &nodes[e.node];
+        let mut u = Unifier::default();
+        u.fresh(base + by.nvars);
+        if !u.unify(
+            &shift(&by.calls[e.reach].key, base),
+            &instantiate(&here.header, &state.params),
+        ) {
+            return false;
+        }
+        let floor = u.resolve(&state.floor);
+        !by.calls[e.wrapper]
+            .on_entry
+            .iter()
+            .map(|k| u.resolve(&shift(k, base)))
+            .chain(state.pending.iter().map(|k| u.resolve(k)))
+            .any(|k| k == floor)
+    })
 }
 
 /// The frame of `caller` (node `w`) whose call `up` reached the frame `state` stands for, or
@@ -1720,6 +1932,34 @@ fn report(
             note =? hint_note
         ),
     }
+}
+
+/// The error for a public entry at the wrapper of `node`'s call `wrapper`, whose run reaches the
+/// floor of `floor` with no re-entry fn registered. Only wrapper frames run between them, and they
+/// register nothing: the wrapper's final impl registers its own fn and those of the types one rank
+/// down.
+fn report_entry(node: &Node, wrapper: &Call, floor: &Call, hint: Option<usize>, aliases: &Aliases) {
+    let shown = |(tr, ty, targs): &(Ident, Type, Vec<GenericArgument>)| {
+        let targs = (!targs.is_empty()).then(|| quote!(<#(#targs),*>));
+        aliases.shown(&quote!(#ty: #tr #targs))
+    };
+    let span = match &node.origins[wrapper.origin] {
+        Origin::Bound(cb) => quote!(#{&cb.target}),
+        Origin::SelfCall => quote!(#{&node.im.self_ty}),
+    };
+    let depth = "set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)";
+    let help = match hint {
+        Some(level) => format!(
+            "set `recurse_level = {level}` or more, so that a frame of a cycle member comes first, or {depth}"
+        ),
+        None => depth.to_string(),
+    };
+    emit_error!(
+        span,
+        "decycle: past the floor, a run that enters the cycle at `{}` finds no re-entry fn for `{}` and panics: the frames of the wrappers in between register nothing, and the wrapper's own impl registers only its own fn and those of the types one rank down",
+        shown(&wrapper.obligation), shown(&floor.obligation);
+        help = "{}", help
+    );
 }
 
 /// Every ident in `tokens`.

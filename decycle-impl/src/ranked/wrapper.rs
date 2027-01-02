@@ -10,7 +10,7 @@
 //!
 //! * **The wrapper stays ranked.** `peel` keeps `(B, crate::other::Leaf): Loop` next to the member
 //!   when an impl taken over implements the wrapper's outer shape. What that impl demands of the
-//!   other parts becomes premises (`crate::other::Leaf: Loop`, see `kept_whole_premises`). The
+//!   other parts becomes premises (`crate::other::Leaf: Loop`, see `kept_whole_demands`). The
 //!   bound is an edge like any other: rank-lowered in the inductive copy, so a call through the
 //!   pair resolves at the frame's rank, and registered for the floor.
 //! * **Bridges.** A type the chain reaches that no impl taken over implements, and that contains
@@ -1007,26 +1007,48 @@ pub(crate) fn shape_matches(adopted: &[ItemImpl], ty: &Type, bound: &TypeParamBo
     !shape_matching_impls(adopted, ty, bound).is_empty()
 }
 
-/// What the module's own impl of a wrapper kept whole demands of the wrapper's non-member parts,
-/// as premises for the impl naming the wrapper. `(B<U>, Vec<U>): Loop`, with
-/// `impl<X: Loop, Y: Loop> Loop for (X, Y)` taken over, gives `Vec<U>: Loop`.
+/// What the module's own impl of a wrapper kept whole demands of the wrapper's parts
+/// (`kept_whole_demands`).
+pub(crate) struct WholeDemands {
+    /// Of the parts that name no member: premises for the impl naming the wrapper.
+    pub(crate) premises: Vec<(Type, TraitBound)>,
+    /// Of the parts that name a member: the routed bounds the impl puts on them, which are the
+    /// wrapper's edges to its members. `None` when they cannot all be read. Then every member
+    /// inside the wrapper is taken to be an edge.
+    pub(crate) members: Option<Vec<(Type, TraitBound)>>,
+}
+
+/// What the module's own impl of a wrapper kept whole demands of the wrapper's parts.
 ///
-/// A wrapper kept whole has its impl in the module, so its demands are known. The frame naming the
-/// wrapper registers a bridged part only where it states that part's premise (`registration_ok`).
-/// Each premise follows from the kept bound through that impl, so it narrows nothing.
+/// Of a part that names no member, a premise for the impl naming the wrapper. `(B<U>, Vec<U>):
+/// Loop`, with `impl<X: Loop, Y: Loop> Loop for (X, Y)` taken over, gives `Vec<U>: Loop`. A wrapper
+/// kept whole has its impl in the module, so its demands are known. The frame naming the wrapper
+/// registers a bridged part only where it states that part's premise (`registration_ok`). Each
+/// premise follows from the kept bound through that impl, so it narrows nothing. Premises are read
+/// only from the impl's routed bounds on its own type parameters that the match fixes. A bound with
+/// a binder or a non-type argument is skipped.
 ///
-/// Only read when exactly one impl taken over matches, and only from its routed bounds on its own
-/// type parameters that the match fixes. A bound with a binder or a non-type argument is skipped.
-pub(crate) fn kept_whole_premises(
+/// Of a part that names a member, the edge to it: `B: Loop` for the pair above. An impl that puts
+/// no bound on the part (`impl<X, Y> Loop for (X, Y)`) demands nothing of it, so the member is no
+/// edge, and its premises do not reach the impl naming the wrapper. A bound the impl puts on a
+/// member itself (`where B: Loop`) is an edge too. A routed bound on such a part that cannot be
+/// said in the terms of the wrapper (a binder, `Self`, a projection, a parameter the match leaves
+/// open, a trait named by a path) leaves the edges unread (`members` is `None`).
+///
+/// Only read when exactly one impl taken over matches. Otherwise nothing is known.
+pub(crate) fn kept_whole_demands(
     adopted: &[ItemImpl],
     ty: &Type,
     bound: &TypeParamBound,
     routed: &HashSet<Ident>,
     heads: &HashSet<Ident>,
-) -> Vec<(Type, TraitBound)> {
+) -> WholeDemands {
     let matched = shape_matching_impls(adopted, ty, bound);
     let [(im, subst)] = matched.as_slice() else {
-        return Vec::new();
+        return WholeDemands {
+            premises: Vec::new(),
+            members: None,
+        };
     };
     let params = crate::names::type_param_idents(&im.generics);
     let open: HashSet<Ident> = params
@@ -1034,21 +1056,18 @@ pub(crate) fn kept_whole_premises(
         .filter(|p| !subst.contains_key(&p.to_string()))
         .cloned()
         .collect();
-    let mut out: Vec<(Type, TraitBound)> = Vec::new();
-    let mut push = |param: &Ident, b: &TypeParamBound| {
-        let TypeParamBound::Trait(tb) = b else {
-            return;
-        };
-        if tb.lifetimes.is_some()
-            || !crate::names::is_routed_bound(b, routed)
-            || open.contains(param)
-        {
-            return;
-        }
-        let target = crate::unify::substitute(&pq!(#param), subst);
-        if !crate::names::bare_named_in(&target, &|i| heads.contains(i)).is_empty() {
-            return; // a member: the peel's edge
-        }
+    // The parameters that stand for a part naming a member.
+    let member_params: HashSet<Ident> = params
+        .iter()
+        .filter(|p| {
+            let part = crate::unify::substitute(&pq!(#p), subst);
+            crate::names::names_bare(&part, heads)
+        })
+        .cloned()
+        .collect();
+    // `tb` in bare spelling, with the match applied to its arguments. `None` for a non-type
+    // argument, or one naming a parameter the match leaves open.
+    let in_wrapper_terms = |tb: &TraitBound| -> Option<TraitBound> {
         let mut tb = tb.clone();
         crate::names::strip_leading_self(&mut tb.path);
         if let PathArguments::AngleBracketed(ab) =
@@ -1056,36 +1075,100 @@ pub(crate) fn kept_whole_premises(
         {
             for arg in ab.args.iter_mut() {
                 let GenericArgument::Type(t) = arg else {
-                    return;
+                    return None;
                 };
                 if mentions(t, &open) {
-                    return;
+                    return None;
                 }
                 *t = crate::unify::substitute(t, subst);
             }
         }
-        out.push((target, tb));
+        Some(tb)
+    };
+    let mut premises: Vec<(Type, TraitBound)> = Vec::new();
+    let mut members: Option<Vec<(Type, TraitBound)>> = Some(Vec::new());
+    let mut read = |bounded: &Type, b: &TypeParamBound, binder: bool| {
+        let TypeParamBound::Trait(tb) = b else {
+            return;
+        };
+        let routed_bare = crate::names::is_routed_bound(b, routed);
+        let member_part = mentions_self(bounded)
+            || mentions(bounded, &member_params)
+            || crate::names::names_bare(&crate::unify::substitute(bounded, subst), heads);
+        if !member_part {
+            if binder
+                || tb.lifetimes.is_some()
+                || !routed_bare
+                || !is_bare_param(bounded, &params)
+                || mentions(bounded, &open)
+            {
+                return;
+            }
+            if let Some(tb) = in_wrapper_terms(tb) {
+                premises.push((crate::unify::substitute(bounded, subst), tb));
+            }
+            return;
+        }
+        // A part naming a member. A trait the cycle does not rank (`X: Clone`) is no edge.
+        let names_routed = tb
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| routed.contains(&s.ident));
+        if !matches!(tb.modifier, TraitBoundModifier::None) || !names_routed {
+            return;
+        }
+        let edge = (routed_bare
+            && !binder
+            && tb.lifetimes.is_none()
+            && !mentions_self(bounded)
+            && !mentions(bounded, &open)
+            && !projects(bounded, &params))
+        .then(|| {
+            Some((
+                crate::unify::substitute(bounded, subst),
+                in_wrapper_terms(tb)?,
+            ))
+        })
+        .flatten();
+        match (edge, &mut members) {
+            (Some(edge), Some(list)) => list.push(edge),
+            _ => members = None,
+        }
     };
     for tp in im.generics.type_params() {
+        let param: Type = pq!(#{&tp.ident});
         for b in &tp.bounds {
-            push(&tp.ident, b);
+            read(&param, b, false);
         }
     }
     for pt in crate::names::type_predicates(&im.generics) {
-        if pt.lifetimes.is_some() {
-            continue;
-        }
-        if !is_bare_param(&pt.bounded_ty, &params) {
-            continue;
-        }
-        let Type::Path(TypePath { path, .. }) = &pt.bounded_ty else {
-            continue;
-        };
         for b in &pt.bounds {
-            push(&path.segments[0].ident, b);
+            read(&pt.bounded_ty, b, pt.lifetimes.is_some());
         }
     }
-    out
+    WholeDemands { premises, members }
+}
+
+/// Whether `ty` holds a projection (`X::Out`, `<X as Tr>::Out`) that one of `params` could be
+/// under. The match replaces a parameter only where it is the whole type.
+fn projects(ty: &Type, params: &HashSet<Ident>) -> bool {
+    struct V<'a>(&'a HashSet<Ident>, bool);
+    impl<'ast> syn::visit::Visit<'ast> for V<'_> {
+        fn visit_type_path(&mut self, tp: &'ast TypePath) {
+            if tp.qself.is_some()
+                || (tp.path.segments.len() > 1
+                    && tp.path.leading_colon.is_none()
+                    && self.0.contains(&tp.path.segments[0].ident))
+            {
+                self.1 = true;
+            }
+            syn::visit::visit_type_path(self, tp);
+        }
+    }
+    let mut v = V(params, false);
+    syn::visit::Visit::visit_type(&mut v, ty);
+    v.1
 }
 
 /// The impls taken over that implement the outer shape of `ty` for `bound`, each with its match.

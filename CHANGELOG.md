@@ -82,6 +82,27 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   A call that names no type (`Tr::<A>::run(a, 0)`) and a method call still go to the ranked twin:
   decycle cannot tell from the syntax whether they are calls on a member. Name the type there, or
   the trait by its path.
+- **Ranked: a bound on a wrapper the module implements asks of the members only what the
+  wrapper's impl needs.** Take `impl<T, X, Y> Size<T> for (X, Y)`, which needs nothing of its
+  elements, and `impl<T> Size<T> for Expr where (Term, u8): Size<T>`, on a cycle with
+  `impl<T> Size<T> for Term where Expr: Size<T>, T: Clone`. The engine kept the bound on the pair,
+  but also read it as the bound `Term: Size<T>`. So `Expr`'s impl took `Term`'s `T: Clone`, and
+  `Expr.size(&Bare, 5)` failed with `E0277` (`Bare: Clone`), though the program compiles without
+  decycle. Now a member inside such a wrapper is bounded only as the wrapper's impl bounds it: not
+  at all for `impl<T, X, Y>`, `Term: Size<T>` for `impl<T, X: Size<T>, Y>`, and `Term: Other<T>`
+  for `impl<T, X: Other<T>, Y>`. The last used to be read as `Term: Size<T>` too, and failed to
+  compile. When decycle cannot read what the impl needs of a member, every member inside the
+  wrapper is bounded, as before. So is a member that a body calls itself (`B.step(n)` beside
+  `(Leaf, B): Loop`), as Rust needs `B: Loop` there.
+- **A premise is copied by parameter name only where the cycle maps the parameter to itself.**
+  Take `impl<T> Tr for A<T> where B<u8>: Tr, T: Clone`, `impl Tr for B<u8>`, and
+  `impl<T> Tr for B<(T, u16)> where A<u16>: Tr`. The last one reaches `A<u16>`, so it needs
+  `u16: Clone`. Both engines also copied `A`'s `T: Clone` to it, since it names a parameter `T`
+  too, though its `T` is not `A`'s. So `B::<(Bare, u16)>(PhantomData).f(3)` failed with `E0599`
+  (`Bare: Clone` is not satisfied), though the program compiles without decycle. Now a premise is
+  copied as written only along bounds that map each parameter it names to the parameter of the
+  same name. Otherwise it is carried along the bounds with the parameters mapped, as before. Giving
+  the parameters different names was the workaround.
 
 ## [0.9.2] — 2027-01-02
 

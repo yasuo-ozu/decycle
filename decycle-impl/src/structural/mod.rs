@@ -291,8 +291,9 @@ fn expand(
 ///   `cycle_edges`).
 /// - By name, per trait: an impl takes the premises of the impls of its trait that its bounds
 ///   reach, which in a cycle are all of them unless a wrapper cuts the way. A predicate goes only
-///   into an impl that declares all its parameters. A `Self`-mentioning one is never shared. This
-///   covers bounds the first pass cannot match.
+///   into an impl that declares all its parameters, and only along bounds that map them to
+///   themselves. A `Self`-mentioning one is never shared. This covers a header the first pass
+///   cannot match, when it is spelled as the bound is.
 ///
 /// Cycles share no impl, so each is handled on its own.
 fn share_cycle_premises(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool {

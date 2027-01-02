@@ -767,8 +767,8 @@ fn process_module_inner(
     let keep_whole = |ty: &Type, bound: &TypeParamBound| {
         crate::ranked::finalize::wrapper::shape_matches(&adopted, ty, bound)
     };
-    let whole_premises = |ty: &Type, bound: &TypeParamBound| {
-        crate::ranked::finalize::wrapper::kept_whole_premises(
+    let whole_demands = |ty: &Type, bound: &TypeParamBound| {
+        crate::ranked::finalize::wrapper::kept_whole_demands(
             &adopted,
             ty,
             bound,
@@ -785,7 +785,7 @@ fn process_module_inner(
                 &cycle_self_heads,
                 &|ty| is_local_impl_bound_target(ty, &impl_type_params),
                 &keep_whole,
-                &whole_premises,
+                &whole_demands,
             );
         }
     }

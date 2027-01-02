@@ -1,40 +1,14 @@
 //! Small directed graphs over `safegraph`, from which the passes read a module's cycles.
 //!
-//! Every graph here is built by `compose` from a node list and edges between node positions, and
-//! read back by position. `VecGraph` indices are not stable across removals, but nothing is ever
-//! removed here, so a node's position is its insertion index.
+//! Each pass builds its graph in `scope_mut`, inserting its nodes and the edges between them, and
+//! these helpers read one back by position. `VecGraph` indices are not stable across removals, but
+//! nothing is ever removed here, so a node's position is its insertion index.
 
 use safegraph::graph::Graph;
 use safegraph::VecGraph;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
 
-/// A graph of `nodes`, inserted in the order given, and `edges` between them by node position, in
-/// the order given. An edge referring to an absent position is dropped.
-pub(crate) fn compose<N: Debug + 'static, E: Debug + 'static>(
-    nodes: impl IntoIterator<Item = N>,
-    edges: impl IntoIterator<Item = (usize, usize, E)>,
-) -> VecGraph<N, E> {
-    let mut out = VecGraph::default();
-    out.scope_mut(|mut ctx| {
-        let index: Vec<_> = nodes
-            .into_iter()
-            .map(|n| {
-                ctx.insert_node(n)
-                    .expect("insertion into a fresh VecGraph cannot fail")
-            })
-            .collect();
-        for (from, to, kind) in edges {
-            if let (Some(a), Some(b)) = (index.get(from), index.get(to)) {
-                ctx.insert_edge(kind, [*a, *b])
-                    .expect("both endpoints exist");
-            }
-        }
-    });
-    out
-}
-
-/// The inverse of `compose`: the nodes in order, and the edges by node position.
+/// The nodes in insertion order, and the edges by node position.
 pub(crate) fn decompose<N: Clone + 'static, E: Clone + 'static>(
     graph: &VecGraph<N, E>,
 ) -> (Vec<N>, Vec<(usize, usize, E)>) {

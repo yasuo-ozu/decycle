@@ -1,6 +1,8 @@
-//! Unit tests of the obligation graph (`analyze_module`, `cyclic_subgraph`).
+//! Unit tests of the obligation graph (`analyze_module`, `cyclic_subgraph`), and of `rebuild`
+//! where an engine would hide its output.
 
 use super::{analyze_module, cyclic_subgraph};
+use crate::written::written;
 use proc_macro2::Ident;
 use safegraph::graph::Graph;
 use safegraph::VecGraph;
@@ -315,10 +317,15 @@ fn cyclic_subgraph_keeps_same_named_nodes_distinct() {
     use proc_macro2::Span;
 
     // a0 <-> b is a real cycle; a1 (same NAME as a0) is an isolated bystander.
-    let g: VecGraph<Ident, ()> = crate::graph::compose(
-        ["A", "B", "A"].map(|name| Ident::new(name, Span::call_site())),
-        [(0, 1, ()), (1, 0, ())],
-    );
+    let mut g: VecGraph<Ident, ()> = VecGraph::default();
+    g.scope_mut(|mut ctx| {
+        let [a0, b, _a1] = ["A", "B", "A"].map(|name| {
+            ctx.insert_node(Ident::new(name, Span::call_site()))
+                .unwrap()
+        });
+        ctx.insert_edge((), [a0, b]).unwrap();
+        ctx.insert_edge((), [b, a0]).unwrap();
+    });
 
     let cyc = cyclic_subgraph(&g);
     let mut nodes: Vec<String> = cyc.nodes().map(|n| n.to_string()).collect();
@@ -596,4 +603,135 @@ fn a_leading_colon_is_a_path() {
         vec![("Stmt".into(), "Expr".into())],
         "`Stmt: ::Tr` is no edge"
     );
+}
+
+/// `rebuild` over the graph `analyze_items` gives for `module` and the traits `listed`.
+fn rebuilt(module: syn::ItemMod, listed: &[syn::Path]) -> String {
+    use template_quote::ToTokens;
+    let traits = listed.iter().cloned().map(super::PathKey::from).collect();
+    let items = &module.content.as_ref().unwrap().1;
+    let graph = super::analyze_items(items, &traits, super::peel_generic_args);
+    match super::rebuild(module.clone(), &graph, &parse_quote!(::decycle)) {
+        Ok(m) => m.to_token_stream().to_string(),
+        Err(out) => panic!("{out}"),
+    }
+}
+
+/// A bound written with `Self` is written with the impl's type in its place (`Box<Self>: Tr` is
+/// `Box<List>: Tr`), as the graph holds it: the ranked engine takes only that spelling. A `Self`
+/// in the header's trait arguments is written as the self type too. A premise stays as written,
+/// `Self` and all. (Both engines read this module as a cycle, so the test reads the rebuild.)
+#[test]
+fn rebuild_writes_self_as_the_impls_type() {
+    use template_quote::ToTokens;
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct List;
+            impl crate::outer::Tr<Self> for self::List
+            where
+                Box<Self>: crate::outer::Tr<Self>,
+                Vec<Self>: Clone,
+            {}
+        }
+    };
+    let expected: syn::ItemMod = parse_quote! {
+        mod m {
+            #[decycle] use crate::outer::Tr;
+            pub struct List;
+            impl Tr<List> for List
+            where
+                Vec<Self>: Clone,
+                Box<List>: Tr<List>
+            {}
+        }
+    };
+    assert_eq!(
+        rebuilt(m, &[parse_quote!(crate::outer::Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// A self type that leaves a lifetime out (`Sub<'_>`, `Leaf<&u8>`) cannot be written in a where
+/// clause, so a `Self` in a bound is written as that type with its lifetimes named, and the header
+/// declares them. It used to be written `Sub<'_>`, which a where clause does not allow (`E0637`).
+/// `Self` in the trait's arguments is written so too: written `Sub<'_>`, it would have been a
+/// lifetime of its own, and the impl one for more types than it was written for. An impl whose
+/// bounds have no `Self` keeps its header as written.
+#[test]
+fn rebuild_names_the_lifetimes_a_self_type_leaves_out() {
+    use template_quote::ToTokens;
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl<T: Tr<u8>> Tr<u8> for Box<T> {}
+            impl Tr<u8> for Sub<'_> where Box<Self>: Tr<u8>, Self: Tr<Self> {}
+            impl Tr<Self> for Sub<'_> where Leaf<&'static u8>: Tr<u8> {}
+            impl<'a> Tr<u8> for Leaf<&u8> where Box<Self>: Tr<u8>, Sub<'a>: Tr<u8> {}
+            impl Tr<u16> for Sub<'_> where Box<Sub<'static>>: Tr<u8> {}
+        }
+    };
+    let expected: syn::ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr<X> {}
+            impl<T: Tr<u8>> Tr<u8> for Box<T> {}
+            impl<'__decycle_self_0> Tr<u8> for Sub<'__decycle_self_0>
+            where
+                Box<Sub<'__decycle_self_0>>: Tr<u8>,
+                Sub<'__decycle_self_0>: Tr<Sub<'__decycle_self_0> >
+            {}
+            impl<'__decycle_self_0> Tr<Sub<'__decycle_self_0> > for Sub<'__decycle_self_0>
+            where
+                Leaf<&'static u8>: Tr<u8>
+            {}
+            impl<'a, '__decycle_self_0> Tr<u8> for Leaf<&'__decycle_self_0 u8>
+            where
+                Box<Leaf<&'__decycle_self_0 u8> >: Tr<u8>,
+                Sub<'a>: Tr<u8>
+            {}
+            impl Tr<u16> for Sub<'_> where Box<Sub<'static> >: Tr<u8> {}
+        }
+    };
+    assert_eq!(
+        rebuilt(m, &[parse_quote!(Tr)]),
+        expected.to_token_stream().to_string()
+    );
+}
+
+/// In the graph, such a `Self` is kept: the bound's nodes are `Box<Self>: Tr` and its part
+/// `Self: Tr`, which reaches the impl. The part is kept, not trimmed, though it reaches that one
+/// impl alone: trimmed, the edge would write the header's `Sub<'_>` in a where clause.
+#[test]
+fn analyze_items_keeps_self_for_a_type_that_leaves_a_lifetime_out() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            impl Tr for Sub<'_> where Box<Self>: Tr, Self: Tr {}
+            impl<T: Tr> Tr for Box<T> {}
+        }
+    };
+    let traits = [parse_quote!(Tr)]
+        .into_iter()
+        .map(super::PathKey::new)
+        .collect();
+    let items = &m.content.as_ref().unwrap().1;
+    let graph = super::analyze_items(items, &traits, super::peel_generic_args);
+    let (nodes, edges) = crate::graph::decompose(&graph);
+    let nodes: Vec<String> = nodes
+        .iter()
+        .map(|n| {
+            let kind = if n.in_module { "impl" } else { "bound" };
+            format!("{kind} {}: {}", written(&n.ty), written(&n.trait_path))
+        })
+        .collect();
+    let edges: Vec<(usize, usize)> = edges.into_iter().map(|(a, b, ())| (a, b)).collect();
+    assert_eq!(
+        nodes,
+        [
+            "impl Sub<'_>: Tr",
+            "impl Box<T>: Tr",
+            "bound Box<Self>: Tr",
+            "bound Self: Tr",
+        ]
+    );
+    assert_eq!(edges, [(0, 2), (2, 3), (2, 1), (3, 0), (0, 3)]);
 }

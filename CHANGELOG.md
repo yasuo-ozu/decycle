@@ -3,6 +3,172 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`decycle::analysis`: the obligation graph of a set of impls, for macro authors** (behind the
+  `api` feature). `analyze_items(items, &traits, peel)` takes impls, a set of trait paths, and a
+  `peel` closure (`impl FnMut(&syn::Type) -> Vec<syn::Type>`), and returns a `Graph` (a
+  `safegraph::VecGraph`; `analysis::safegraph` is re-exported to read it). Its nodes are
+  `ObligationNode`s, each with `in_module` (`true` for an impl of the module, `false` for a bound),
+  `generics`, `ty` (a `syn::Type`), `trait_path` and `binder` (the `for<..>` of the bound a node
+  with `in_module = false` comes from). Its edges carry no data.
+  - A node with `in_module = true` for each impl of a listed trait, one per impl: the impl's header
+    as written. The where clause of its `generics` holds only the predicates that are not part of
+    the cycle (its premises). Two impls of one trait for one type (`Tr<Vec<T>>` and `Tr<Option<U>>`
+    for `A`) are two nodes, each with its own premises.
+  - Nodes with `in_module = false` for each where bound that reaches an `in_module = true` node. The
+    bound is peeled into a chain, one `in_module = false` node per part, each with the bound's trait
+    as written (associated-type constraints like `Out = u8` kept) and the impl's generics:
+    `Vec<Box<Stmt<S>>>: Parse<A>` gives `Vec<Box<Stmt<S>>>: Parse<A>` -> `Box<Stmt<S>>: Parse<A>` ->
+    `Stmt<S>: Parse<A>` -> the node of the `Stmt` impl. Within one impl, one obligation (binder,
+    type and trait) is at most one `in_module = false` node.
+  - An `in_module = false` node is trimmed when an edge to an `in_module = true` node says the same:
+    when it reaches exactly one `in_module = true` node, its type and trait are that impl's, token
+    for token, and nothing peeled below it reaches anything. The edges into it go to the
+    `in_module = true` node instead. So `Stmt: Tr` toward `impl Tr for Stmt` is an edge between two
+    `in_module = true` nodes, `Box<Stmt>: Tr` is one `in_module = false` node with an edge to the
+    node of the `Stmt` impl, and `impl<T> Tr for List<T> where List<T>: Tr` has an edge to itself. A
+    bound spelled otherwise is kept, even when it means the same: `Stmt<S>: Parse<A>` toward
+    `impl<S2, A2> Parse<A2> for Stmt<S2>`, `Stmt: Tr<Out = u8>`, or a part `Self`. So is one that
+    reaches two `in_module = true` nodes. A kept `in_module = false` node can still have the whole
+    header of an `in_module = true` node (`Wrap<Stmt>: Tr`, which reaches `impl Tr for Wrap<Stmt>`
+    and, through `Stmt`, `impl Tr for Stmt`), so a node's `in_module`, not its header, says whether
+    it is an impl.
+  - A bound under one `for<..>`, on the predicate (`for<'r> Sub<'r>: Tr<A>`) or on the bound
+    (`Leaf: for<'r> Tr<&'r u8>`), is matched like any other, its lifetimes read as fixed names:
+    `for<'r> Sub<'r>` reaches `impl<'r, A> Tr<A> for Sub<'r>`, but not
+    `impl<A> Tr<A> for Sub<'static>`. So a cycle through a type that borrows
+    (`impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A>`) is a cycle. Each of the bound's
+    `in_module = false` nodes, its peeled parts too, holds the `for<..>` in `binder`, which
+    `process_module_with_graph` writes back on the predicate. None of them is trimmed: trimmed, it
+    would be written back without its binder (`E0261`). A bound with a `for<..>` on both the
+    predicate and the bound (`E0316` in rustc) is a premise.
+  - `peel` decides the parts: given a type, it returns the types inside it to look at next.
+    `peel_generic_args(&syn::Type) -> Vec<syn::Type>` gives the path types in the generic arguments
+    of a path (`Vec<Box<Stmt>>` gives `Box<Stmt>`), and in any other type itself
+    (`[Box<Value<S>>; 2]` gives `Box<Value<S>>`, `(Stmt<S>, Leaf)` gives `Stmt<S>` and `Leaf`,
+    `<Wrap<Stmt> as Proj>::Y` gives `Wrap<Stmt>`), so every path type inside a type is looked at. A
+    closure can peel less (only `Box`, say) or name other types. A type it gives again within one
+    bound is the same candidate, peeled once, and an edge back to itself or to a candidate above it
+    on the way down is dropped, so a `peel` that gives its input back, or goes round in a circle,
+    ends and makes no loop of its own. It should return parts of its input: one that keeps
+    returning new, larger types never ends.
+  - A part reaches an `in_module = true` node when it is a path type, its path equals the node's
+    type, the traits are equal, and the two unify: one substitution of both impls' generic
+    parameters (type, const and lifetime), renamed apart first, makes the part and the bound's
+    trait the node's header, with an occurs check. So `A: Tr<V>` reaches both impls of `Tr` for `A`
+    above, and `Stmt<S, u8>: Tr<A>` reaches `impl<T, B> Tr<Vec<B>> for Stmt<u16, T>` (`S = u16`,
+    `T = u8`, `A = Vec<B>`), though neither side alone can be made the other. References,
+    pointers, slices, arrays and tuples are taken apart; any other type (`_`, `impl Trait`,
+    `dyn Trait`, a qualified path, a projection) unifies only with one spelled alike that names no
+    parameter, and a macro with nothing. `'_` and an elided lifetime unify with any lifetime.
+    When the two traits have another number of type and const arguments, only the first ones, which
+    both have, are compared, since defaults can only be a trait's last parameters: `Stmt: Tr`
+    reaches `impl Tr<u8> for Stmt` (`trait Tr<A = u8>`), and `Expr: Tr<u16>` reaches
+    `impl Tr for Expr`.
+    `Self` in a bound is the impl's own type, wherever it is, and the bound's nodes hold that type
+    in its place: in `impl Tr<Stmt> for Expr`, `Stmt: Tr<Self>` is `Stmt: Tr<Expr>`, `Wrap<Self>`
+    is `Wrap<Expr>` (which reaches `impl Tr for Wrap<Expr>`), and a whole `Self: TrB` is
+    `Expr: TrB`, a candidate like any other. A `Self` in a target's trait arguments is that
+    target's type (`impl Tr<Self> for Stmt` is `Stmt: Tr<Stmt>`). The `Self` of a projection
+    (`Self::Out`) is left as written. When the impl's type leaves a lifetime out (`Sub<'_>`,
+    `Leaf<&u8>`), `Self` is read as that type with the lifetime named (`Sub<'__decycle_self_0>`),
+    and the nodes keep `Self`: a where clause cannot have `'_` or a bare `&`. Such a part is never
+    trimmed (`Self: Tr` stays a node of its own).
+  - A bound on any type takes part, not only one on a path: on an array
+    (`[Box<Value<S>>; 2]: Parse<A>`), a tuple (`(Stmt<S>, Leaf): Parse<A>`), a reference
+    (`&Stmt: Tr`) or a qualified path (`<Wrap<Stmt> as Proj>::Y: Tr`). Such a type reaches no
+    `in_module = true` node itself, but it is peeled, and when a part reaches one, the bound is an
+    `in_module = false` node, not a premise. So a cycle through such a bound, with the trait spelled
+    by path as a derive writes it, no longer overflows (`E0275`). A custom `peel` gets these types
+    too: one that knows that `<Alias as Proj>::Y` is `Stmt` can give `Stmt`.
+
+  Paths are compared as `PathKey`s: by segment names, without generic arguments. No prefix is
+  trimmed, so `self::Stmt` and `Stmt` are two different types. `PathKey` is `#[repr(transparent)]`
+  over `syn::Path`, with `from_ref`, `from_mut`, `AsRef` and `AsMut`, and displays as its path is
+  written (`crate::m::Tr<A>`, not `crate :: m :: Tr < A >`), as do the paths in the messages of
+  `process_module_with_graph`. Spelling decides nothing else,
+  so `crate::other::Stmt` is not `Stmt`, and a type that implements two listed traits has two
+  `in_module = true` nodes: a cycle needs the same pairs to come back. A type parameter and a
+  projection (`T::Out`, `Self::Out`) reach no node, though their parts are peeled. An impl for
+  one of its own type parameters (`impl<T> Tr for T`) or for a type that is not a path
+  (`impl Tr for &T`) is no node, so the `ty` of an `in_module = true` node is always a path type.
+- **`ranked::process_module_with_graph` and `structural::process_module_with_graph`** solve the
+  cycle a `Graph` describes, not the one the module's spelling describes, so a module may spell
+  its traits by path. The impl of each `in_module = true` node, found by its whole header (generic
+  parameters, self type and trait), gets its trait spelled bare, and its self type too when that is
+  written `self::X` (node types in their arguments too). Its where clause is replaced by the node's
+  premises and one bound for each node the impl's node has an edge to: an `in_module = false`
+  node's bound as written, or an `in_module = true` node's self type and trait as written
+  (`analyze_items` makes such an edge only for a bound spelled as them, and a hand-built graph
+  should too). Each bound has the trait spelled bare, and each node type written `self::X` spelled
+  bare wherever it is in it (`[Box<self::Value<S>>; 2]` is written `[Box<Value<S>>; 2]`); nothing
+  is put in or taken out. A `Self` in a bound is written as the impl's type (`Box<Self>: Tr` in
+  `impl Tr for List` is `Box<List>: Tr`), so the ranked engine takes a cycle through `Box<Self>`,
+  on which it overflows in a plain module. So is a `Self` in a header's trait arguments
+  (`impl Tr<Stmt> for Stmt`). When the impl's type leaves a lifetime out (`Sub<'_>`), that
+  lifetime is named in the header first (`impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>`),
+  since a where clause cannot have `'_`. Each bound is located at the `where` of the impl it is
+  written into (its self type when it has none), so a diagnostic about it points into that impl,
+  not at the impl whose header it was copied from. Only nodes with `in_module = true` are matched to
+  impls, since an `in_module = false` node can have the same header. The impl's own where clause is
+  not read. An impl of the module for a type that is not a path (`(X, Y)`, `&'x X`) is no node, but
+  when its trait is a node's, that trait is spelled bare too, so the engines read the wrapper as in
+  a plain module. Then the plain engine runs.
+
+  A node type is spelled by its last segment only when it is written bare or `self::X`. Any other
+  path is left as written, in the header and in every bound: where a path leads cannot be seen from
+  inside the module, so it is not guessed. So `impl Tr for crate::other::Leaf` stays an impl for
+  `crate::other::Leaf` even in a module with a `Leaf` of its own, and `crate::ast::Expr` stays so
+  even in `mod ast`. The engines read a type spelled by path as no cycle member and emit its impl
+  as written: right off a cycle, and for a wrapper on one (`::std::boxed::Box<T>`). An impl on a
+  cycle of the graph whose self type is spelled by a path is a compile error at that self type,
+  which says to spell the module's own types bare or `self::X`; left to the engines, the cycle
+  would overflow (`E0275`).
+
+  A node's trait, and the trait of each bound written, must be routed by its last segment
+  (`#[decycle] trait` or `#[decycle] use`), and that name must be the trait. A trait spelled bare
+  or `self::Tr` is spelled by that name already. Any other path must be routed by a
+  `#[decycle] use` of the same path (`#[decycle] use ::syan::Parse;` for `::syan::Parse<A>`), or by
+  a `#[decycle] use` under another name, such as a trampoline announced with `macro_name`
+  (`#[decycle] use ::syan::__tramp_Parse as Parse;`). The trampoline is taken for any trait of that
+  name, spelled by its own path or by a re-export, since which trait it leads to cannot be seen
+  from the module, unless the module declares a trait of that name itself, or a `use` without
+  `#[decycle]` binds the name to another path (`use crate::a::Tr;` for the trait `crate::b::Tr`):
+  the name then means that other trait. A glob `use` is not seen. A path to the module's own trait
+  through the crate (`crate::ast::Tr` in `mod ast`) is not taken for it: spell it `Tr` or
+  `self::Tr`. Otherwise it is a compile error that says so, which does not suggest a
+  `#[decycle] use` of the trait's own path (the ranked engine finds no macro there when the
+  trampoline has another name); two node traits with one last segment are a compile error too.
+
+  Other limits: two node types spelled bare with one last segment (`Stmt` and `self::Stmt`), and a
+  bare spelling that would name a type parameter of the impl it is written into, are compile
+  errors. Premises are copied as written. A bound on a type parameter is copied as written too, so
+  one that spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`) is read
+  as an opt-out, and the ranked engine fails with `E0275`; spell such a bound bare (`T: Tr`). The
+  engines read the cycle from the node types a bound names, so a bound on a projection that names
+  none (`<Alias as Proj>::Y: Tr`, with `Y = Stmt`) is no cycle bound to them, even when a custom
+  `peel` puts it in the graph (`E0275`); `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header
+  (one per `#[cfg]`, say) are one node each, and take the nodes of that header in order; two or
+  more such nodes and another number of such impls are a compile error, and so is an
+  `in_module = true` node whose header no impl has (one changed after the graph was built, say). A
+  malformed hand-built graph (a node with an empty type or trait, an `in_module = true` node whose
+  type is not a path, a node written as a bound that does not parse as a where predicate) is a
+  compile error too. Each such error comes with the module as given, its `#[decycle]` markers
+  taken, so code that uses the module's items gets no follow-on `E0432`. The nodes' impls keep only
+  their premises there, so the cycle does not overflow (`E0275`) on top. There is no
+  `module = path` form.
+
+### Fixed
+
+- **`ranked::process_module`, `ranked::process_module_at` and `process_module_with_graph` reject
+  `recurse_level = 0`**, with the error the attribute gives ("recurse_level must be at least 1").
+  Only the attribute checked it, so a wrapper macro that passed 0 got a module that compiled and
+  panicked at run time, at the floor. The error now comes with the module as given (its markers
+  taken), and its hint is part of the message.
+
 ## [0.9.1] — 2026-12-27
 
 ### Fixed

@@ -3712,6 +3712,116 @@ mod opt_out {
             m::A.step(5);
         }
     }
+
+    // A limit: a bound on a projection that names no type of the module (`<Alias as Proj>::Y`, with
+    // `Y = B`) is no cycle edge to either engine, so rustc overflows. This is the module that
+    // `process_module_with_graph` hands the engine when a custom `peel` gives `B` for the
+    // projection, so the graph cannot help here. A projection whose own type names `B`
+    // (`<Wrap<B> as Proj>::Y`) works (`tests/graph_entry.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "overflow evaluating the requirement `B: m::Loop`"
+    )]
+    mod projection_naming_no_member {
+        use decycle::decycle;
+
+        pub struct Alias;
+
+        pub trait Proj {
+            type Y;
+        }
+
+        #[decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            impl crate::Proj for crate::Alias {
+                type Y = B;
+            }
+            impl Loop for A
+            where
+                <crate::Alias as crate::Proj>::Y: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        B.step(n - 1)
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    A.step(n) + 1
+                }
+            }
+        }
+
+        fn main() {
+            use m::Loop;
+            m::A.step(5);
+        }
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "overflow evaluating the requirement `A: m::Loop`",
+        should_error = "overflow evaluating the requirement `B: m::Loop`"
+    )]
+    mod projection_naming_no_member_structural {
+        use decycle::decycle;
+
+        pub struct Alias;
+
+        pub trait Proj {
+            type Y;
+        }
+
+        #[decycle(structural)]
+        pub mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            impl crate::Proj for crate::Alias {
+                type Y = B;
+            }
+            impl Loop for A
+            where
+                <crate::Alias as crate::Proj>::Y: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        B.step(n - 1)
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    A.step(n) + 1
+                }
+            }
+        }
+
+        fn main() {
+            use m::Loop;
+            m::A.step(5);
+        }
+    }
 }
 
 /// Cycles that grow, in a bound or in an instantiation.

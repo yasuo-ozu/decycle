@@ -29,6 +29,7 @@ impl Model {
     /// sorted inside each SCC, and SCCs come in the order of their smallest pair. Impls of other
     /// traits are ignored.
     pub fn cyclic_sccs(&self, allowed_traits: &HashSet<String>) -> Vec<Scc> {
+        use safegraph::graph::Graph as _;
         let adt_names: HashSet<String> = self.adts.keys().cloned().collect();
         let participating = || {
             self.impls
@@ -43,31 +44,40 @@ impl Model {
             .collect();
         let position = |p: &Pair| nodes.binary_search(p).ok();
         // edge: `impl Tr for A where <ref B>: TrB`  =>  (A, Tr) -> (B, TrB), when (B, TrB) is a node.
-        let mut edges = Vec::new();
-        for im in participating() {
-            let src = position(&pair(im)).expect("every participating impl is a node");
-            for pt in crate::names::type_predicates(&im.item.generics) {
-                // Resolve `Self` to the self type. `Self` alone never matches a local ADT, so
-                // `where Self: Tr` would otherwise form no edge.
-                let bounded = subst_self(&pt.bounded_ty, &im.item.self_ty);
-                let refs = local_refs(&bounded, &adt_names);
-                for bound in &pt.bounds {
-                    let syn::TypeParamBound::Trait(tb) = bound else {
-                        continue;
-                    };
-                    let Some(btr) = trait_key(&tb.path).filter(|t| allowed_traits.contains(t))
-                    else {
-                        continue;
-                    };
-                    for b in &refs {
-                        if let Some(dst) = position(&(b.clone(), btr.clone())) {
-                            edges.push((src, dst, ()));
+        let mut graph = safegraph::VecGraph::default();
+        graph.scope_mut(|mut ctx| {
+            let ix: Vec<_> = nodes
+                .iter()
+                .map(|p| {
+                    ctx.insert_node(p.clone())
+                        .expect("insertion into a VecGraph cannot fail")
+                })
+                .collect();
+            for im in participating() {
+                let src = position(&pair(im)).expect("every participating impl is a node");
+                for pt in crate::names::type_predicates(&im.item.generics) {
+                    // Resolve `Self` to the self type. `Self` alone never matches a local ADT, so
+                    // `where Self: Tr` would otherwise form no edge.
+                    let bounded = subst_self(&pt.bounded_ty, &im.item.self_ty);
+                    let refs = local_refs(&bounded, &adt_names);
+                    for bound in &pt.bounds {
+                        let syn::TypeParamBound::Trait(tb) = bound else {
+                            continue;
+                        };
+                        let Some(btr) = trait_key(&tb.path).filter(|t| allowed_traits.contains(t))
+                        else {
+                            continue;
+                        };
+                        for b in &refs {
+                            if let Some(dst) = position(&(b.clone(), btr.clone())) {
+                                ctx.insert_edge((), [ix[src], ix[dst]])
+                                    .expect("both endpoints are nodes");
+                            }
                         }
                     }
                 }
             }
-        }
-        let graph = crate::graph::compose(nodes.iter().cloned(), edges);
+        });
         crate::graph::cyclic_components(&graph)
             .into_iter()
             .map(|component| Scc {

@@ -1,24 +1,77 @@
-//! A `#[decycle]` module's obligation graph, read without generating anything.
+//! The obligation graph of a set of impls, for macro authors who generate the impls they hand to
+//! an engine.
 //!
-//! It tells which types take part in a cyclic trait obligation, and which other participant each
-//! of their where-bounds reaches. `crate::growth` uses it to find the cycle members.
+//! [`analyze_items`] reads impls, a list of traits, and a `peel` closure, and returns a [`Graph`]
+//! of [`ObligationNode`]s. There are two kinds of node, told apart by
+//! [`in_module`](ObligationNode::in_module):
+//! - `in_module = true`: one node for each impl of a listed trait, with its header and the where
+//!   predicates that are not part of the cycle (its premises);
+//! - `in_module = false`: for each where bound that reaches an `in_module = true` node, a node for
+//!   the whole bound as written, and one for each part peeled from it on the way down to a type
+//!   that reaches one. An `in_module = false` node with the self type and trait of the one
+//!   `in_module = true` node it reaches, token for token, and nothing reached below it, is trimmed:
+//!   the edge goes to the `in_module = true` node itself (`Stmt: Tr` toward `impl Tr for Stmt`).
+//!   The nodes of a bound under `for<..>` hold it in [`binder`](ObligationNode::binder), and are
+//!   never trimmed (`for<'r> Sub<'r>: Tr` toward `impl<'r> Tr for Sub<'r>`).
 //!
-//! The graph is over type idents. An edge exists because an impl states a cyclic where-bound, not
-//! because one type contains another. A type with no impl of a routed trait is not a node.
+//! Edges carry no data. They go from an `in_module = true` node to its bounds, from a bound to its
+//! peeled parts, and from a part to each `in_module = true` node it reaches. An edge to a trimmed
+//! node goes to the `in_module = true` node in its place. So an edge can go between two
+//! `in_module = true` nodes, or from one to itself. `peel` says which parts a type has: given a
+//! type, it returns the types inside it to look at next. [`peel_generic_args`] gives the path types
+//! in the generic arguments of a path, and in any other type itself (`[Box<Stmt>; 2]` gives
+//! `Box<Stmt>`).
+//!
+//! A bound on any type takes part: on a path (`Vec<Box<Stmt>>: Tr`), an array, a tuple, a
+//! reference, or a qualified path (`<Wrap<Stmt> as Proj>::Y: Tr`). Only a path type can reach an
+//! `in_module = true` node, so the others reach one through their parts, and the `ty` of an
+//! `in_module = true` node is always a path type.
+//!
+//! An `in_module = false` node that is kept can have the whole header of an `in_module = true` node
+//! (see [`ObligationNode`]), so `in_module`, not the header, says whether a node is an impl.
+//!
+//! Paths are compared as [`PathKey`]s: by their segment names, without generic arguments. No
+//! prefix is trimmed, so `self::Stmt` and `Stmt` are two different types. How a path is spelled
+//! decides nothing else.
+//!
+//! `ranked::process_module_with_graph` and `structural::process_module_with_graph` take such a
+//! graph, and solve the cycle it describes, not the one the module's spelling describes.
 //!
 //! ```text
 //! mod ast {
-//!     #[decycle] pub trait Tr { fn f(&self); }
-//!     pub enum Expr { … }   impl Tr for Expr where Vec<Box<Stmt>>: Tr { … }
-//!     pub enum Stmt { … }   impl Tr for Stmt where Expr: Tr          { … }
+//!     #[decycle] use crate::p::Tr;
+//!     impl<A> crate::p::Tr<A> for Expr where Vec<Box<Stmt>>: crate::p::Tr<A> { … }
+//!     impl<A> crate::p::Tr<A> for Stmt where Expr: crate::p::Tr<Vec<A>>, Expr: Clone { … }
 //! }
-//! nodes: Expr, Stmt
-//! edges: Expr -> Stmt   (the bound was written on `Vec<Box<Stmt>>`)
-//!        Stmt -> Expr   (the bound named `Expr` itself)
+//! traits: { crate::p::Tr }
+//! peel:   peel_generic_args
+//! nodes:  0: in_module = true   <A> Expr: crate::p::Tr<A>
+//!         1: in_module = true   <A> Stmt: crate::p::Tr<A>    where Expr: Clone
+//!         2: in_module = false  <A> Vec<Box<Stmt>>: crate::p::Tr<A>
+//!         3: in_module = false  <A> Box<Stmt>: crate::p::Tr<A>
+//!         4: in_module = false  <A> Expr: crate::p::Tr<Vec<A>>
+//! edges:  0 -> 2 -> 3 -> 1
+//!         1 -> 4 -> 0
 //! ```
+//!
+//! The part `Stmt: crate::p::Tr<A>` has the self type and trait of node 1, so it is trimmed,
+//! and node 3 has the edge to node 1. `Expr: crate::p::Tr<Vec<A>>` has another trait than node
+//! 0, so it is kept.
+//!
+//! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
+//! find the cycle members for its growth check. That one is internal.
+
+mod items;
+mod rebuild;
+
+pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
+pub(crate) use rebuild::rebuild;
+/// The graph crate [`Graph`] is built with, to read it.
+pub use safegraph;
 
 use crate::names::{bare_ident, is_routed_bound};
 use proc_macro2::Ident;
+use safegraph::graph::Graph as _;
 use safegraph::VecGraph;
 use std::collections::{HashMap, HashSet};
 use syn::{Attribute, Item, ItemImpl, ItemMod, Path, Type};
@@ -66,33 +119,40 @@ fn build(items: &[Item], routed: &HashSet<Ident>) -> VecGraph<Ident, ()> {
     // which rejects a raw identifier's `to_string()` (`"r#loop"`).
     let mut node_idents: Vec<Ident> = participants.iter().cloned().collect();
     node_idents.sort_by_key(|i| i.to_string());
-    let position: HashMap<String, usize> = node_idents
-        .iter()
-        .enumerate()
-        .map(|(k, ident)| (ident.to_string(), k))
-        .collect();
 
-    let mut edges: Vec<(usize, usize, ())> = Vec::new();
-    let mut seen: HashSet<(usize, usize)> = HashSet::new();
-    for item in items {
-        let Item::Impl(im) = item else { continue };
-        if !impls_routed_trait(im, routed) {
-            continue;
-        }
-        let Some(from) = self_head(im) else {
-            continue;
-        };
-        if !participants.contains(&from) {
-            continue;
-        }
-        for to in bound_edges(im, routed, &participants) {
-            let key = (position[&from.to_string()], position[&to.to_string()]);
-            if seen.insert(key) {
-                edges.push((key.0, key.1, ()));
+    let mut graph = VecGraph::default();
+    graph.scope_mut(|mut ctx| {
+        let index: HashMap<String, _> = node_idents
+            .into_iter()
+            .map(|ident| {
+                let name = ident.to_string();
+                let ix = ctx
+                    .insert_node(ident)
+                    .expect("insertion into a VecGraph cannot fail");
+                (name, ix)
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for item in items {
+            let Item::Impl(im) = item else { continue };
+            if !impls_routed_trait(im, routed) {
+                continue;
+            }
+            let Some(from) = self_head(im) else {
+                continue;
+            };
+            if !participants.contains(&from) {
+                continue;
+            }
+            for to in bound_edges(im, routed, &participants) {
+                let ends = [index[&from.to_string()], index[&to.to_string()]];
+                if seen.insert(ends) {
+                    ctx.insert_edge((), ends).expect("both endpoints are nodes");
+                }
             }
         }
-    }
-    crate::graph::compose(node_idents, edges)
+    });
+    graph
 }
 
 /// Trait idents routed through an engine: each `#[decycle] trait`, and each local name a
@@ -205,21 +265,28 @@ pub(crate) fn cyclic_subgraph(graph: &VecGraph<Ident, ()>) -> VecGraph<Ident, ()
         .flatten()
         .collect();
 
-    // Kept nodes keep their order; edge endpoints are remapped to the new indices.
-    let remap: HashMap<usize, usize> = (0..nodes.len())
-        .filter(|i| cyclic.contains(i))
-        .enumerate()
-        .map(|(new, old)| (old, new))
-        .collect();
-    let nodes = nodes
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| cyclic.contains(i))
-        .map(|(_, n)| n);
-    let edges = edges
-        .into_iter()
-        .filter_map(|(a, b, ())| Some((*remap.get(&a)?, *remap.get(&b)?, ())));
-    crate::graph::compose(nodes, edges)
+    // Kept nodes keep their order.
+    let mut out = VecGraph::default();
+    out.scope_mut(|mut ctx| {
+        let kept: HashMap<usize, _> = nodes
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| cyclic.contains(i))
+            .map(|(i, n)| {
+                let ix = ctx
+                    .insert_node(n)
+                    .expect("insertion into a VecGraph cannot fail");
+                (i, ix)
+            })
+            .collect();
+        for (a, b, ()) in edges {
+            if let (Some(&a), Some(&b)) = (kept.get(&a), kept.get(&b)) {
+                ctx.insert_edge((), [a, b])
+                    .expect("both endpoints are nodes");
+            }
+        }
+    });
+    out
 }
 
 #[cfg(test)]

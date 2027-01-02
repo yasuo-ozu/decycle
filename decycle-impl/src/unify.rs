@@ -1,7 +1,8 @@
 //! A first-order matcher of an impl header against what an impl is asked to prove, and the
 //! substitution of the impl's parameters it yields. Two readers share it: `crate::premise_flow`,
 //! which carries premises along a cycle's bounds, and the ranked engine's re-entry registration
-//! check (`ranked::finalize::reachable_side_bounds_ok`).
+//! check (`ranked::finalize::reachable_side_bounds_ok`). And, at the end, a unifier of two sides'
+//! headers at once (`unify_paths`), for `analysis::analyze_items`.
 //!
 //! The pattern is the header, with its impl's generic parameters as variables. The target is a
 //! bound or an obligation in another impl's terms. A match (`Subst`) makes the pattern the target.
@@ -56,8 +57,13 @@ pub(crate) struct Params {
 
 impl Params {
     pub(crate) fn of(im: &ItemImpl) -> Self {
+        Self::of_params(&im.generics.params)
+    }
+
+    /// The parameters among `params`.
+    pub(crate) fn of_params<'p>(params: impl IntoIterator<Item = &'p GenericParam>) -> Self {
         let mut p = Params::none();
-        for param in &im.generics.params {
+        for param in params {
             match param {
                 GenericParam::Type(t) => {
                     p.names.insert(t.ident.to_string());
@@ -690,5 +696,716 @@ impl VisitMut for Apply<'_> {
             Some(Value::Lifetime(l)) => *lt = l.clone(),
             _ => self.failed = true,
         }
+    }
+}
+
+// ----- unifying two headers ---------------------------------------------------------------------
+
+/// Whether the paths `a` and the paths `b`, pairwise, can be made equal by one substitution of the
+/// generic parameters of both sides: `a_params` are the parameters `a` is written in, and
+/// `b_params` those of `b`. For `analysis::analyze_items`: a bound of one impl (its bounded type
+/// and trait) against the header of another.
+///
+/// This is first-order unification. The two sides' parameters are renamed apart first, so a `T` of
+/// one side is not the `T` of the other, nor a type named `T`. Type and const parameters are
+/// variables, and one substitution must serve both sides, with an occurs check (`T` and `Vec<T>` do
+/// not unify). So `Stmt<S, u8>: Tr<A>` in `impl<S, A>` unifies with
+/// `impl<T, B> Tr<Vec<B>> for Stmt<u16, T>` (`S = u16`, `T = u8`, `A = Vec<B>`), which neither side
+/// can be made alone.
+///
+/// Lifetime parameters are variables too. `'_` and an elided lifetime unify with any lifetime, and
+/// any other lifetime (`'static`, one a `for<..>` binds) only with itself. Within a list of
+/// arguments, lifetimes are compared only when both sides write them.
+///
+/// Paths unify segment for segment: the same idents (a leading `self::` left out), and arguments
+/// that unify. References, pointers, slices, arrays (their length as a const) and tuples are taken
+/// apart. Any other type (`_`, `impl Trait`, `dyn Trait`, a function type, a qualified path, a
+/// projection `T::Out`) unifies only with a type spelled alike that names no parameter of either
+/// side, as `Matcher` reads them, and a macro or verbatim tokens with nothing. An associated-item
+/// constraint (`Out = u8`) is left out. The two lists must have the same number of type and const
+/// arguments.
+pub(crate) fn unify_paths(
+    a_params: &Punctuated<GenericParam, Token![,]>,
+    a: &[&Path],
+    b_params: &Punctuated<GenericParam, Token![,]>,
+    b: &[&Path],
+) -> bool {
+    let mut taken = Names::default();
+    for path in a.iter().chain(b) {
+        taken.visit_path(path);
+    }
+    let mut unifier = Unifier::default();
+    let mut a_rename = Rename::apart(a_params, "a", &taken, &mut unifier);
+    let mut b_rename = Rename::apart(b_params, "b", &taken, &mut unifier);
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            let (mut a, mut b) = ((*a).clone(), (*b).clone());
+            a_rename.visit_path_mut(&mut a);
+            b_rename.visit_path_mut(&mut b);
+            unifier.path(&a, &b)
+        })
+}
+
+/// One side's generic parameters, renamed to names no other ident has.
+struct Rename {
+    /// Type and const parameters, by name, with their new idents.
+    names: std::collections::HashMap<String, Ident>,
+    /// Lifetime parameters, `'a`, with their new lifetimes.
+    lifetimes: std::collections::HashMap<String, Lifetime>,
+}
+
+impl Rename {
+    /// Renames `params` to `__<side><n>_<name>`-like names that no ident in `taken` starts like,
+    /// and makes each a variable of `unifier`.
+    fn apart(
+        params: &Punctuated<GenericParam, Token![,]>,
+        side: &str,
+        taken: &Names,
+        unifier: &mut Unifier,
+    ) -> Self {
+        let mut prefix = format!("__{side}");
+        while taken.idents.iter().any(|i| i.starts_with(&prefix))
+            || taken.lifetimes.iter().any(|l| l[1..].starts_with(&prefix))
+        {
+            prefix.push('_');
+        }
+        let mut rename = Rename {
+            names: std::collections::HashMap::new(),
+            lifetimes: std::collections::HashMap::new(),
+        };
+        for (n, param) in params.iter().enumerate() {
+            match param {
+                GenericParam::Type(t) => {
+                    let new = Ident::new(&format!("{prefix}{n}"), t.ident.span());
+                    unifier.vars.insert(new.to_string());
+                    rename.names.insert(t.ident.to_string(), new);
+                }
+                GenericParam::Const(c) => {
+                    let new = Ident::new(&format!("{prefix}{n}"), c.ident.span());
+                    unifier.vars.insert(new.to_string());
+                    unifier.consts.insert(new.to_string());
+                    rename.names.insert(c.ident.to_string(), new);
+                }
+                GenericParam::Lifetime(l) => {
+                    let new = Lifetime::new(&format!("'{prefix}{n}"), l.lifetime.span());
+                    unifier.lifetimes.insert(new.to_string());
+                    rename.lifetimes.insert(l.lifetime.to_string(), new);
+                }
+            }
+        }
+        rename
+    }
+
+    /// The new ident of a path that starts with a parameter (`T`, `T::Out`).
+    fn first_segment(&self, path: &mut Path) {
+        if path.leading_colon.is_some() {
+            return;
+        }
+        if let Some(first) = path.segments.first_mut() {
+            if let Some(new) = self.names.get(&first.ident.to_string()) {
+                first.ident = new.clone();
+            }
+        }
+    }
+}
+
+impl VisitMut for Rename {
+    fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+        if tp.qself.is_none() {
+            self.first_segment(&mut tp.path);
+        }
+        syn::visit_mut::visit_type_path_mut(self, tp);
+    }
+
+    fn visit_expr_path_mut(&mut self, ep: &mut syn::ExprPath) {
+        if ep.qself.is_none() {
+            self.first_segment(&mut ep.path);
+        }
+        syn::visit_mut::visit_expr_path_mut(self, ep);
+    }
+
+    fn visit_lifetime_mut(&mut self, lt: &mut Lifetime) {
+        if let Some(new) = self.lifetimes.get(&lt.to_string()) {
+            *lt = new.clone();
+        }
+    }
+}
+
+/// First-order unification over both sides' parameters, renamed apart: see [`unify_paths`].
+#[derive(Default)]
+struct Unifier {
+    /// Type and const variables.
+    vars: HashSet<String>,
+    /// The const ones among `vars`.
+    consts: HashSet<String>,
+    /// Lifetime variables, `'a`.
+    lifetimes: HashSet<String>,
+    subst: std::collections::HashMap<String, Value>,
+}
+
+impl Unifier {
+    /// The variable `ty` is, when it is one bare variable name.
+    fn var(&self, ty: &Type) -> Option<String> {
+        let Type::Path(TypePath { qself: None, path }) = ty else {
+            return None;
+        };
+        let name = path.get_ident()?.to_string();
+        self.vars.contains(&name).then_some(name)
+    }
+
+    /// The const variable `e` is, when it is one bare variable name.
+    fn const_var(&self, e: &Expr) -> Option<String> {
+        let Expr::Path(ep) = e else {
+            return None;
+        };
+        let name = ep.path.get_ident()?.to_string();
+        (ep.qself.is_none() && self.consts.contains(&name)).then_some(name)
+    }
+
+    fn ty(&mut self, a: &Type, b: &Type) -> bool {
+        let (a, b) = (strip_parens(a), strip_parens(b));
+        if let Some(v) = self.var(a) {
+            return self.bind(v, Value::Type(b.clone()));
+        }
+        if let Some(v) = self.var(b) {
+            return self.bind(v, Value::Type(a.clone()));
+        }
+        match (a, b) {
+            (Type::Path(pa), Type::Path(pb)) if pa.qself.is_none() && pb.qself.is_none() => {
+                self.path(&pa.path, &pb.path)
+            }
+            (Type::Reference(ra), Type::Reference(rb)) => {
+                ra.mutability.is_some() == rb.mutability.is_some()
+                    && self.opt_lifetime(ra.lifetime.as_ref(), rb.lifetime.as_ref())
+                    && self.ty(&ra.elem, &rb.elem)
+            }
+            (Type::Ptr(pa), Type::Ptr(pb)) => {
+                pa.mutability.is_some() == pb.mutability.is_some() && self.ty(&pa.elem, &pb.elem)
+            }
+            (Type::Slice(sa), Type::Slice(sb)) => self.ty(&sa.elem, &sb.elem),
+            (Type::Array(aa), Type::Array(ab)) => {
+                self.ty(&aa.elem, &ab.elem) && self.expr(&aa.len, &ab.len)
+            }
+            (Type::Tuple(ta), Type::Tuple(tb)) => {
+                ta.elems.len() == tb.elems.len()
+                    && ta.elems.iter().zip(&tb.elems).all(|(a, b)| self.ty(a, b))
+            }
+            _ => self.opaque(
+                &Names::of_type(a),
+                &Names::of_type(b),
+                spelling(a) == spelling(b),
+            ),
+        }
+    }
+
+    /// Two paths segment for segment, a leading `self::` left out. A path that starts with a
+    /// variable but goes on (`T::Out`) is a projection, which cannot be taken apart.
+    fn path(&mut self, a: &Path, b: &Path) -> bool {
+        let (mut a, mut b) = (a.clone(), b.clone());
+        crate::names::strip_leading_self(&mut a);
+        crate::names::strip_leading_self(&mut b);
+        let projection = |p: &Path| {
+            p.leading_colon.is_none()
+                && p.segments.len() > 1
+                && self.vars.contains(&p.segments[0].ident.to_string())
+        };
+        if projection(&a) || projection(&b) {
+            return false;
+        }
+        a.leading_colon.is_some() == b.leading_colon.is_some()
+            && a.segments.len() == b.segments.len()
+            && a.segments
+                .iter()
+                .zip(&b.segments)
+                .all(|(sa, sb)| sa.ident == sb.ident && self.args(&sa.arguments, &sb.arguments))
+    }
+
+    fn args(&mut self, a: &PathArguments, b: &PathArguments) -> bool {
+        fn list(args: &PathArguments) -> Option<&Punctuated<GenericArgument, Token![,]>> {
+            match args {
+                PathArguments::AngleBracketed(args) => Some(&args.args),
+                PathArguments::None | PathArguments::Parenthesized(_) => None,
+            }
+        }
+        let empty = Punctuated::new();
+        match (a, b) {
+            (PathArguments::Parenthesized(pa), PathArguments::Parenthesized(pb)) => {
+                pa.inputs.len() == pb.inputs.len()
+                    && pa.inputs.iter().zip(&pb.inputs).all(|(a, b)| self.ty(a, b))
+                    && match (&pa.output, &pb.output) {
+                        (syn::ReturnType::Default, syn::ReturnType::Default) => true,
+                        (syn::ReturnType::Type(_, a), syn::ReturnType::Type(_, b)) => self.ty(a, b),
+                        _ => false,
+                    }
+            }
+            (PathArguments::Parenthesized(_), _) | (_, PathArguments::Parenthesized(_)) => false,
+            _ => self.arg_list(list(a).unwrap_or(&empty), list(b).unwrap_or(&empty)),
+        }
+    }
+
+    /// Lifetimes pairwise when both sides write them, then type and const arguments pairwise.
+    /// Associated-item constraints are left out.
+    fn arg_list(
+        &mut self,
+        a: &Punctuated<GenericArgument, Token![,]>,
+        b: &Punctuated<GenericArgument, Token![,]>,
+    ) -> bool {
+        let lifetimes = |args: &Punctuated<GenericArgument, Token![,]>| -> Vec<Lifetime> {
+            args.iter()
+                .filter_map(|a| match a {
+                    GenericArgument::Lifetime(l) => Some(l.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let rest = |args: &Punctuated<GenericArgument, Token![,]>| -> Vec<GenericArgument> {
+            args.iter()
+                .filter(|a| matches!(a, GenericArgument::Type(_) | GenericArgument::Const(_)))
+                .cloned()
+                .collect()
+        };
+        let (a_lts, b_lts) = (lifetimes(a), lifetimes(b));
+        if !a_lts.is_empty()
+            && !b_lts.is_empty()
+            && (a_lts.len() != b_lts.len()
+                || !a_lts.iter().zip(&b_lts).all(|(a, b)| self.lifetime(a, b)))
+        {
+            return false;
+        }
+        let (a_rest, b_rest) = (rest(a), rest(b));
+        a_rest.len() == b_rest.len() && a_rest.iter().zip(&b_rest).all(|(a, b)| self.arg(a, b))
+    }
+
+    fn arg(&mut self, a: &GenericArgument, b: &GenericArgument) -> bool {
+        match (a, b) {
+            (GenericArgument::Type(a), GenericArgument::Type(b)) => self.ty(a, b),
+            (GenericArgument::Const(a), GenericArgument::Const(b)) => self.expr(a, b),
+            // A const parameter written as a bare name is parsed as a type argument.
+            (GenericArgument::Type(t), GenericArgument::Const(e))
+            | (GenericArgument::Const(e), GenericArgument::Type(t)) => match self.var(t) {
+                Some(v) => self.bind(v, Value::Const(e.clone())),
+                None => self.opaque(
+                    &Names::of_type(t),
+                    &Names::of_expr(e),
+                    spelling(t) == spelling(e),
+                ),
+            },
+            _ => false,
+        }
+    }
+
+    fn expr(&mut self, a: &Expr, b: &Expr) -> bool {
+        if let Some(v) = self.const_var(a) {
+            return self.bind(v, Value::Const(b.clone()));
+        }
+        if let Some(v) = self.const_var(b) {
+            return self.bind(v, Value::Const(a.clone()));
+        }
+        self.opaque(
+            &Names::of_expr(a),
+            &Names::of_expr(b),
+            spelling(a) == spelling(b),
+        )
+    }
+
+    fn lifetime(&mut self, a: &Lifetime, b: &Lifetime) -> bool {
+        if a.ident == "_" || b.ident == "_" {
+            return true;
+        }
+        let (a_name, b_name) = (a.to_string(), b.to_string());
+        if self.lifetimes.contains(&a_name) {
+            return self.bind(a_name, Value::Lifetime(b.clone()));
+        }
+        if self.lifetimes.contains(&b_name) {
+            return self.bind(b_name, Value::Lifetime(a.clone()));
+        }
+        a_name == b_name
+    }
+
+    fn opt_lifetime(&mut self, a: Option<&Lifetime>, b: Option<&Lifetime>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => self.lifetime(a, b),
+            // An elided lifetime is any lifetime.
+            _ => true,
+        }
+    }
+
+    /// Bind the variable `v` to `value`, or unify `value` with what `v` is bound to already. A
+    /// binding that would make a type contain itself fails.
+    fn bind(&mut self, v: String, value: Value) -> bool {
+        if let Some(bound) = self.subst.get(&v).cloned() {
+            return match (bound, value) {
+                (Value::Type(a), Value::Type(b)) => self.ty(&a, &b),
+                (Value::Const(a), Value::Const(b)) => self.expr(&a, &b),
+                (Value::Type(t), Value::Const(e)) | (Value::Const(e), Value::Type(t)) => {
+                    self.arg(&GenericArgument::Type(t), &GenericArgument::Const(e))
+                }
+                (Value::Lifetime(a), Value::Lifetime(b)) => self.lifetime(&a, &b),
+                _ => false,
+            };
+        }
+        // A variable bound to itself, directly or through other variables, is no binding.
+        let same = match &value {
+            Value::Type(t) => self.var(t).is_some_and(|w| self.resolves_to(&w, &v)),
+            Value::Const(e) => self.const_var(e).is_some_and(|w| self.resolves_to(&w, &v)),
+            Value::Lifetime(l) => self.resolves_to(&l.to_string(), &v),
+        };
+        if same {
+            return true;
+        }
+        if self.occurs(&v, &Names::of_value(&value)) {
+            return false;
+        }
+        self.subst.insert(v, value);
+        true
+    }
+
+    /// Whether the variable `w`, followed through the variables it is bound to, is `v`.
+    fn resolves_to(&self, w: &str, v: &str) -> bool {
+        let mut w = w.to_string();
+        loop {
+            if w == v {
+                return true;
+            }
+            let next = match self.subst.get(&w) {
+                Some(Value::Type(t)) => self.var(t),
+                Some(Value::Const(e)) => self.const_var(e),
+                Some(Value::Lifetime(l)) => Some(l.to_string()),
+                None => None,
+            };
+            match next {
+                Some(next) => w = next,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether the variable `v` occurs in what `names` names, through the bindings too.
+    fn occurs(&self, v: &str, names: &Names) -> bool {
+        names.idents.iter().chain(&names.lifetimes).any(|name| {
+            name == v
+                || self
+                    .subst
+                    .get(name)
+                    .is_some_and(|bound| self.occurs(v, &Names::of_value(bound)))
+        })
+    }
+
+    /// Two nodes that are not taken apart: they unify when spelled alike and neither names a
+    /// variable, as [`Matcher`] reads them. A macro or verbatim tokens unify with nothing.
+    fn opaque(&self, a: &Names, b: &Names, same: bool) -> bool {
+        let mentions = |n: &Names| {
+            n.idents.iter().any(|i| self.vars.contains(i))
+                || n.lifetimes.iter().any(|l| self.lifetimes.contains(l))
+        };
+        same && !a.opaque && !b.opaque && !mentions(a) && !mentions(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unify_paths;
+    use syn::{parse_quote, Generics, Path};
+
+    /// Whether `a` (in `a_params`) and `b` (in `b_params`) unify.
+    fn unify(a_params: Generics, a: &[Path], b_params: Generics, b: &[Path]) -> bool {
+        let (a, b): (Vec<&Path>, Vec<&Path>) = (a.iter().collect(), b.iter().collect());
+        unify_paths(&a_params.params, &a, &b_params.params, &b)
+    }
+
+    fn none() -> Generics {
+        Generics::default()
+    }
+
+    /// One substitution serves both sides: `S = u16`, `T = u8`, `A = Vec<B>`. Neither side can be
+    /// made the other by its own parameters alone.
+    #[test]
+    fn both_sides_are_solved_at_once() {
+        assert!(unify(
+            parse_quote!(<S, A>),
+            &[parse_quote!(Stmt<S, u8>), parse_quote!(Tr<A>)],
+            parse_quote!(<T, B>),
+            &[parse_quote!(Stmt<u16, T>), parse_quote!(Tr<Vec<B>>)],
+        ));
+        // A binding is kept across the paths: `S = u16` in the type, so not `u8` in the trait.
+        assert!(!unify(
+            parse_quote!(<S>),
+            &[parse_quote!(Stmt<S>), parse_quote!(Tr<S>)],
+            none(),
+            &[parse_quote!(Stmt<u16>), parse_quote!(Tr<u8>)],
+        ));
+        // Variables bound to variables: `A = B`, then `B = C`, then `C = u8`.
+        assert!(unify(
+            parse_quote!(<A>),
+            &[parse_quote!(Triple<A, A, u8>)],
+            parse_quote!(<B, C>),
+            &[parse_quote!(Triple<B, C, C>)],
+        ));
+    }
+
+    /// A variable cannot stand for a type that contains it, directly or through other variables.
+    #[test]
+    fn the_occurs_check_rejects_a_type_that_contains_itself() {
+        assert!(!unify(
+            parse_quote!(<U>),
+            &[parse_quote!(Pair<U, Vec<U>>)],
+            parse_quote!(<T>),
+            &[parse_quote!(Pair<T, T>)],
+        ));
+        assert!(!unify(
+            parse_quote!(<A>),
+            &[parse_quote!(Triple<A, A, Vec<A>>)],
+            parse_quote!(<B, C>),
+            &[parse_quote!(Triple<B, C, C>)],
+        ));
+        // A variable and itself are no such type.
+        assert!(unify(
+            parse_quote!(<A>),
+            &[parse_quote!(Pair<A, A>)],
+            parse_quote!(<B>),
+            &[parse_quote!(Pair<B, B>)],
+        ));
+    }
+
+    /// The two sides' parameters are renamed apart: the `T` of one side is neither the `T` of the
+    /// other nor a type named `T`.
+    #[test]
+    fn the_sides_are_renamed_apart() {
+        assert!(unify(
+            parse_quote!(<T>),
+            &[parse_quote!(Pair<u16, T>)],
+            parse_quote!(<T>),
+            &[parse_quote!(Pair<T, u8>)],
+        ));
+        // Here `T` of the second side is a type, which the first side's `T` can stand for.
+        assert!(unify(
+            parse_quote!(<T>),
+            &[parse_quote!(Pair<T, T>)],
+            none(),
+            &[parse_quote!(Pair<T, T>)],
+        ));
+        assert!(!unify(
+            parse_quote!(<T>),
+            &[parse_quote!(Pair<T, T>)],
+            none(),
+            &[parse_quote!(Pair<T, u8>)],
+        ));
+    }
+
+    /// Nested types, arrays (their lengths too), tuples, slices, references and pointers are taken
+    /// apart.
+    #[test]
+    fn compound_types_are_taken_apart() {
+        let cases: [(Generics, Path, Path, bool); 9] = [
+            (
+                parse_quote!(<T>),
+                parse_quote!(W<Vec<Box<T>>>),
+                parse_quote!(W<Vec<Box<u8>>>),
+                true,
+            ),
+            (
+                parse_quote!(<T>),
+                parse_quote!(W<Vec<Box<T>>>),
+                parse_quote!(W<Vec<Rc<u8>>>),
+                false,
+            ),
+            (
+                parse_quote!(<T>),
+                parse_quote!(W<[T; 2]>),
+                parse_quote!(W<[u8; 2]>),
+                true,
+            ),
+            (
+                parse_quote!(<T>),
+                parse_quote!(W<[T; 2]>),
+                parse_quote!(W<[u8; 3]>),
+                false,
+            ),
+            (
+                parse_quote!(<A, B>),
+                parse_quote!(W<(A, B)>),
+                parse_quote!(W<(u8, u8)>),
+                true,
+            ),
+            (
+                parse_quote!(<A>),
+                parse_quote!(W<(A, A)>),
+                parse_quote!(W<(u8, u16)>),
+                false,
+            ),
+            (
+                parse_quote!(<'a, T>),
+                parse_quote!(W<&'a [T]>),
+                parse_quote!(W<&'static [u8]>),
+                true,
+            ),
+            (
+                parse_quote!(<T>),
+                parse_quote!(W<&mut T>),
+                parse_quote!(W<&T>),
+                false,
+            ),
+            (
+                parse_quote!(<T>),
+                parse_quote!(W<*const T>),
+                parse_quote!(W<*const u8>),
+                true,
+            ),
+        ];
+        for (params, a, b, expected) in cases {
+            assert_eq!(
+                unify(
+                    params,
+                    std::slice::from_ref(&a),
+                    none(),
+                    std::slice::from_ref(&b)
+                ),
+                expected,
+                "{}",
+                super::spelling(&a)
+            );
+        }
+    }
+
+    /// A const parameter unifies with a const argument, written as a bare name (a type argument to
+    /// the parser) or in an array length, and keeps one value.
+    #[test]
+    fn const_parameters_are_variables() {
+        let n: Generics = parse_quote!(<const N: usize>);
+        assert!(unify(
+            n.clone(),
+            &[parse_quote!(A<N>)],
+            none(),
+            &[parse_quote!(A<2>)]
+        ));
+        assert!(unify(
+            n.clone(),
+            &[parse_quote!(A<N, N>)],
+            none(),
+            &[parse_quote!(A<2, 2>)]
+        ));
+        assert!(!unify(
+            n.clone(),
+            &[parse_quote!(A<N, N>)],
+            none(),
+            &[parse_quote!(A<2, 3>)]
+        ));
+        assert!(unify(
+            n.clone(),
+            &[parse_quote!(W<[u8; N]>)],
+            none(),
+            &[parse_quote!(W<[u8; 4]>)]
+        ));
+        assert!(unify(
+            n,
+            &[parse_quote!(A<N>)],
+            parse_quote!(<const M: usize>),
+            &[parse_quote!(A<M>)]
+        ));
+        assert!(!unify(
+            none(),
+            &[parse_quote!(A<2>)],
+            none(),
+            &[parse_quote!(A<3>)]
+        ));
+    }
+
+    /// Lifetime parameters are variables, `'_` and an elided lifetime are any lifetime, and any
+    /// other lifetime is only itself.
+    #[test]
+    fn lifetimes_are_variables_or_fixed_names() {
+        let a: Generics = parse_quote!(<'a>);
+        assert!(unify(
+            a.clone(),
+            &[parse_quote!(Sub<'a>)],
+            none(),
+            &[parse_quote!(Sub<'static>)]
+        ));
+        assert!(!unify(
+            none(),
+            &[parse_quote!(Sub<'r>)],
+            none(),
+            &[parse_quote!(Sub<'static>)]
+        ));
+        assert!(unify(
+            none(),
+            &[parse_quote!(Sub<'_>)],
+            none(),
+            &[parse_quote!(Sub<'static>)]
+        ));
+        assert!(unify(
+            none(),
+            &[parse_quote!(W<&u8>)],
+            none(),
+            &[parse_quote!(W<&'r u8>)]
+        ));
+        assert!(!unify(
+            a,
+            &[parse_quote!(Two<'a, 'a>)],
+            none(),
+            &[parse_quote!(Two<'r, 'static>)]
+        ));
+        // Lifetimes one side leaves out fix nothing.
+        assert!(unify(
+            none(),
+            &[parse_quote!(Sub)],
+            none(),
+            &[parse_quote!(Sub<'static>)]
+        ));
+    }
+
+    /// A type that is not taken apart unifies only with one spelled alike that names no parameter.
+    /// A projection through a parameter (`T::Out`) is one, and a variable can stand for it.
+    #[test]
+    fn other_types_unify_when_spelled_alike_without_parameters() {
+        let t: Generics = parse_quote!(<T>);
+        let cases: [(Generics, Path, Path, bool); 7] = [
+            (
+                none(),
+                parse_quote!(W<dyn Fn(u8)>),
+                parse_quote!(W<dyn Fn(u8)>),
+                true,
+            ),
+            (
+                t.clone(),
+                parse_quote!(W<dyn Fn(T)>),
+                parse_quote!(W<dyn Fn(u8)>),
+                false,
+            ),
+            (
+                t.clone(),
+                parse_quote!(W<dyn Fn(T)>),
+                parse_quote!(W<dyn Fn(T)>),
+                false,
+            ),
+            (none(), parse_quote!(W<_>), parse_quote!(W<_>), true),
+            (none(), parse_quote!(W<_>), parse_quote!(W<u8>), false),
+            (none(), parse_quote!(W<m!()>), parse_quote!(W<m!()>), false),
+            (
+                t.clone(),
+                parse_quote!(W<T::Out>),
+                parse_quote!(W<u8>),
+                false,
+            ),
+        ];
+        for (params, a, b, expected) in cases {
+            assert_eq!(
+                unify(
+                    params,
+                    std::slice::from_ref(&a),
+                    none(),
+                    std::slice::from_ref(&b)
+                ),
+                expected,
+                "{}",
+                super::spelling(&a)
+            );
+        }
+        assert!(unify(
+            parse_quote!(<X>),
+            &[parse_quote!(W<X>)],
+            t,
+            &[parse_quote!(W<T::Out>)]
+        ));
     }
 }

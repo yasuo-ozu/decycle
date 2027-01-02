@@ -4,7 +4,7 @@ use crate::names::{use_leaves, UseLeaf};
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro_error::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::*;
 use template_quote::quote;
@@ -411,12 +411,23 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             .binary_search(name)
             .expect("every key and every edge endpoint is a node")
     };
-    let graph = crate::graph::compose(
-        names.iter().cloned(),
-        edges
+    use safegraph::graph::Graph as _;
+    let mut graph = safegraph::VecGraph::default();
+    graph.scope_mut(|mut ctx| {
+        let index: HashMap<&String, _> = names
             .iter()
-            .map(|(from, to)| (position(from), position(to), ())),
-    );
+            .map(|name| {
+                let ix = ctx
+                    .insert_node(name.clone())
+                    .expect("insertion into a VecGraph cannot fail");
+                (name, ix)
+            })
+            .collect();
+        for (from, to) in &edges {
+            ctx.insert_edge((), [index[from], index[to]])
+                .expect("both endpoints are nodes");
+        }
+    });
     let reach = crate::graph::reachable(&graph);
     (0..members.len())
         .map(|i| {
@@ -428,10 +439,24 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
         .collect()
 }
 
+/// The error for `recurse_level = 0`, which every ranked entry point gives, the attribute too.
+const RECURSE_LEVEL_ZERO: &str = "recurse_level must be at least 1: at level 0 the delegating \
+     impl would dispatch straight to the rank floor";
+
+/// The output for `recurse_level = 0`: the error, and `module` as given, its markers taken, so that
+/// code that uses its items gets no follow-on errors. Given level 0, the engine would compile, and
+/// panic at the floor on the first call.
+fn recurse_level_zero(module: ItemMod, decycle: &Path) -> TokenStream {
+    let err = syn::Error::new(Span::call_site(), RECURSE_LEVEL_ZERO).to_compile_error();
+    let module = crate::markers::without_markers(module, decycle);
+    quote! { #err #module }
+}
+
 /// Apply the ranked `#[decycle]` transformation to `module`, programmatically.
 ///
 /// `decycle` is the path to the decycle crate; its first segment is used to recognise
-/// `#[<crate>::decycle]` on inner items. `recurse_level` sets the compile-time depth.
+/// `#[<crate>::decycle]` on inner items. `recurse_level` sets the compile-time depth, and must be
+/// at least 1: with 0 the result is a compile error, with the module as given (its markers taken).
 /// `support_infinite_cycle` picks the runtime re-entry registry (unbounded depth) over a fixed
 /// floor. For macro authors; most users should use the attribute.
 pub fn process_module(
@@ -468,6 +493,97 @@ pub fn process_module_at(
     )
 }
 
+/// [`process_module`], with the cycle taken from `graph` instead of from the module's spelling.
+///
+/// `graph` comes from [`crate::analysis::analyze_items`], usually over this module's items. The
+/// impl of each `in_module = true` node is rewritten before the engine runs. An impl is found by
+/// its whole header: its generic parameters, self type and trait equal the node's, token for token.
+/// Its trait is spelled bare, and so are its self type and each node type in their arguments, when
+/// they are written `self::X` (below). Its where clause is replaced by the node's where clause (its
+/// premises) and one bound for each node the impl's node has an edge to. For an `in_module = false`
+/// node, the bound is copied as the graph holds it, under its `for<..>` binder if it has one. For
+/// an `in_module = true` node, it is that impl's self type and trait, as written: `analyze_items`
+/// makes such an edge only for a bound spelled as them. Either way the trait is spelled bare, and
+/// so is each node type written `self::X`, wherever it is in the bound (`[Box<self::Value<S>>; 2]`
+/// is written `[Box<Value<S>>; 2]`): no argument is put in or taken out. A `Self` in a bound or in
+/// the trait's arguments is written as the impl's self type. When that type leaves a lifetime out
+/// (`Sub<'_>`, `Leaf<&u8>`), which a where clause cannot, the lifetime is named in the header
+/// first (`impl<'__decycle_self_0> Tr for Sub<'__decycle_self_0>`). Each bound is located at the
+/// impl's `where` (its self type when it has none), so a diagnostic about it points into that
+/// impl. The impl's own where clause is not read. A node with `in_module = false` is never matched
+/// to an impl, even when it has the header of one. An impl of the module for a type that is not a
+/// path (`(X, Y)`, `&'x X`) is no node, but when its trait is a node's, that trait is spelled bare
+/// too, so the engine reads the wrapper as it reads one in a plain module. Other items stay as
+/// written.
+///
+/// A node type is spelled bare only when it is written bare or `self::X`. Any other path is left as
+/// written, in the header and in the bounds: `crate::ast::Expr` stays so even in `mod ast`, and
+/// `crate::other::Leaf` stays so even when the module has a `Leaf` of its own. Where a path leads
+/// cannot be seen from inside the module, so it is not guessed. The engine reads such a type as no
+/// cycle member, so its impl is emitted as written. That is right off a cycle, and for a wrapper on
+/// one (`impl<T: Tr> Tr for ::std::boxed::Box<T>`). An impl on a cycle of the graph whose self type
+/// is spelled by a path is a compile error at that self type, which says to spell the module's own
+/// types bare or `self::X`: the engine would leave it out of the cycle, and rustc would overflow
+/// (`E0275`).
+///
+/// Limits:
+/// - two node types spelled bare with one last segment (`Stmt` and `self::Stmt`) are a compile
+///   error, and so is a bare spelling that would name a type parameter of the impl it is written
+///   into;
+/// - each node's trait, and the trait of each bound written, must be routed in the module by its
+///   last segment, with `#[decycle] trait` or `#[decycle] use`, and that name must be the trait. A
+///   trait spelled bare or `self::Tr` is spelled by that name already. Any other path must be
+///   routed by a `#[decycle] use` of the same path, or by a `#[decycle] use` under another name,
+///   such as a trampoline announced with `macro_name`
+///   (`#[decycle] use ::syan::__tramp_Parse as Parse;`), which is taken for any trait of that
+///   name, spelled by its own path or by a re-export, unless the module declares a trait of that
+///   name itself. A `use` without `#[decycle]` that binds the name to another path
+///   (`use crate::a::Tr;` for the trait `crate::b::Tr`) is a compile error, since the name then
+///   means that other trait; a glob `use` is not seen. A path to the module's own trait through the
+///   crate (`crate::ast::Tr` in `mod ast`) is not taken for it: spell it `Tr` or `self::Tr`.
+///   Otherwise the result is a compile error that says so. Two node traits with one last segment
+///   are a compile error too;
+/// - premises are copied as written. A premise that names a routed trait bare, on a type the
+///   engine takes part in the cycle, is read by the engine as a cycle bound;
+/// - a bound on a type parameter is copied as written too, inline or in the where clause. When it
+///   spells a node's trait by path (`impl<T: crate::m::Tr> crate::m::Tr for Wrap<T>`), the engine
+///   reads it as an opt-out, and this engine fails with `E0275`. Spell such a bound bare
+///   (`impl<T: Tr> crate::m::Tr for Wrap<T>`);
+/// - the engine reads the cycle from the node types a bound names. A bound on a projection that
+///   names none (`<Alias as Proj>::Y: Tr`, with `Y = Stmt`) is no cycle bound to it, even when a
+///   custom `peel` gives `Stmt` for it, and the cycle fails with `E0275`. One whose own type names
+///   a node type (`<Wrap<Stmt> as Proj>::Y: Tr`) works;
+/// - impls with one whole header (one per `#[cfg]`, say) take the `in_module = true` nodes of that
+///   header in order, as `analyze_items` makes them, or all take its one node. Two or more such
+///   nodes and another number of such impls are a compile error, and so is an `in_module = true`
+///   node whose header no impl has (one changed after the graph was built, say);
+/// - a hand-built graph with a node with an empty self type or trait, a node with
+///   `in_module = true` whose self type is not a path, or a node written as a bound that does not
+///   parse as a where predicate (a `Type::Verbatim` of other tokens, say) is a compile error. An
+///   edge to an `in_module = true` node writes that impl's self type and trait as they are, so add
+///   one by hand only for a bound spelled as them;
+/// - there is no `module = path` form.
+///
+/// Each of these compile errors comes with the module as given, its `#[decycle]` markers taken, so
+/// the code that uses its items gets no follow-on errors. The impls of the nodes keep only their
+/// premises in their where clauses there, so the cycle the engine did not take over does not
+/// overflow (`E0275`) on top.
+pub fn process_module_with_graph(
+    module: ItemMod,
+    graph: &crate::analysis::Graph,
+    decycle: &Path,
+    recurse_level: usize,
+    support_infinite_cycle: bool,
+) -> TokenStream {
+    if recurse_level == 0 {
+        return recurse_level_zero(module, decycle);
+    }
+    match crate::analysis::rebuild(module, graph, decycle) {
+        Ok(module) => process_module(module, decycle, recurse_level, support_infinite_cycle),
+        Err(out) => out,
+    }
+}
+
 fn process_module_inner(
     mut module: ItemMod,
     module_path: Option<&Path>,
@@ -475,6 +591,9 @@ fn process_module_inner(
     recurse_level: usize,
     support_infinite_cycle: bool,
 ) -> TokenStream {
+    if recurse_level == 0 {
+        return recurse_level_zero(module, decycle);
+    }
     // Under `module = path`, the cycle is solved on the module as written, and re-emitted items
     // are qualified only on output.
     let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));

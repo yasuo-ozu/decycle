@@ -59,7 +59,7 @@ macro_rules! cycle {
 }
 
 cycle!(decycle::decycle, ranked);
-cycle!(decycle::decycle(structural), structural);
+cycle!(decycle::decycle(wrap_types), structural);
 
 #[test]
 fn ranked_use_of_a_trampoline_under_deny_warnings() {

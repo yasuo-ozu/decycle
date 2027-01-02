@@ -67,7 +67,7 @@ macro_rules! twice_marked {
 }
 
 twice_marked!(ranked,);
-twice_marked!(structural, structural);
+twice_marked!(structural, wrap_types);
 
 #[test]
 fn a_twice_marked_trait_and_use_take_part_in_the_cycle_once() {

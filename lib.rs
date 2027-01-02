@@ -3,9 +3,11 @@
 #![doc(html_favicon_url = "https://raw.githubusercontent.com/yasuo-ozu/decycle/main/decycle.png")]
 #![doc = include_str!("README.md")]
 
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 pub use decycle_macro::__finalize;
 
+#[cfg(feature = "flatten_bounds")]
 #[doc(hidden)]
 pub use decycle_macro::__flatten_bounds;
 
@@ -15,43 +17,72 @@ pub use decycle_macro::__flatten_bounds;
 pub use announce;
 
 /// The obligation graph of a set of impls (`analyze_items`, or `analyze_announced` from announce
-/// data), for macro authors who feed it to `ranked::process_module_with_graph`,
-/// `structural::process_module_with_graph` or `flatten_bounds::process_module_with_graph`.
+/// data), for macro authors who feed it to `unroll_traits::process_module_with_graph`,
+/// `wrap_types::process_module_with_graph` or `flatten_bounds::process_module_with_graph`.
+/// `analyze_announced` and the announce data it reads need the `flatten_bounds` feature too.
 #[cfg(feature = "api")]
 pub use decycle_impl::analysis;
-/// The programmatic API of the **flatten-bounds** engine (`#[decycle(flatten_bounds)]`), for macro
-/// authors.
-#[cfg(feature = "api")]
+/// The programmatic API of the **`flatten_bounds`** engine (`#[decycle(flatten_bounds)]`), for
+/// macro authors. Needs the `flatten_bounds` feature too.
+#[cfg(all(feature = "api", feature = "flatten_bounds"))]
 pub use decycle_impl::flatten_bounds;
-/// The programmatic API of the default **ranked** engine, for macro authors. Most users want the
-/// [`macro@decycle`] attribute instead.
-#[cfg(feature = "api")]
-pub use decycle_impl::ranked;
-/// The programmatic API of the **structural** engine (`#[decycle(structural)]`), for macro
+/// The programmatic API of the default **`unroll_traits`** engine, for macro authors. Most users
+/// want the [`macro@decycle`] attribute instead. Needs the `unroll_traits` feature too.
+#[cfg(all(feature = "api", feature = "unroll_traits"))]
+pub use decycle_impl::ranked as unroll_traits;
+/// The programmatic API of the **`wrap_types`** engine (`#[decycle(wrap_types)]`), for macro
 /// authors.
 #[cfg(feature = "api")]
-pub use decycle_impl::structural;
+pub use decycle_impl::structural as wrap_types;
+
+/// The old name of [`unroll_traits`], kept for one more release.
+///
+/// rustc warns where this module itself is named (`use decycle::ranked;`,
+/// `use decycle::ranked::*;`), but not for a path through it to an item
+/// (`decycle::ranked::process_module`).
+#[cfg(all(feature = "api", feature = "unroll_traits"))]
+#[deprecated(note = "renamed `decycle::unroll_traits`")]
+pub mod ranked {
+    pub use decycle_impl::ranked::*;
+}
+
+/// The old name of [`wrap_types`], kept for one more release.
+///
+/// rustc warns where this module itself is named (`use decycle::structural;`,
+/// `use decycle::structural::*;`), but not for a path through it to an item
+/// (`decycle::structural::process_module`).
+#[cfg(feature = "api")]
+#[deprecated(note = "renamed `decycle::wrap_types`")]
+pub mod structural {
+    pub use decycle_impl::structural::*;
+}
+
 /// Attribute macro that rewrites a module to break circular trait obligations. The crate
 /// documentation is the full guide.
 ///
 /// # Three engines
 ///
-/// On a module, `#[decycle]` uses one of three engines:
+/// On a module, `#[decycle]` uses one of three engines. Each is named by what it does to break the
+/// cycle:
 ///
-/// - the default **ranked** engine (`#[decycle]`): hidden "Ranked" helper traits, plus a
-///   thread-local re-entry registry at run time;
-/// - the **structural** engine (`#[decycle(structural)]`): a `#[repr(transparent)]` twin per type
-///   and layout casts, with nothing at run time;
-/// - the **flatten-bounds** engine (`#[decycle(flatten_bounds)]`), after the `coinduction` crate:
+/// - the default **`unroll_traits`** engine (`#[decycle]`, or `#[decycle(unroll_traits)]`): it
+///   copies each trait once per depth level, and each copy calls the level below. A thread-local
+///   re-entry registry carries a call past the last level at run time. It is behind the
+///   `unroll_traits` Cargo feature, which is on by default;
+/// - the **`wrap_types`** engine (`#[decycle(wrap_types)]`): it wraps each type of the cycle in a
+///   `#[repr(transparent)]` twin, and moves the impl onto the twin. It uses layout casts, and
+///   emits nothing for run time;
+/// - the **`flatten_bounds`** engine (`#[decycle(flatten_bounds)]`), after the `coinduction` crate:
 ///   it follows each bound through the impls of the module, the rules of its trait and the impls of
 ///   announced types, and replaces each bound on a cycle by the bounds that the cycle needs. It
-///   peels nothing, and emits only your impls with new `where` clauses.
+///   peels nothing, and emits only your impls with new `where` clauses. It is behind the
+///   `flatten_bounds` Cargo feature, which is on by default.
 ///
 /// The crate documentation compares the first two under *Two algorithms*, and describes the third
-/// under *The flatten-bounds engine*. The ranked and structural engines need the whole cycle in one
-/// inline `#[decycle]` module; the flatten-bounds engine can also follow it through the announced
-/// types of other modules. Mark each trait of the cycle, either with `#[decycle]` on its
-/// definition or with a `#[decycle] use` of a trait defined elsewhere.
+/// under *The flatten-bounds engine*. The `unroll_traits` and `wrap_types` engines need the whole
+/// cycle in one inline `#[decycle]` module; the flatten-bounds engine can also follow it through
+/// the announced types of other modules. Mark each trait of the cycle, either with `#[decycle]` on
+/// its definition or with a `#[decycle] use` of a trait defined elsewhere.
 ///
 /// ```rust
 /// # use decycle::decycle;
@@ -100,14 +131,18 @@ pub use decycle_impl::structural;
 /// ## Attribute Arguments
 ///
 /// - **Module**:
-///   - `#[decycle::decycle(structural | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
-///   - `structural`: use the structural engine. It cannot be combined with `recurse_level` or
-///     `support_infinite_cycle`.
-///   - `flatten_bounds`: use the flatten-bounds engine. It cannot be combined with `structural`,
-///     `recurse_level` or `support_infinite_cycle`.
+///   - `#[decycle::decycle(unroll_traits | wrap_types | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+///   - `unroll_traits`: use the default engine. Writing it is optional. Without the `unroll_traits`
+///     feature, a module that does not name another engine is an error.
+///   - `wrap_types`: use the `wrap_types` engine. It cannot be combined with `unroll_traits`,
+///     `recurse_level` or `support_infinite_cycle`. Its old name, `structural`, still works, with
+///     a deprecation warning.
+///   - `flatten_bounds`: use the flatten-bounds engine. It cannot be combined with `unroll_traits`,
+///     `wrap_types`, `recurse_level` or `support_infinite_cycle`. Without the `flatten_bounds`
+///     feature, it is an error.
 ///   - `module`: the absolute path of the annotated module (`crate::path::to::m`). See below.
-///   - `recurse_level`: expansion depth (default 10, at least 1). Ranked engine only.
-///   - `support_infinite_cycle`: let recursion go past the floor (default true). Ranked engine
+///   - `recurse_level`: expansion depth (default 10, at least 1). `unroll_traits` only.
+///   - `support_infinite_cycle`: let recursion go past the floor (default true). `unroll_traits`
 ///     only.
 ///   - `decycle`: override the path used to refer to this crate.
 /// - **Trait** (outside a `#[decycle]` module):
@@ -215,7 +250,8 @@ pub use decycle_impl::structural;
 ///
 /// ### Recursion limits
 ///
-/// `recurse_level` (at least 1) is the number of ranks the ranked engine builds at compile time.
+/// `recurse_level` (at least 1) is the number of ranks the `unroll_traits` engine builds at compile
+/// time.
 /// What happens when recursion goes deeper depends on `support_infinite_cycle`:
 ///
 /// - `true` (the default): the floor calls the original impl again through a fn pointer kept in a
@@ -229,11 +265,11 @@ pub use decycle_impl::structural;
 ///
 /// ## Unsupported shapes
 ///
-/// The ranked and structural engines reject these with an error on the item. The flatten-bounds
-/// engine leaves the items of an impl as written, so it accepts `async fn` and return-position
-/// `impl Trait`. It follows a wrapped bound through an impl of the module, a rule of the trait or
-/// an impl of an announced type, and through nothing else. It does not break a cycle between the
-/// types of two modules.
+/// The `unroll_traits` and `wrap_types` engines reject these with an error on the item. The
+/// flatten-bounds engine leaves the items of an impl as written, so it accepts `async fn` and
+/// return-position `impl Trait`. It follows a wrapped bound through an impl of the module, a rule
+/// of the trait or an impl of an announced type, and through nothing else. It does not break a
+/// cycle between the types of two modules.
 ///
 /// - `async fn`: return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead;
 /// - return-position `impl Trait`: declare an associated type and return it
@@ -249,8 +285,11 @@ pub use decycle_macro::decycle;
 ///
 /// - a method with return-position `impl Trait`;
 /// - an `async fn` method;
-/// - a default on a generic parameter (`trait Tr<T = u8>`). Only the ranked engine has this rule:
-///   `decycle::check(structural)` skips it.
+/// - a default on a generic parameter (`trait Tr<T = u8>`). Only the `unroll_traits` engine has
+///   this rule: `decycle::check(wrap_types)` skips it.
+///
+/// `decycle::check(unroll_traits)` is the same as `decycle::check`. `decycle::check(structural)`,
+/// the old name of `decycle::check(wrap_types)`, still works, with a deprecation warning.
 ///
 /// ```compile_fail
 /// #[decycle::announce::announce(announce = ::decycle::announce, decycle::check)]
@@ -261,6 +300,7 @@ pub use decycle_macro::decycle;
 pub use decycle_macro::check;
 
 /// Runtime fn-pointer registry backing unbounded `support_infinite_cycle` re-entry.
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 pub mod __reentry {
     /// FNV-1a offset basis: the seed of every generated fingerprint fold.

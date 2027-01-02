@@ -60,7 +60,7 @@ mod ranked {
     }
 }
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod structural {
     macro_rules! dec {
         ($n:expr) => {

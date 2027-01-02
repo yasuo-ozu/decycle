@@ -68,15 +68,15 @@ fn announced_trait_is_an_ordinary_trait() {
     assert_eq!(3u8.name(vec![1, 2]), "3:2");
 }
 
-// `decycle::check(structural)` checks the structural engine's rules, which allow a default on a
-// generic param (the ranked engine does not; see the `check_default_param` case in
+// `decycle::check(wrap_types)` checks the `wrap_types` engine's rules, which allow a default on a
+// generic param (the `unroll_traits` engine does not; see the `check_default_param` case in
 // `tests/ui.rs`). A use site may leave out the defaulted argument.
-#[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
+#[decycle::announce::announce(announce = ::decycle::announce, decycle::check(wrap_types))]
 pub trait Weigh<T = u8> {
     fn weigh(&self, t: T, depth: usize) -> usize;
 }
 
-#[decycle::decycle(structural)]
+#[decycle::decycle(wrap_types)]
 mod structural_default {
     #[decycle]
     use crate::Weigh;

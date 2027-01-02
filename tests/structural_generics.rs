@@ -10,7 +10,7 @@ use decycle::decycle;
 mod terminator_carries_predicates {
     use super::*;
 
-    #[decycle(structural)]
+    #[decycle(wrap_types)]
     mod ast {
         #[decycle]
         pub trait Tr {
@@ -64,7 +64,7 @@ mod terminator_carries_predicates {
 mod assoc_binding_keeps_the_guard_honest {
     use super::*;
 
-    #[decycle(structural)]
+    #[decycle(wrap_types)]
     mod ast {
         #[decycle]
         pub trait Tr {

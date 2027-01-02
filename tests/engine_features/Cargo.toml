@@ -1,0 +1,27 @@
+# Deliberately NOT a workspace member (see the root manifest's `[workspace] exclude`), like
+# `tests/nostd_consumer`: cargo unifies features across a workspace, so as a member it would get
+# the engines that the other members turn on. Its own empty `[workspace]` table keeps it a
+# standalone crate.
+#
+# It builds `decycle` with the engine features off, and checks what that does: run it as
+# `cargo test --manifest-path tests/engine_features/Cargo.toml`. Each feature below turns one engine
+# back on, so an engine behind a feature of its own is checked off by the same command.
+[package]
+name = "engine_features"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# All default features but the engines'.
+decycle = { path = "../..", default-features = false, features = ["std", "api", "announce"] }
+
+[dev-dependencies]
+subcrate = { version = "0.3.2", default-features = false, features = ["build"] }
+syn = { version = "2.0", default-features = false, features = ["clone-impls", "full", "parsing", "printing"] }
+
+[features]
+unroll_traits = ["decycle/unroll_traits"]
+flatten_bounds = ["decycle/flatten_bounds"]
+
+[workspace]

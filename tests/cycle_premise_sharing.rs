@@ -149,7 +149,7 @@ macro_rules! grammar {
 }
 
 grammar!(ranked []);
-grammar!(structural[structural]);
+grammar!(structural[wrap_types]);
 
 /// `Clone + Debug`, not `Default`: what the `Expr` cycle needs, and not the `Left` cycle's premise.
 #[derive(Clone, Debug)]

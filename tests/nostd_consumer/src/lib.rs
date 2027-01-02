@@ -3,15 +3,15 @@
 //!
 //! It covers the setups supported without `std`:
 //!
-//!   * the structural engine, which emits no runtime machinery;
-//!   * the ranked engine with `support_infinite_cycle = false`, which needs no re-entry registry
-//!     (the registry is a `thread_local!`, so it needs `std`); and
+//!   * the `wrap_types` engine, which emits no runtime machinery;
+//!   * the `unroll_traits` engine with `support_infinite_cycle = false`, which needs no re-entry
+//!     registry (the registry is a `thread_local!`, so it needs `std`); and
 //!   * the flatten-bounds engine, which only rewrites `where` clauses.
 //!
 //! It also announces a trait (`#[announce]` with `decycle::check`, via the `announce` feature)
 //! and brings it into a module of each kind with `#[decycle] use`.
 //!
-//! Unbounded ranked without `std` must fail with a diagnostic naming
+//! Unbounded `unroll_traits` without `std` must fail with a diagnostic naming
 //! `UnboundedReentryRequiresTheDecycleStdFeature`. This crate must build, so it does not check
 //! that case.
 
@@ -20,7 +20,7 @@
 use decycle::decycle;
 
 /// Structural engine: a classic `Expr` ↔ `Stmt` AST cycle.
-#[decycle(structural)]
+#[decycle(wrap_types)]
 pub mod structural_cycle {
     #[decycle]
     pub trait Eval {
@@ -86,8 +86,8 @@ pub trait Announced {
     fn depth(&self) -> u32;
 }
 
-/// The same trait, announced for the structural engine (`decycle::check(structural)`).
-#[decycle::announce::announce(announce = ::decycle::announce, decycle::check(structural))]
+/// The same trait, announced for the `wrap_types` engine (`decycle::check(wrap_types)`).
+#[decycle::announce::announce(announce = ::decycle::announce, decycle::check(wrap_types))]
 pub trait AnnouncedStructural<T = u32> {
     fn depth(&self, t: T) -> u32;
 }
@@ -120,7 +120,7 @@ pub mod ranked_announced {
     }
 }
 
-#[decycle(structural)]
+#[decycle(wrap_types)]
 pub mod structural_announced {
     #[decycle]
     use super::AnnouncedStructural;
@@ -149,7 +149,7 @@ pub mod structural_announced {
 
 /// `module = path` in both engines: the qualified items, an announced one among them, and the check
 /// that the path names the module (spelled with `::core`, so it builds on a core-only target).
-#[decycle(structural, module = crate::structural_module_path)]
+#[decycle(wrap_types, module = crate::structural_module_path)]
 pub mod structural_module_path {
     #[decycle]
     pub trait Eval {

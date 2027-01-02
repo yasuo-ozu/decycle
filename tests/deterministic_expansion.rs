@@ -166,20 +166,20 @@ fn module() -> syn::ItemMod {
 fn structural_expansion_is_the_same_every_time() {
     let decycle: syn::Path = parse_quote!(::decycle);
     let module_path: syn::Path = parse_quote!(crate::m);
-    let first = decycle::structural::process_module(module(), &decycle).to_string();
+    let first = decycle::wrap_types::process_module(module(), &decycle).to_string();
     let first_at =
-        decycle::structural::process_module_at(module(), &module_path, &decycle).to_string();
+        decycle::wrap_types::process_module_at(module(), &module_path, &decycle).to_string();
     assert!(
         first.contains("__DecycleBody"),
         "sanity: the module is unrolled"
     );
     for _ in 0..8 {
         assert_eq!(
-            decycle::structural::process_module(module(), &decycle).to_string(),
+            decycle::wrap_types::process_module(module(), &decycle).to_string(),
             first
         );
         assert_eq!(
-            decycle::structural::process_module_at(module(), &module_path, &decycle).to_string(),
+            decycle::wrap_types::process_module_at(module(), &module_path, &decycle).to_string(),
             first_at
         );
     }

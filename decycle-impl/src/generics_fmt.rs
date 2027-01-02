@@ -17,6 +17,7 @@ pub(crate) enum DeclBounds {
     /// No user bounds, but relax `Sized`: `T: ?Sized`. Drops lifetime bounds. For ranked marker
     /// and alias generics. The parameter is only held in `PhantomData<*const T>` or behind a
     /// reference, so a `V: ?Sized` cycle must not fail E0277 just by being named.
+    #[cfg_attr(not(feature = "unroll_traits"), allow(dead_code))]
     Unsized,
     /// Keep bounds, strip defaults: `T: Bound`, `'a: 'b`. For the ranked re-entry fn and the
     /// ranked trait declaration.
@@ -95,6 +96,7 @@ pub(crate) fn wrap_angle(inner: &TokenStream) -> TokenStream {
 }
 
 /// `params` split into its lifetimes and the rest (its type and const parameters), each in order.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn split_lifetimes<'a>(
     params: impl IntoIterator<Item = &'a GenericParam>,
 ) -> (Vec<&'a GenericParam>, Vec<&'a GenericParam>) {
@@ -104,6 +106,7 @@ pub(crate) fn split_lifetimes<'a>(
 }
 
 /// The items of `items` whose `mask` entry is set, in order.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn masked<'a, T>(items: &'a [T], mask: &'a [bool]) -> impl Iterator<Item = &'a T> {
     items.iter().zip(mask).filter(|(_, k)| **k).map(|(t, _)| t)
 }

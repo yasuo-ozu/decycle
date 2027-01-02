@@ -46,7 +46,7 @@ macro_rules! tag_needs_nothing {
     };
 }
 tag_needs_nothing!(tag_needs_nothing_ranked);
-tag_needs_nothing!(tag_needs_nothing_structural, structural);
+tag_needs_nothing!(tag_needs_nothing_structural, wrap_types);
 
 #[test]
 fn a_wrapper_whose_impl_needs_nothing_passes_on_nothing() {
@@ -64,7 +64,7 @@ fn a_wrapper_whose_impl_needs_nothing_passes_on_nothing() {
 
 // The same with a tuple. Structural only: the ranked engine re-targets the bound
 // `(Term, u8): Size<T>` at `Term` itself (`ranked::peel`), so there `Expr` needs `Term: Size<T>`.
-under! { tuple_needs_nothing_structural [structural] {
+under! { tuple_needs_nothing_structural [wrap_types] {
     #[decycle]
     pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
     pub struct Term;
@@ -92,7 +92,7 @@ fn a_tuple_whose_impl_needs_nothing_passes_on_nothing() {
 // The module's `Keep` impl bounds its argument, so `Expr` reaches `Term` through it and needs
 // `T: Clone`. Without that premise this module does not compile (`E0277`). Structural only: the
 // ranked engine stops at `Keep`'s own impl, whose bound on `X` names no particular impl.
-under! { keep_bounds_its_argument_structural [structural] {
+under! { keep_bounds_its_argument_structural [wrap_types] {
     #[decycle]
     pub trait Size<T> { fn size(&self, t: &T, n: u32) -> u32; }
     pub struct Keep<X>(pub X);
@@ -145,7 +145,7 @@ macro_rules! tuple_bounds_its_member {
     };
 }
 tuple_bounds_its_member!(tuple_bounds_its_member_ranked);
-tuple_bounds_its_member!(tuple_bounds_its_member_structural, structural);
+tuple_bounds_its_member!(tuple_bounds_its_member_structural, wrap_types);
 
 #[test]
 fn a_tuple_whose_impl_bounds_the_member_passes_on_the_premise() {
@@ -195,7 +195,7 @@ macro_rules! wrapper_outside {
     };
 }
 wrapper_outside!(wrapper_outside_ranked);
-wrapper_outside!(wrapper_outside_structural, structural);
+wrapper_outside!(wrapper_outside_structural, wrap_types);
 
 #[test]
 fn a_wrapper_whose_impl_is_outside_the_module_passes_on_the_premise() {

@@ -407,7 +407,7 @@ fn check_concrete_self_spelling(
             return Err(syn::Error::new_spanned(
                 ty,
                 format!(
-                    "#[decycle(structural)]: this signature spells the concrete self type \
+                    "#[decycle(wrap_types)]: this signature spells the concrete self type \
                      `{self_ident}` where the trait's declaration may say `Self`, and the trait is \
                      `use`-imported so decycle cannot check which it is. Spell `Self` here (the two \
                      mean the same inside this impl, but only `Self` carries over to the generated \
@@ -428,13 +428,13 @@ fn check_concrete_self_spelling(
 /// Only bounds are checked. `where Self: Sized` bounds `Self` but does not mention it in a bound,
 /// and works on both sides.
 fn reject_self_mentioning_method_bounds(sig: &syn::Signature, ctx: &ProjCtx) -> syn::Result<()> {
-    const MSG: &str = "#[decycle(structural)]: a method-level generic bound that mentions `Self` \
+    const MSG: &str = "#[decycle(wrap_types)]: a method-level generic bound that mentions `Self` \
                        (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the \
                        generated terminator (where `Self` is the terminator type) and, as the body \
                        holder, for the natural type, so one `F` would have to satisfy the bound at \
                        both. Take a concrete form the layout cast can reinterpret instead: \
-                       `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, \
-                       which supports the generic form).";
+                       `fn(&Self)` or `&dyn Fn(&Self)` (or use the `unroll_traits` engine, \
+                       `#[decycle]`, which supports the generic form).";
     for tp in sig.generics.type_params() {
         if bounds_mention_self_resolved(&tp.bounds, ctx) {
             return Err(syn::Error::new_spanned(tp, MSG));
@@ -499,16 +499,16 @@ fn rec_method(
     if let Some(a) = &f.sig.asyncness {
         return Err(syn::Error::new_spanned(
             a,
-            "#[decycle(structural)]: `async fn` is not supported — the returned future is an opaque \
+            "#[decycle(wrap_types)]: `async fn` is not supported — the returned future is an opaque \
              type the layout cast cannot reinterpret. Return a boxed future \
              (`-> Pin<Box<dyn Future<Output = ..>>>`) instead.",
         ));
     }
     // Return-position `impl Trait` is opaque too.
-    if crate::finalize::sig_has_impl_trait_output(&f.sig) {
+    if crate::check::sig_has_impl_trait_output(&f.sig) {
         return Err(syn::Error::new_spanned(
             &f.sig.output,
-            "#[decycle(structural)]: return-position `impl Trait` is not supported — an opaque return \
+            "#[decycle(wrap_types)]: return-position `impl Trait` is not supported — an opaque return \
              type the layout cast cannot reinterpret. Declare an associated type and return it instead \
              (e.g. `type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type.",
         ));
@@ -521,7 +521,7 @@ fn rec_method(
             if has_self_mentioning_impl_trait(&nty) {
                 return Err(syn::Error::new_spanned(
                     &pt.ty,
-                    "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` \
+                    "#[decycle(wrap_types)]: an argument-position `impl Trait` that mentions `Self` \
                      (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a \
                      concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
                 ));
@@ -692,7 +692,7 @@ fn dyn_fn_adapter(
         return match strip_parens(ty) {
             Type::TraitObject(_) => Err(syn::Error::new(
                 ty.span(),
-                "#[decycle(structural)]: a by-value or boxed trait object mentioning `Self` \
+                "#[decycle(wrap_types)]: a by-value or boxed trait object mentioning `Self` \
                  cannot be forwarded soundly (its vtable names a different trait once `Self` is \
                  substituted). Take it by shared reference (`&dyn Fn(&Self) -> _`), or use a \
                  generic parameter instead of a trait object.",
@@ -706,7 +706,7 @@ fn dyn_fn_adapter(
     if r.mutability.is_some() {
         return Err(syn::Error::new(
             ty.span(),
-            "#[decycle(structural)]: `&mut dyn ..` mentioning `Self` cannot be forwarded soundly \
+            "#[decycle(wrap_types)]: `&mut dyn ..` mentioning `Self` cannot be forwarded soundly \
              (its vtable names a different trait once `Self` is substituted). Take it by shared \
              reference (`&dyn Fn(&Self) -> _`), or use a generic parameter instead.",
         ));
@@ -740,13 +740,13 @@ fn dyn_fn_adapter(
     let Some(pa) = sugar else {
         return Err(syn::Error::new(
             ty.span(),
-            "#[decycle(structural)]: only `&dyn Fn(..)` trait objects mentioning `Self` can be \
+            "#[decycle(wrap_types)]: only `&dyn Fn(..)` trait objects mentioning `Self` can be \
              forwarded. `FnMut`/`FnOnce`, additional bounds such as `+ Send`, and user traits \
              mentioning `Self` would need a vtable for a trait that does not exist after `Self` \
              is substituted. Take a `&dyn Fn(&Self)` (rebuilt by coercion) or a `fn(&Self)` \
              pointer instead — a method-level generic parameter does NOT work here, because its \
              bound would mention `Self` and this engine emits the method on two different `Self` \
-             types. (The ranked engine, `#[decycle]`, supports the generic form.)",
+             types. (The `unroll_traits` engine, `#[decycle]`, supports the generic form.)",
         ));
     };
 
@@ -796,7 +796,7 @@ fn forward_args(
                     syn::Pat::Ident(pi) => &pi.ident,
                     _ => return Err(syn::Error::new(
                         pt.span(),
-                        "#[decycle(structural)]: only simple identifier parameters are supported",
+                        "#[decycle(wrap_types)]: only simple identifier parameters are supported",
                     )),
                 };
             let ty = normalized(&pt.ty, ctx, 0)?;
@@ -810,7 +810,7 @@ fn forward_args(
                 if contains_self_dyn(&ty) {
                     return Err(syn::Error::new(
                         pt.ty.span(),
-                        "#[decycle(structural)]: a trait object mentioning `Self` in this position \
+                        "#[decycle(wrap_types)]: a trait object mentioning `Self` in this position \
                          cannot be forwarded soundly (its vtable would name a different trait once \
                          `Self` is substituted). Only a direct `&dyn Fn(..)` argument is rebuilt by \
                          coercion; use that or a `fn(..)` pointer. A method-level generic parameter \
@@ -990,7 +990,7 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
     if depth > MAX_PROJ_DEPTH {
         return Err(syn::Error::new(
             ty.span(),
-            "#[decycle(structural)]: recursion limit while resolving `Self::..` associated-type \
+            "#[decycle(wrap_types)]: recursion limit while resolving `Self::..` associated-type \
              projections (self-referential associated type definition?)",
         ));
     }
@@ -1019,7 +1019,7 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
                             return Err(syn::Error::new(
                                 span,
                                 format!(
-                                    "#[decycle(structural)]: a `Self` projection through a \
+                                    "#[decycle(wrap_types)]: a `Self` projection through a \
                                      different trait (`<Self as {}>::..`) is not supported — the \
                                      generated terminator implements only this impl's trait, so \
                                      the projection would not resolve on it. Spell the concrete \
@@ -1041,7 +1041,7 @@ fn normalize_projections(ty: &mut Type, ctx: &ProjCtx, depth: u8) -> syn::Result
                 if mentions_self(&q.ty) {
                     return Err(syn::Error::new(
                         span,
-                        "#[decycle(structural)]: cannot resolve a qualified projection whose base \
+                        "#[decycle(wrap_types)]: cannot resolve a qualified projection whose base \
                          mentions `Self` without being `Self` (e.g. `<Box<Self> as Tr>::Out`). \
                          Spell the concrete type instead.",
                     ));
@@ -1145,7 +1145,7 @@ fn resolve_self_projection(
         return Err(syn::Error::new(
             span,
             format!(
-                "#[decycle(structural)]: cannot resolve the projection `Self::{name}` — `{name}` \
+                "#[decycle(wrap_types)]: cannot resolve the projection `Self::{name}` — `{name}` \
                  is not an associated type defined in this impl (a supertrait's or another trait's \
                  associated type?), so the engine cannot tell whether it names the cycle type. \
                  Spell the concrete type instead.",
@@ -1156,7 +1156,7 @@ fn resolve_self_projection(
         return Err(syn::Error::new(
             span,
             format!(
-                "#[decycle(structural)]: generic associated type projections (`Self::{name}<..>`) \
+                "#[decycle(wrap_types)]: generic associated type projections (`Self::{name}<..>`) \
                  are not supported. Spell the concrete type instead.",
             ),
         ));
@@ -1172,7 +1172,7 @@ fn resolve_self_projection(
     if mentions_self(&base) {
         return Err(syn::Error::new(
             span,
-            "#[decycle(structural)]: cannot resolve a chained `Self` projection whose intermediate \
+            "#[decycle(wrap_types)]: cannot resolve a chained `Self` projection whose intermediate \
              type mentions `Self` without being `Self`. Spell the concrete type instead.",
         ));
     }

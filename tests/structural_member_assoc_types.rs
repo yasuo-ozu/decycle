@@ -38,7 +38,7 @@ impl Tr<char> for Leaf {
 
 /// Each member's error is the leaf's, and each body converts the other member's error into its own
 /// with `?`. The calls use both the bare trait name and method syntax.
-#[decycle(structural)]
+#[decycle(wrap_types)]
 pub mod issue {
     use super::Leaf;
     #[decycle]
@@ -83,7 +83,7 @@ pub mod issue {
 
 /// The member's impl names its parameters differently (`B`, `T` for `A`, `S`), and its associated
 /// type is built from them: the body needs `<Stmt<S> as Collect<A>>::Out` to be `Vec<S>`.
-#[decycle(structural)]
+#[decycle(wrap_types)]
 pub mod renamed {
     #[decycle]
     pub trait Collect<A> {
@@ -126,7 +126,7 @@ pub mod renamed {
 }
 
 /// A binding written by hand is kept as written, not added twice.
-#[decycle(structural)]
+#[decycle(wrap_types)]
 pub mod hand_written {
     use super::Leaf;
     #[decycle]

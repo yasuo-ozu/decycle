@@ -12,6 +12,13 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   replaces each bound on a cycle by the bounds that the cycle needs outside itself. It emits only
   your impls with new `where` clauses: no helper trait, no cast, nothing at run time. So it builds
   for `no_std`, and accepts `async fn` and return-position `impl Trait`.
+  - It is behind a new Cargo feature of the same name, `flatten_bounds`, on by default. With it
+    off, its code is not built, `decycle::flatten_bounds`, `decycle::__flatten_bounds` and the
+    announce-data part of `decycle::analysis` (below) are gone, and a `#[decycle(flatten_bounds)]`
+    module is an error: "the `flatten_bounds` engine is disabled: enable the `flatten_bounds`
+    feature of `decycle`, or write `#[decycle(wrap_types)]`". `decycle-macro` and `decycle-impl`
+    have the feature as well, and `decycle` switches both. With `default-features = false`, ask for
+    it with `features = ["flatten_bounds"]`.
   - A bound on a trait of the module is followed through an impl of the module, a rule of the
     trait, or an impl of an announced type, and through nothing else. A bound that none of them
     matches is left as written, and rustc proves it. If it closes a cycle, rustc reports `E0275`.
@@ -47,8 +54,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - Errors, each one alone: a type announced without its impls, a relative path in announced
     impls or in the rules of a trait brought in by `#[decycle] use`, `Self` in a rule, a rule that
     cannot be read, a bound that grows without end, and an impl whose bounds reach more than 1000
-    obligations. `flatten_bounds` cannot be combined with `structural`, `recurse_level` or
-    `support_infinite_cycle`, nor written on a trait.
+    obligations. `flatten_bounds` cannot be combined with `unroll_traits`, `wrap_types`,
+    `recurse_level` or `support_infinite_cycle`, nor written on a trait.
   - New hidden macro `decycle::__flatten_bounds`: the end of the announce chain that fetches what
     the `#[decycle] use` items of such a module name.
   - A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is
@@ -83,9 +90,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   end, with the checks of the engine (rules, announced impls, relative paths), and gives back the
   tokens passed along. `Rule::parse` reads `decycle::rules(..)`, so the data can also be built by
   hand.
-- **`decycle::flatten_bounds`** (feature `api`), with `process_module`, `process_module_at` and
-  **`process_module_with_graph(module, &graph, &decycle)`**, which rewrites a module from a
-  `Graph` the way `#[decycle(flatten_bounds)]` rewrites it, not from its markers. The impl of each
+- **`decycle::flatten_bounds`** (features `api` and `flatten_bounds`), with `process_module`,
+  `process_module_at` and **`process_module_with_graph(module, &graph, &decycle)`**, which
+  rewrites a module from a `Graph` the way `#[decycle(flatten_bounds)]` rewrites it, not from its
+  markers. The impl of each
   `in_module = true` node is found by its whole header, as in the other engines. It sees the nodes
   reached from its node, not through the node of another impl with generic parameters (what such
   an impl gives is filled in, in the impl's own terms; an elided lifetime in a header is such a
@@ -100,6 +108,38 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   with the module as given.
 - The error for an argument on an inner `#[decycle]` lists `flatten_bounds` among the engine
   options.
+
+### Changed
+
+- **The two engines are renamed after what they do to break a cycle.** The default engine, which
+  was called "ranked", is now `unroll_traits`: it copies each trait of the cycle once per depth
+  level, and each copy calls the level below. The structural engine is now `wrap_types`: it wraps
+  each type of the cycle in a `#[repr(transparent)]` twin type, and moves the impl onto the twin.
+  The engines themselves work as before. To migrate:
+  - `#[decycle(structural)]` → `#[decycle(wrap_types)]`, and `decycle::check(structural)` →
+    `decycle::check(wrap_types)`.
+  - `decycle::ranked` → `decycle::unroll_traits`, and `decycle::structural` →
+    `decycle::wrap_types` (the `api` feature).
+  - The old names still work, but they are deprecated, and a later release will remove them. The
+    keyword `structural` gives a deprecation warning at the keyword
+    (``use of deprecated constant `m::_::structural`: `#[decycle(structural)]` is renamed
+    `#[decycle(wrap_types)]` ``). `#[allow(deprecated)]` on the module silences it. The old modules
+    warn where they are named themselves (`use decycle::structural;`), but not on a path through
+    them (`decycle::structural::process_module`).
+  - The default engine can also be named: `#[decycle(unroll_traits)]` is the same as `#[decycle]`,
+    and `decycle::check(unroll_traits)` is the same as `decycle::check`. It cannot be combined with
+    `wrap_types`.
+  - Error messages use the new names: `#[decycle(wrap_types)]: ..` instead of
+    `#[decycle(structural)]: ..`, and "the `unroll_traits` engine" instead of "the ranked engine".
+- **The `unroll_traits` engine is behind a Cargo feature of the same name, on by default.** With it
+  off, its code is not built, `decycle::unroll_traits` (and `decycle::ranked`) and the re-entry
+  registry are gone, and a module that names no other engine is an error: "the default engine
+  `unroll_traits` is disabled: enable the `unroll_traits` feature of `decycle`, or write
+  `#[decycle(wrap_types)]`". The `wrap_types` engine has no feature; `#[decycle]` on a trait,
+  `decycle::check` and `decycle::analysis` work without it too. `decycle-macro` and
+  `decycle-impl` have the feature as well, and `decycle` switches both.
+  - **Breaking with `default-features = false`:** a crate that uses the default engine must now
+    ask for it, with `features = ["unroll_traits"]`.
 
 ## [0.9.2] — 2027-01-02
 

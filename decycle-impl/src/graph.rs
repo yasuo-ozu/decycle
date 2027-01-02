@@ -30,6 +30,7 @@ pub(crate) fn decompose<N: Clone + 'static, E: Clone + 'static>(
 }
 
 /// For each node, by position, the positions of the nodes reachable from it, itself included.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn reachable<N: 'static, E: 'static>(graph: &VecGraph<N, E>) -> Vec<HashSet<usize>> {
     use safegraph::algo::dfs::Dfs;
     graph.scope(|ctx| {

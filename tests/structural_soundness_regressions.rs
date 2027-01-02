@@ -9,7 +9,7 @@
 use decycle::decycle;
 
 // ---- #1: by-value Self / owned-receiver casts over a Box-bearing type (miri UB regression) ----
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod grow_ast {
     #[decycle]
     pub trait Grow {
@@ -68,7 +68,7 @@ fn box_bearing_self_return_is_sound() {
 }
 
 // ---- #2: mut / ref parameter patterns ----
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod params {
     #[decycle]
     pub trait Calc {
@@ -95,7 +95,7 @@ fn mut_and_ref_params_compile_and_run() {
 }
 
 // ---- #3: mixed cyclic + non-cyclic co-bound must keep the co-bound ----
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod cobound {
     #[decycle]
     pub trait Eval {
@@ -122,7 +122,7 @@ fn mixed_cobound_survives() {
 }
 
 // ---- #4: a user param named `__decycle_arg1` must not clash with generated idents ----
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod hygiene {
     #[decycle]
     pub trait Pair {
@@ -146,7 +146,7 @@ fn user_ident_named_like_generated_does_not_collide() {
 }
 
 // ---- README "Supported" list: receiver shapes, method generics, APIT, assoc items ----
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod coverage {
     #[decycle]
     pub trait Node {
@@ -212,7 +212,7 @@ fn receiver_shapes_generics_apit_and_assoc_items() {
 // ---- #7: args whose type mentions `Self` inside a fn pointer or `dyn Fn` ----
 // Structural casts them into terminator space. `impl Fn(&Self)` cannot be cast (its target has no
 // name) and is rejected (see the `structural_impl_fn_self_arg` case in `tests/ui.rs`).
-#[decycle(structural)]
+#[decycle(wrap_types)]
 mod self_args {
     #[decycle]
     pub trait Vis {

@@ -138,6 +138,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p decycle --no-default-features --target x86_64-unknown-none
       - run: cargo build -p decycle --no-default-features --features unroll_traits --target x86_64-unknown-none
+      - run: cargo build -p decycle --no-default-features --features flatten_bounds --target x86_64-unknown-none
       # `announce` builds for a core-only target too: the facade takes announce without its
       # `proc-macro-api` feature, so nothing of proc-macro2/syn reaches the target.
       - run: cargo build -p decycle --no-default-features --features announce --target x86_64-unknown-none
@@ -147,6 +148,7 @@ jobs:
       - run: cargo build -p decycle --no-default-features --features api
       - run: cargo build -p decycle --no-default-features --features announce
       - run: cargo build -p decycle --no-default-features --features unroll_traits
+      - run: cargo build -p decycle --no-default-features --features flatten_bounds
       - run: cargo build -p decycle --no-default-features --features std,api
       # The steps above build only the FACADE, which contains no expansions — so on their own they
       # say nothing about the code the macro emits. This fixture actually runs `#[decycle]` with
@@ -173,3 +175,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --manifest-path tests/engine_features/Cargo.toml
       - run: cargo test --manifest-path tests/engine_features/Cargo.toml --features unroll_traits
+      - run: cargo test --manifest-path tests/engine_features/Cargo.toml --features flatten_bounds

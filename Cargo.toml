@@ -20,8 +20,8 @@ exclude = ["decycle.png", "tests/", ".github/", "ISSUES.md"]
 path = "lib.rs"
 
 [dependencies]
-# `default-features = false` on both: their only feature, `unroll_traits`, is switched by this
-# crate's feature of that name.
+# `default-features = false` on both: their features, the engines `unroll_traits` and
+# `flatten_bounds`, are switched by this crate's features of those names.
 decycle-macro = { path = "macro", version = "0.9.2", default-features = false }
 decycle-impl = { path = "decycle-impl", version = "0.9.2", optional = true, default-features = false }
 # Re-exported as `decycle::announce`: a trait outside a `#[decycle] mod` is announced with it, so that
@@ -33,12 +33,17 @@ decycle-impl = { path = "decycle-impl", version = "0.9.2", optional = true, defa
 announce = { version = "0.3.0", optional = true, default-features = false }
 
 [features]
-default = ["std", "api", "announce", "unroll_traits"]
+default = ["std", "api", "announce", "unroll_traits", "flatten_bounds"]
 # The default engine, `#[decycle]` (or `#[decycle(unroll_traits)]`). Off, its code is not built
 # (in `decycle-macro` and `decycle-impl`), `decycle::unroll_traits` and the re-entry registry are
 # gone, and a module must name another engine (`#[decycle(wrap_types)]`). An engine behind a
 # feature forwards it to both crates like this; `decycle-impl?/..` leaves `api` as it is.
 unroll_traits = ["decycle-macro/unroll_traits", "decycle-impl?/unroll_traits"]
+# The `flatten_bounds` engine, `#[decycle(flatten_bounds)]`. Off, its code is not built, and
+# `decycle::flatten_bounds`, the announce-data part of `decycle::analysis` (`analyze_announced`,
+# `fetch_announced`, `read_announced` and their types) and `decycle::__flatten_bounds` are gone. A
+# module that names it is then an error.
+flatten_bounds = ["decycle-macro/flatten_bounds", "decycle-impl?/flatten_bounds"]
 # The unbounded re-entry registry of the `unroll_traits` engine is a `thread_local!` map. Without it
 # the engine still runs at a fixed depth (`support_infinite_cycle = false`), and the `wrap_types`
 # engine is unaffected: it emits no runtime machinery at all.

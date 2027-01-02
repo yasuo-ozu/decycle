@@ -22,5 +22,6 @@ syn = { version = "2.0", default-features = false, features = ["clone-impls", "f
 
 [features]
 unroll_traits = ["decycle/unroll_traits"]
+flatten_bounds = ["decycle/flatten_bounds"]
 
 [workspace]

@@ -29,6 +29,7 @@ All features are on by default. A normal `std` user needs none of these flags.
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
 | `unroll_traits` | on | Drops the default engine, `unroll_traits`, and its code. A module must then name another engine, as in `#[decycle(wrap_types)]`: `#[decycle]` alone is an error that says so. Also drops `decycle::unroll_traits` and the re-entry registry, which is all that `std` is for. The `wrap_types` engine has no feature: it is always there. |
+| `flatten_bounds` | on | Drops the `flatten_bounds` engine and its code. A module that names it, `#[decycle(flatten_bounds)]`, is then an error that says so. Also drops `decycle::flatten_bounds`, and the part of `decycle::analysis` that reads announce data (`analyze_announced`, `fetch_announced`, `read_announced` and their types). |
 | `std` | on | Drops the re-entry registry, a `thread_local!` map. The `unroll_traits` engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The `wrap_types` engine is not affected. |
 | `api` | on | Drops `decycle::{unroll_traits, wrap_types, flatten_bounds}`, the engines' entry points for macro authors (and their old names, `decycle::{ranked, structural}`), and `decycle::analysis`. `no_std` needs it off. |
 | `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
@@ -43,8 +44,9 @@ decycle = { version = "0.9.2", default-features = false, features = ["unroll_tra
 # decycle = { version = "0.9.2", default-features = false, features = ["unroll_traits", "announce"] }
 ```
 
-`default-features = false` turns the default engine off too, so `features = ["unroll_traits"]`
-turns it back on. Leave it out if every module is `#[decycle(wrap_types)]`.
+`default-features = false` turns the engines off too, so `features = ["unroll_traits"]` turns the
+default engine back on. Add `"flatten_bounds"` for `#[decycle(flatten_bounds)]` modules. Leave
+both out if every module is `#[decycle(wrap_types)]`.
 
 Turning `api` off does not make a native build smaller: `decycle-macro` always builds
 `decycle-impl` for the host. The feature only keeps it off the target.
@@ -816,9 +818,9 @@ Limits:
 ### From a graph
 
 For macro authors, `decycle::flatten_bounds::process_module_with_graph(module, &graph, &decycle)`
-(feature `api`) rewrites a module from a `decycle::analysis::Graph`, not from its `#[decycle]`
-markers, as the other engines' `process_module_with_graph` do. So the module may spell its traits
-and types by any path, as generated code does.
+(features `api` and `flatten_bounds`) rewrites a module from a `decycle::analysis::Graph`, not
+from its `#[decycle]` markers, as the other engines' `process_module_with_graph` do. So the module
+may spell its traits and types by any path, as generated code does.
 
 `decycle::analysis::analyze_announced(items, &traits, &announced)` builds that graph the way this
 engine follows bounds. A bound on a listed trait goes to the node of each impl of `items` whose
@@ -900,7 +902,8 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
     deprecation warning.
   - `flatten_bounds`: use the flatten-bounds engine (see
     [The flatten-bounds engine](#the-flatten-bounds-engine)). It cannot be combined with
-    `unroll_traits`, `wrap_types`, `recurse_level` or `support_infinite_cycle`.
+    `unroll_traits`, `wrap_types`, `recurse_level` or `support_infinite_cycle`. Without the
+    `flatten_bounds` feature (see [Cargo features](#cargo-features)), it is an error.
   - `recurse_level`: the expansion depth (default 10, at least 1). `unroll_traits` only.
   - `support_infinite_cycle`: let recursion go past the floor (default `true`). `unroll_traits`
     only.

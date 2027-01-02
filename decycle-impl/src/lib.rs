@@ -39,9 +39,15 @@ pub use structural::{
     process_module as process_module_structural, process_module_at as process_module_structural_at,
 };
 
-// ===== The flatten-bounds engine (`#[decycle(flatten_bounds)]`), always compiled =====
+// ===== The `flatten_bounds` engine (`#[decycle(flatten_bounds)]`), behind the `flatten_bounds`
+// feature =====
+// Like the `unroll_traits` engine: its module, its root re-exports, and the root items only it uses
+// are under the feature. So is the announce-data part of `analysis` (`analyze_announced`), which is
+// built on it.
+#[cfg(feature = "flatten_bounds")]
 pub mod flatten_bounds;
 // Root re-exports for `decycle-macro`.
+#[cfg(feature = "flatten_bounds")]
 #[doc(hidden)]
 pub use flatten_bounds::{
     callback as flatten_bounds_callback, process_module as process_module_flatten_bounds,
@@ -76,6 +82,7 @@ pub use module_path::{module_path_error, ModulePathError};
 
 /// The error of the `unroll_traits` and flatten-bounds engines for a `#[decycle]` module with no
 /// `#[decycle]` trait or `use`: nothing marks a cycle participant.
+#[cfg(any(feature = "unroll_traits", feature = "flatten_bounds"))]
 pub(crate) const NO_DECYCLE_TRAITS_MSG: &str =
     "cannot detect traits nor `use` statement annotated with #[decycle]";
 
@@ -211,6 +218,7 @@ fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     )
 }
 
+#[cfg(any(feature = "unroll_traits", feature = "flatten_bounds"))]
 fn ident_to_path(ident: &Ident) -> Path {
     Path {
         leading_colon: None,

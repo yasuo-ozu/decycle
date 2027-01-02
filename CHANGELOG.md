@@ -12,6 +12,13 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   replaces each bound on a cycle by the bounds that the cycle needs outside itself. It emits only
   your impls with new `where` clauses: no helper trait, no cast, nothing at run time. So it builds
   for `no_std`, and accepts `async fn` and return-position `impl Trait`.
+  - It is behind a new Cargo feature of the same name, `flatten_bounds`, on by default. With it
+    off, its code is not built, `decycle::flatten_bounds`, `decycle::__flatten_bounds` and the
+    announce-data part of `decycle::analysis` (below) are gone, and a `#[decycle(flatten_bounds)]`
+    module is an error: "the `flatten_bounds` engine is disabled: enable the `flatten_bounds`
+    feature of `decycle`, or write `#[decycle(wrap_types)]`". `decycle-macro` and `decycle-impl`
+    have the feature as well, and `decycle` switches both. With `default-features = false`, ask for
+    it with `features = ["flatten_bounds"]`.
   - A bound on a trait of the module is followed through an impl of the module, a rule of the
     trait, or an impl of an announced type, and through nothing else. A bound that none of them
     matches is left as written, and rustc proves it. If it closes a cycle, rustc reports `E0275`.
@@ -83,8 +90,9 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   end, with the checks of the engine (rules, announced impls, relative paths), and gives back the
   tokens passed along. `Rule::parse` reads `decycle::rules(..)`, so the data can also be built by
   hand.
-- **`decycle::flatten_bounds`** (feature `api`), with `process_module`, `process_module_at` and
-  **`process_module_with_graph(module, &graph, &decycle)`**, which rewrites a module from a
+- **`decycle::flatten_bounds`** (features `api` and `flatten_bounds`), with `process_module`,
+  `process_module_at` and **`process_module_with_graph(module, &graph, &decycle)`**, which
+  rewrites a module from a
   `Graph` the way `#[decycle(flatten_bounds)]` rewrites it, not from its markers. The impl of each
   `in_module = true` node is found by its whole header, as in the other engines. It sees the nodes
   reached from its node, not through the node of another impl with generic parameters (what such

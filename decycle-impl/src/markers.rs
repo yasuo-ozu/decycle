@@ -140,16 +140,29 @@ fn names_routed(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
 
 /// `module` as given, for emitting next to an error that stops its engine before it runs: its
 /// markers taken ([`without_markers`]), and each impl [`quiet`], so that the cycle, which nothing
-/// broke, does not overflow (`E0275`) on top.
+/// broke, does not overflow (`E0275`) on top. Under `module = path` (`module_path`), its items are
+/// also qualified and it gets the path check, as an engine emits them, so that an item with
+/// `#[announce]` that uses bare names adds no error either.
 #[doc(hidden)]
-pub fn quiet_module(module: ItemMod, decycle: &syn::Path) -> ItemMod {
+pub fn quiet_module(
+    module: ItemMod,
+    module_path: Option<&syn::Path>,
+    decycle: &syn::Path,
+) -> ItemMod {
     let routed = crate::analysis::module_routes(&module, decycle)
         .map(|(_, routed)| routed)
         .unwrap_or_default();
+    let scope = module_path.map(|path| crate::module_path::ModuleScope::new(path, &module));
     let mut module = without_markers(module, decycle);
     for item in module.content.iter_mut().flat_map(|(_, items)| items) {
         let taken = std::mem::replace(item, Item::Verbatim(Default::default()));
         *item = quiet(taken, &routed);
+    }
+    if let Some(scope) = scope {
+        scope.qualify_module(&mut module);
+        if let Some((_, items)) = &mut module.content {
+            items.push(Item::Verbatim(scope.path_check()));
+        }
     }
     module
 }

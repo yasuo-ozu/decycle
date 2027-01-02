@@ -29,7 +29,10 @@ default-features = false
 features = ["clone-impls", "full", "parsing", "printing", "visit", "visit-mut"]
 
 [features]
-default = ["unroll_traits"]
+default = ["unroll_traits", "flatten_bounds"]
 # The default engine, `src/ranked/`. The `decycle` crate switches it with its feature of the same
 # name.
 unroll_traits = []
+# The `flatten_bounds` engine, `src/flatten_bounds/`, and `analysis::analyze_announced` with the
+# announce data it reads. The `decycle` crate switches it with its feature of the same name.
+flatten_bounds = []

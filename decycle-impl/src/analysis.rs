@@ -94,18 +94,26 @@
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
 //! find the cycle members for its growth check. That one is internal.
 
+// Built on the `flatten_bounds` engine, and behind its feature.
+#[cfg(feature = "flatten_bounds")]
 mod announced;
 mod items;
 mod rebuild;
 
+#[cfg(feature = "flatten_bounds")]
 pub(crate) use announced::read_input;
+#[cfg(feature = "flatten_bounds")]
 pub use announced::{
     analyze_announced, fetch_announced, read_announced, Announced, AnnouncedTrait, AnnouncedType,
     Rule,
 };
 pub use items::{analyze_items, peel_generic_args, Graph, ObligationNode, PathKey};
+// For the `flatten_bounds` engine.
+#[cfg(feature = "flatten_bounds")]
 pub(crate) use items::{header_matches, same_tokens, NodeImpl, SelfIs};
-pub(crate) use rebuild::{check_nodes, match_impls, rebuild};
+pub(crate) use rebuild::rebuild;
+#[cfg(feature = "flatten_bounds")]
+pub(crate) use rebuild::{check_nodes, match_impls};
 /// The graph crate [`Graph`] is built with, to read it.
 pub use safegraph;
 

@@ -29,6 +29,8 @@ default-features = false
 features = ["clone-impls", "full", "parsing", "printing", "proc-macro"]
 
 [features]
-default = ["unroll_traits"]
+default = ["unroll_traits", "flatten_bounds"]
 # The default engine. The `decycle` crate switches it with its feature of the same name.
 unroll_traits = ["decycle-impl/unroll_traits"]
+# The `flatten_bounds` engine. The `decycle` crate switches it with its feature of the same name.
+flatten_bounds = ["decycle-impl/flatten_bounds"]

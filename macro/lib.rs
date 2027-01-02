@@ -9,6 +9,7 @@ use template_quote::quote;
 use decycle_impl::{check_trait, check_trait_structural};
 #[cfg(feature = "unroll_traits")]
 use decycle_impl::{process_module, process_module_at};
+#[cfg(feature = "flatten_bounds")]
 use decycle_impl::{process_module_flatten_bounds, process_module_flatten_bounds_at};
 use decycle_impl::{process_module_structural, process_module_structural_at};
 
@@ -191,23 +192,60 @@ fn unroll_traits(
 #[cfg(not(feature = "unroll_traits"))]
 fn unroll_traits(
     module: ItemMod,
-    _: Option<&Path>,
+    module_path: Option<&Path>,
     decycle_path: &Path,
     _: &Args,
 ) -> proc_macro2::TokenStream {
     engine_disabled(
         module,
+        module_path,
         decycle_path,
         "the default engine `unroll_traits`",
         "unroll_traits",
     )
 }
 
+/// The `flatten_bounds` engine.
+#[cfg(feature = "flatten_bounds")]
+fn flatten_bounds(
+    module: ItemMod,
+    module_path: Option<&Path>,
+    decycle_path: &Path,
+) -> proc_macro2::TokenStream {
+    match module_path {
+        Some(module_path) => process_module_flatten_bounds_at(module, module_path, decycle_path),
+        None => process_module_flatten_bounds(module, decycle_path),
+    }
+}
+
+/// Without its feature, the `flatten_bounds` engine is this error, as `unroll_traits` is.
+#[cfg(not(feature = "flatten_bounds"))]
+fn flatten_bounds(
+    module: ItemMod,
+    module_path: Option<&Path>,
+    decycle_path: &Path,
+) -> proc_macro2::TokenStream {
+    engine_disabled(
+        module,
+        module_path,
+        decycle_path,
+        "the `flatten_bounds` engine",
+        "flatten_bounds",
+    )
+}
+
 /// The error for a module whose engine is behind a Cargo feature that is off. The module comes
-/// with it as given, so that the code that uses its items gets no errors of its own.
+/// with it as given (under `module = path`, qualified as an engine emits it), so that the code
+/// that uses its items gets no errors of its own.
 #[allow(dead_code)]
-fn engine_disabled(module: ItemMod, decycle_path: &Path, engine: &str, feature: &str) -> ! {
-    let module = decycle_impl::quiet_module(module, decycle_path);
+fn engine_disabled(
+    module: ItemMod,
+    module_path: Option<&Path>,
+    decycle_path: &Path,
+    engine: &str,
+    feature: &str,
+) -> ! {
+    let module = decycle_impl::quiet_module(module, module_path, decycle_path);
     set_dummy(quote!(#module));
     abort!(
         Span::call_site(),
@@ -343,12 +381,7 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                     "recurse_level / support_infinite_cycle are not supported with `flatten_bounds`"
                 )
             }
-            match module_path {
-                Some(module_path) => {
-                    process_module_flatten_bounds_at(module, module_path, &decycle_path)
-                }
-                None => process_module_flatten_bounds(module, &decycle_path),
-            }
+            flatten_bounds(module, module_path, &decycle_path)
         } else if args.structural {
             // The `wrap_types` engine has no ranks, so these options do not apply.
             if args.recurse_level.is_some() || args.support_infinite_cycle.is_some() {
@@ -462,6 +495,7 @@ pub fn __finalize(input: TokenStream) -> TokenStream {
 
 /// The end of the announce chain of a `#[decycle(flatten_bounds)]` module with `#[decycle] use`
 /// items: it gets their definitions and the module's impls, and emits the impls solved.
+#[cfg(feature = "flatten_bounds")]
 #[doc(hidden)]
 #[proc_macro]
 #[proc_macro_error]

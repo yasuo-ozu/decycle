@@ -7,6 +7,7 @@
 #[doc(hidden)]
 pub use decycle_macro::__finalize;
 
+#[cfg(feature = "flatten_bounds")]
 #[doc(hidden)]
 pub use decycle_macro::__flatten_bounds;
 
@@ -18,11 +19,12 @@ pub use announce;
 /// The obligation graph of a set of impls (`analyze_items`, or `analyze_announced` from announce
 /// data), for macro authors who feed it to `unroll_traits::process_module_with_graph`,
 /// `wrap_types::process_module_with_graph` or `flatten_bounds::process_module_with_graph`.
+/// `analyze_announced` and the announce data it reads need the `flatten_bounds` feature too.
 #[cfg(feature = "api")]
 pub use decycle_impl::analysis;
 /// The programmatic API of the **`flatten_bounds`** engine (`#[decycle(flatten_bounds)]`), for
-/// macro authors.
-#[cfg(feature = "api")]
+/// macro authors. Needs the `flatten_bounds` feature too.
+#[cfg(all(feature = "api", feature = "flatten_bounds"))]
 pub use decycle_impl::flatten_bounds;
 /// The programmatic API of the default **`unroll_traits`** engine, for macro authors. Most users
 /// want the [`macro@decycle`] attribute instead. Needs the `unroll_traits` feature too.
@@ -73,7 +75,8 @@ pub mod structural {
 /// - the **`flatten_bounds`** engine (`#[decycle(flatten_bounds)]`), after the `coinduction` crate:
 ///   it follows each bound through the impls of the module, the rules of its trait and the impls of
 ///   announced types, and replaces each bound on a cycle by the bounds that the cycle needs. It
-///   peels nothing, and emits only your impls with new `where` clauses.
+///   peels nothing, and emits only your impls with new `where` clauses. It is behind the
+///   `flatten_bounds` Cargo feature, which is on by default.
 ///
 /// The crate documentation compares the first two under *Two algorithms*, and describes the third
 /// under *The flatten-bounds engine*. The `unroll_traits` and `wrap_types` engines need the whole
@@ -135,7 +138,8 @@ pub mod structural {
 ///     `recurse_level` or `support_infinite_cycle`. Its old name, `structural`, still works, with
 ///     a deprecation warning.
 ///   - `flatten_bounds`: use the flatten-bounds engine. It cannot be combined with `unroll_traits`,
-///     `wrap_types`, `recurse_level` or `support_infinite_cycle`.
+///     `wrap_types`, `recurse_level` or `support_infinite_cycle`. Without the `flatten_bounds`
+///     feature, it is an error.
 ///   - `module`: the absolute path of the annotated module (`crate::path::to::m`). See below.
 ///   - `recurse_level`: expansion depth (default 10, at least 1). `unroll_traits` only.
 ///   - `support_infinite_cycle`: let recursion go past the floor (default true). `unroll_traits`

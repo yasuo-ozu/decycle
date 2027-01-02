@@ -138,16 +138,25 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// node. Each one is rewritten from the graph alone, as this engine rewrites an impl:
 ///
 /// - Its view of the graph is the nodes reached from its node, not through the `in_module = true`
-///   node of another impl with generic parameters. What an `in_module = false` node needs from
-///   such an impl, the predicates it fills in, are nodes in its own impl's terms, with edges of
-///   their own. An impl with no parameters is seen through: its nodes are in no one's terms.
+///   node of another impl with generic parameters (an elided lifetime in the header, as in
+///   `impl Tr for &Foo`, is one). What an `in_module = false` node needs from such an impl, the
+///   predicates it fills in, are nodes in its own impl's terms, with edges of their own. An impl
+///   with no parameters is seen through: its nodes are in no one's terms, but for `Self`, which is
+///   its type. A bound of one of them that names `Self` is not written in another impl: that impl
+///   states it, as a fact with no parameters, which rustc checks there.
+/// - The where clause of an `in_module = false` node holds its leaves: an empty one says it needs
+///   nothing, and `None` says that they are not known. For such a node on a cycle, what it needs
+///   is read from each impl of the module that proves it, one way: each predicate must be an edge
+///   of the node, or hold anyway (`Stmt: Sized`). An impl with no parameters that it has an edge
+///   to shows what it needs in its own node.
 /// - Each bound of the impl that stands for a node on a cycle of that view (a node its node has
 ///   an edge to, with the bound's `for<..>`, type and trait, `Self` read as the impl's type) is
 ///   replaced, where the impl writes it, by what the cycle depends on outside itself: the premises
 ///   of the other impls on it, the leaves in the where clauses of its `in_module = false` nodes,
 ///   and a bound for each edge that leaves the cycle, to a node that does not hold (its
-///   `binder ty: trait_path`). A node holds when its where clause is `None`, it has no edge to
-///   another impl with parameters, and all its edges go to nodes that hold.
+///   `binder ty: trait_path`). A node holds when its where clause is empty and says so (`None` for
+///   an impl, an empty where clause for an `in_module = false` node), it has no edge to another
+///   impl with parameters, and all its edges go to nodes that hold.
 /// - A bound that a bound under `for<..>` in the rewritten clause states already is dropped, as
 ///   this engine drops it (rustc finds the two ambiguous). The other bounds, and the spelling of
 ///   the impl, stay as written.
@@ -156,17 +165,26 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// no `unsafe`, nothing at run time. So a module may spell its traits and types by any path, as
 /// generated code does.
 ///
-/// With a graph of [`analyze_items`](crate::analysis::analyze_items), no node has leaves, and
-/// nothing is filled in through an impl with parameters. A bound on a cycle is replaced by what
-/// the graph shows, so a leaf it does not show (the `T: Clone` of `impl<T: Clone> Tr for Wrap<T>`)
-/// is missing from the rewritten impl. Where rustc needs it, that is a compile error (`E0277`),
-/// never a wrong program: rustc checks each rewritten impl.
+/// A bound on a cycle is never replaced without something that the cycle needs: that impl would
+/// hold where it does not, and a body or a caller could pick another method, so the program would
+/// compile and do something else. So it is a compile error when a node on the cycle does not say
+/// what it needs (`None`) and the graph does not show it either: a predicate of the impl that
+/// proves it that is no edge of the node, a predicate that cannot be written in the impl being
+/// rewritten (`T::Out` once `T` is a concrete type, `Self::Out` of another impl, a lifetime bound
+/// under the cycle's `for<..>`), an associated-type constraint of the node (`Tr<Out = u8>`), or no
+/// impl of the module that proves it. A graph of [`analyze_items`](crate::analysis::analyze_items)
+/// has `None` in every `in_module = false` node, and fills in nothing through an impl with
+/// parameters: a cycle through the `Wrap<Stmt>: Tr` of `impl<T: Tr + Clone> Tr for Wrap<T>` is an
+/// error, as the graph does not show `Stmt: Clone`, where a graph of
+/// [`analyze_announced`](crate::analysis::analyze_announced) has it. A bound that names an
+/// associated type of a node on the impl's own cycle (`<Stmt as Tr>::Out: Clone`) is an error too:
+/// rustc would prove the node to read the type, which needs the impl again (`E0275`).
 ///
 /// A malformed graph is a compile error, as in `ranked::process_module_with_graph`: a node with an
 /// empty self type or trait, an `in_module = true` node whose self type is not a path, and two or
 /// more `in_module = true` nodes of one header with another number of impls. It comes with the
-/// module as given, its markers taken. There is no `module = path` form, and no `#[cfg]` is
-/// evaluated: each impl given is an impl of the module.
+/// module as given, its markers taken, and so do the errors above. There is no `module = path`
+/// form, and no `#[cfg]` is evaluated: each impl given is an impl of the module.
 pub fn process_module_with_graph(
     module: ItemMod,
     graph: &crate::analysis::Graph,
@@ -640,6 +658,13 @@ pub(crate) fn name_elided(im: &ItemImpl) -> ItemImpl {
         }
     }
     im
+}
+
+/// Whether the header `self_ty: trait_path` has an elided lifetime (`&Foo`, `Sub<'_>`): the impl
+/// is generic over it, though it declares no parameter.
+pub(crate) fn has_elided(self_ty: &Type, trait_path: &Path) -> bool {
+    let header: ItemImpl = parse_quote!(impl #trait_path for #self_ty {});
+    !name_elided(&header).generics.params.is_empty()
 }
 
 /// `im` as the solver reads it ([`Normalizer`]).

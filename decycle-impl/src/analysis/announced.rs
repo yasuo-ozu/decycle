@@ -253,33 +253,47 @@ pub(crate) fn read_input(
 ///
 /// - through the impls of `items` whose headers it reaches, as in `analyze_items` (the same type
 ///   and trait as [`PathKey`]s, and headers that unify): an edge to the `in_module = true` node of
-///   each. The first of them, in item order, that it matches one way (the bound an instance of the
-///   header) fills in the impl's predicates, with the impl's parameters put in from the match:
-///   `Wrap<Stmt>: Tr` reaching `impl<T: Tr> Tr for Wrap<T>` also has an edge to `Stmt: Tr`, which
-///   reaches `Stmt`'s node. An impl with no generic parameters fills in nothing: its node has the
-///   edges. Neither does one whose header only unifies with the bound (a more general bound,
-///   `A: Tr<V>` toward `impl<T> Tr<Vec<T>> for A`), which gets just the edge;
-/// - else through the first rule of its trait that matches it ([`AnnouncedTrait::rules`]), or
-///   else the first impl of an announced type that does ([`AnnouncedType::impls`]), which fill in
-///   their predicates the same way, and have no node. So a bound on a type that is not a path
-///   (`[Stmt; 2]: Tr`, `(Stmt, u8): Tr`) is followed through the rules that match it.
+///   each. The one that it matches one way (the bound an instance of the header) fills in the
+///   impl's predicates, with the impl's parameters put in from the match: `Wrap<Stmt>: Tr`
+///   reaching `impl<T: Tr> Tr for Wrap<T>` also has an edge to `Stmt: Tr`, which reaches `Stmt`'s
+///   node. An impl with no generic parameters fills in nothing: its node has the edges. Neither
+///   does one whose header only unifies with the bound (a more general bound, `A: Tr<V>` toward
+///   `impl<T> Tr<Vec<T>> for A`), which gets just the edge: what the bound needs is not known;
+/// - else through the first impl of `items` with no node (its self type is not a path:
+///   `impl<A: Tr, B: Tr> Tr for (A, B)`, `impl<T: Tr> Tr for &T`), then the first rule of its trait
+///   ([`AnnouncedTrait::rules`]), then the first impl of an announced type
+///   ([`AnnouncedType::impls`]) that matches it, which fill in their predicates the same way, and
+///   have no node. So a bound on a type that is not a path (`[Stmt; 2]: Tr`, `(Stmt, u8): Tr`) is
+///   followed through the impls and rules that match it.
 ///
 /// A filled-in predicate that something matches is an `in_module = false` node too, with the
 /// edges that match gives it. One that nothing matches, or that names another trait
 /// (`Stmt: Clone`, from `impl<T: Clone> Tr for Wrap<T>`), is a leaf: it goes in the where clause of
 /// the `generics` of the `in_module = false` node that needs it, with the lifetime bounds of the
 /// impl or rule that fills it in. So the where clause of an `in_module = false` node holds the
-/// leaves its resolution needs, where `analyze_items` leaves it `None`. The implicit `T: Sized` of
-/// each parameter of a filled-in impl and of each type metavariable of a rule is a leaf too,
-/// left out where it holds whatever the parameters are (on a reference, a primitive or standard
+/// leaves its resolution needs, and is empty when there are none, where `analyze_items` leaves it
+/// `None`. The implicit `T: Sized` of each parameter of a filled-in impl and of each type
+/// metavariable of a rule is a leaf too, left out where it holds whatever the parameters are (on
+/// a reference, a primitive or standard
 /// container, a sized type of `items`, a sized parameter of the impl). A where bound that nothing
 /// matches is a premise of its impl, as in `analyze_items`.
 ///
 /// These are not followed, and are leaves or premises: a bound on another trait, one under two
-/// `for<..>`, one with an associated-type constraint (`Tr<Out = u8>`), and one on an associated
-/// type (`T::Out`, `<T as Tr>::Out`). A predicate under a `for<..>` of the bound it fills in, and
-/// that names one of its lifetimes, is under it too (`for<'r> &'r u8: Clone`). Only where bounds
-/// are read: an inline bound stays in the node's `generics`, as in `analyze_items`.
+/// `for<..>`, and one on an associated type (`T::Out`, `<T as Tr>::Out`). One with an
+/// associated-type constraint (`Tr<Out = u8>`) is followed as its trait bound. A predicate under a
+/// `for<..>` of the bound it fills in, and that names one of its lifetimes, is under it too
+/// (`for<'r> &'r u8: Clone`). Only where bounds are read: an inline bound stays in the node's
+/// `generics`, as in `analyze_items`.
+///
+/// The where clause of an `in_module = false` node is `None` when what it needs is not known: when
+/// it is more general than the impl it reaches (above), when it has an associated-type constraint,
+/// which a rewrite would lose, and when what proves it has a predicate that cannot be written in
+/// the impl's terms, and is left out. Such a predicate is a bound on `T::Out` once `T` is a
+/// concrete type (`Stmt<S>::Out` is ambiguous), on `Self::Out` of another impl with parameters,
+/// and a lifetime bound on a lifetime of the bound's `for<..>`. An impl with no parameters states
+/// its own as facts with no parameters, which rustc checks there: those are left out, and do not
+/// make a node unknown. `full_resolve::process_module_with_graph` rejects a cycle through an
+/// unknown node that the impls of the module do not explain.
 ///
 /// An `in_module = false` node is trimmed as in `analyze_items`: one with no binder and no
 /// leaves, whose only edge goes to an `in_module = true` node with the same `ty` and `trait_path`,
@@ -299,7 +313,10 @@ pub(crate) fn read_input(
 ///
 /// As in `#[decycle(full_resolve)]`: a bound that comes back on a bigger type each time
 /// (`G<T>` needs `G<W<T>>`) is an error at that type, and so are the bounds of one impl that reach
-/// more than 1000 obligations, at the impl's self type.
+/// more than 1000 obligations, at the impl's self type. A bound that two impls of `items` match
+/// one way is an error at its type: without `#[cfg]`, rustc rejects the two (`E0119`), and the
+/// graph is built without evaluating `#[cfg]`, so which one exists is not known. Evaluate the
+/// `#[cfg]`s first, and give it the impls that exist.
 pub fn analyze_announced<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     traits: &HashSet<PathKey>,

@@ -172,6 +172,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - The implicit `T: Sized` of the impls and rules on a cycle is carried like any other bound the
     cycle needs, so an impl with `T: ?Sized` on such a cycle gets `T: Sized`. A rule drops it for
     a metavariable with `$t: ?Sized`.
+  - A bound on a cycle is never replaced without something that the cycle needs: the impl would
+    hold where it does not, and a body or a caller could pick another method. So these are errors:
+    an impl on the cycle that needs a bound that cannot be written in the other impls (`T::Out`
+    once `T` is a concrete type, `Self::Out` of an impl with parameters, a lifetime bound under the
+    cycle's `for<..>`; write `<T as Trait>::Out`, which is carried as written), a bound on the cycle
+    with an associated-type constraint (`Tr<Out = u8>`, followed as its trait bound), and a bound
+    that names an associated type of a type on the impl's own cycle (`<Stmt as Tr>::Out: Clone`,
+    which rustc would have to prove the cycle to read). A `Self::Out` bound of an impl with no
+    parameters is a fact that rustc checks in that impl: it is left out of the others.
   - **Rules** are a `META` element of an announced trait:
     `#[announce(meta = decycle::rules((Vec<$t:ty>) => { $t: Size }, ...))]`. The pattern is a type
     with metavariables (`$t:ty` or `$t`, `$l:lifetime`, `$n:expr`), compared with the type as the
@@ -200,21 +209,26 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     (`impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A>` with
     `impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A>`). A bound the cycle needs that names one of
     them keeps the `for<..>`, renamed in an impl with a lifetime of that name, and a bound that it
-    states already is dropped (rustc finds the two ambiguous). A bound under two `for<..>` is left
-    as written.
+    states already is dropped (rustc finds the two ambiguous): the impl's parameters are fixed names
+    there, `Self` is the impl's type, and an associated-type constraint must be the same on both. A
+    bound under two `for<..>` is left as written.
 - **`decycle::analysis::analyze_announced(items, &traits, &announced)`**: the graph of
   `analyze_items`, built the way `#[decycle(full_resolve)]` follows bounds instead of with a
   `peel`. Each where bound of an impl of a listed trait goes to the `in_module = true` node of each
-  impl whose header it reaches, and the first of them that it matches one way fills in its
-  predicates, with the impl's parameters put in: `Wrap<Stmt>: Tr` toward
-  `impl<T: Tr> Tr for Wrap<T>` also has an edge to `Stmt: Tr`, which reaches `Stmt`'s node. An impl
-  with no parameters fills in nothing (its node has the edges), and neither does one whose header
-  only unifies with the bound. A bound that reaches no impl is followed through the first rule of
-  its trait, or else impl of an announced type, that matches it. A filled-in predicate that nothing
-  matches, or on another trait (`Stmt: Clone`), is a leaf, kept in the where clause of the
-  `in_module = false` node that needs it. The rest is as in `analyze_items`: premises, `Self` read
-  as the impl's type, `for<..>` binders, trimming. A bound that grows without end, and an impl whose
-  bounds reach more than 1000 obligations, are an error (`syn::Result`).
+  impl whose header it reaches, and the one that it matches one way fills in its predicates, with
+  the impl's parameters put in: `Wrap<Stmt>: Tr` toward `impl<T: Tr> Tr for Wrap<T>` also has an
+  edge to `Stmt: Tr`, which reaches `Stmt`'s node. An impl with no parameters fills in nothing (its
+  node has the edges), and neither does one whose header only unifies with the bound. A bound that
+  reaches no impl with a node is followed through the first impl of the module with no node
+  (`(A, B)`, `&T`), rule of its trait, or impl of an announced type that matches it. A filled-in
+  predicate that nothing matches, or on another trait (`Stmt: Clone`), is a leaf, kept in the where
+  clause of the `in_module = false` node that needs it, which is empty when there are none, and
+  `None` when they are not known: when the bound only unifies with the impl it reaches, has an
+  associated-type constraint, or needs a bound that the proof leaves out (as in the engine). The
+  rest is as in `analyze_items`: premises, `Self` read as the impl's type, `for<..>` binders,
+  trimming. A bound that grows without end, an impl whose bounds reach more than 1000 obligations,
+  and a bound that two impls match one way (one for each `#[cfg]`, which is not evaluated) are an
+  error (`syn::Result`).
 - **`decycle::analysis::Announced`**, with `AnnouncedTrait`, `AnnouncedType` and `Rule`: what a
   `#[decycle(full_resolve)]` module reads at the end of its announce chain (the traits it works on,
   with their rules, and the announced types, with their impls), as public data. `fetch_announced`
@@ -226,13 +240,16 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   `Graph` the way `#[decycle(full_resolve)]` rewrites it, not from its markers. The impl of each
   `in_module = true` node is found by its whole header, as in the other engines. It sees the nodes
   reached from its node, not through the node of another impl with generic parameters (what such
-  an impl gives is filled in, in the impl's own terms), and an impl with no parameters is seen
-  through. Each of its bounds on a cycle of that view is replaced, where the impl writes it, by the
-  premises and leaves of the cycle and the bounds that leave it, to nodes that do not hold. No
-  spelling changes: the output is the module without its markers, and these impls, with nothing at
-  run time. With a graph of `analyze_items`, which keeps no leaves, a leaf the graph does not show
-  is missing from the rewritten impl, and rustc reports the impl (a compile error, never a wrong
-  program). A malformed graph is a compile error, with the module as given.
+  an impl gives is filled in, in the impl's own terms; an elided lifetime in a header is such a
+  parameter), and an impl with no parameters is seen through, its bounds that name `Self` not
+  written in other impls. Each of its bounds on a cycle of that view is replaced, where the impl
+  writes it, by the premises and leaves of the cycle and the bounds that leave it, to nodes that do
+  not hold. For a node on the cycle whose where clause is `None` (each `in_module = false` node of
+  a graph of `analyze_items`), what it needs is read from the impl of the module that proves it: a
+  bound that the graph does not show, or a node that no impl of the module proves, is an error, and
+  so are the cycles that the engine rejects. No spelling changes: the output is the module without
+  its markers, and these impls, with nothing at run time. A malformed graph is a compile error,
+  with the module as given.
 - The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.
 
 ### Fixed

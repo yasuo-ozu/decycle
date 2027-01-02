@@ -2447,10 +2447,120 @@ fn full_resolve_case1_through_a_bound_under_for() {
     assert_eq!(<List as Tr<()>>::count(&list), 5);
 }
 
-/// The impls of `module` after `full_resolve::process_module_with_graph`, over the graph of
-/// `analyze_announced` (`announced`) or `analyze_items`, for the trait `Tr`: each as
-/// `self type => where clause`, squished.
-fn full_resolve_where_clauses(module: &syn::ItemMod, announced: bool) -> Vec<String> {
+/// A bound that a bound carried under `for<..>` states already is dropped, as the engine drops it:
+/// `&'r T: Clone` beside `for<'r1> &'r1 T: Clone`, the impl's `T` a fixed name (`E0283` before).
+#[expand_bridge::full_resolve_with_graph(crate::fr_instance::Tr)]
+pub mod fr_instance {
+    pub trait Tr<A> {
+        fn depth(&self) -> usize;
+    }
+    pub struct List<T>(pub T, pub usize);
+    pub struct Sub<'r, T>(pub &'r List<T>);
+
+    impl<T, A> crate::fr_instance::Tr<A> for List<T>
+    where
+        for<'r> Sub<'r, T>: crate::fr_instance::Tr<A>,
+    {
+        fn depth(&self) -> usize {
+            if self.1 == 0 {
+                0
+            } else {
+                1 + <Sub<'_, T> as Tr<A>>::depth(&Sub(self))
+            }
+        }
+    }
+    impl<'r, T, A> crate::fr_instance::Tr<A> for Sub<'r, T>
+    where
+        List<T>: crate::fr_instance::Tr<A>,
+        &'r T: Clone,
+    {
+        fn depth(&self) -> usize {
+            let t: &'r T = &self.0 .0;
+            let _copy = t.clone();
+            self.0 .1 + 100
+        }
+    }
+}
+
+#[test]
+fn full_resolve_drops_a_stated_instance() {
+    use fr_instance::{List, Tr};
+    assert_eq!(<List<u8> as Tr<u8>>::depth(&List(1, 1)), 102);
+}
+
+/// A bound on a tuple, or on a reference, is followed through the impls of the module for them,
+/// which have no node, as the engine follows it (`E0275` before: they were not followed).
+#[expand_bridge::full_resolve_with_graph(crate::fr_no_node::Tr)]
+pub mod fr_no_node {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Stmt(pub Option<Box<(Expr, u8)>>);
+    pub struct Expr(pub Stmt);
+    pub struct Node(pub Option<Box<Leaf>>);
+    pub struct Leaf(pub Node);
+
+    impl<A: crate::fr_no_node::Tr, B: crate::fr_no_node::Tr> crate::fr_no_node::Tr for (A, B) {
+        fn count(&self) -> usize {
+            self.0.count() + self.1.count()
+        }
+    }
+    impl<T: crate::fr_no_node::Tr + ?Sized> crate::fr_no_node::Tr for &T {
+        fn count(&self) -> usize {
+            (**self).count()
+        }
+    }
+    impl crate::fr_no_node::Tr for u8 {
+        fn count(&self) -> usize {
+            *self as usize
+        }
+    }
+    impl crate::fr_no_node::Tr for Stmt
+    where
+        (Expr, u8): crate::fr_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |pair| Tr::count(&**pair))
+        }
+    }
+    impl crate::fr_no_node::Tr for Expr
+    where
+        Stmt: crate::fr_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fr_no_node::Tr for Node
+    where
+        for<'a> &'a Leaf: crate::fr_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |l| Tr::count(&&**l))
+        }
+    }
+    impl crate::fr_no_node::Tr for Leaf
+    where
+        Node: crate::fr_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[test]
+fn full_resolve_follows_impls_with_no_node() {
+    use fr_no_node::{Expr, Leaf, Node, Stmt, Tr};
+    // Stmt(1) + (Expr(1) + Stmt(1), 10)
+    assert_eq!(Stmt(Some(Box::new((Expr(Stmt(None)), 10)))).count(), 13);
+    // Node(1) + Leaf(1) + Node(1)
+    assert_eq!(Node(Some(Box::new(Leaf(Node(None))))).count(), 3);
+}
+
+/// `module` after `full_resolve::process_module_with_graph`, over the graph of `analyze_announced`
+/// (`announced`) or `analyze_items`, for the trait `Tr`, as text.
+fn full_resolve_output(module: &syn::ItemMod, announced: bool) -> String {
     use decycle::analysis::{analyze_announced, analyze_items, peel_generic_args, PathKey};
     let traits = [PathKey::new(syn::parse_quote!(Tr))].into();
     let items = &module.content.as_ref().unwrap().1;
@@ -2459,12 +2569,19 @@ fn full_resolve_where_clauses(module: &syn::ItemMod, announced: bool) -> Vec<Str
     } else {
         analyze_items(items, &traits, peel_generic_args)
     };
-    let out = decycle::full_resolve::process_module_with_graph(
+    decycle::full_resolve::process_module_with_graph(
         module.clone(),
         &graph,
         &syn::parse_quote!(::decycle),
-    );
-    let out: syn::ItemMod = syn::parse2(out).unwrap();
+    )
+    .to_string()
+}
+
+/// The impls of `module` after `full_resolve::process_module_with_graph`, over the graph of
+/// `analyze_announced` (`announced`) or `analyze_items`, for the trait `Tr`: each as
+/// `self type => where clause`, squished.
+fn full_resolve_where_clauses(module: &syn::ItemMod, announced: bool) -> Vec<String> {
+    let out: syn::ItemMod = syn::parse_str(&full_resolve_output(module, announced)).unwrap();
     let squish = |t: &dyn quote::ToTokens| -> String {
         t.to_token_stream().to_string().split_whitespace().collect()
     };
@@ -2530,11 +2647,13 @@ fn full_resolve_writes_a_leaf_under_for() {
     );
 }
 
-/// A graph of `analyze_items` stores no leaves, and fills in nothing through a generic impl: the
-/// `Stmt<S>: Clone` that `Wrap`'s impl needs is missing, where the graph of `analyze_announced`
-/// has it. rustc would report the impl (`E0277`).
+/// A graph of `analyze_items` stores no leaves, and fills in nothing through a generic impl: it
+/// does not show the `Stmt<S>: Clone` that `Wrap`'s impl needs, where the graph of
+/// `analyze_announced` has it. Without it, `Stmt<S>: Tr` would hold for every `S`, so a body or a
+/// caller could pick another method, and the program compile and do something else. The rewrite
+/// reads what the node needs from `Wrap`'s impl, and it is an error.
 #[test]
-fn full_resolve_with_a_graph_of_analyze_items_misses_leaves() {
+fn full_resolve_with_a_graph_of_analyze_items_rejects_a_missing_leaf() {
     let module: syn::ItemMod = syn::parse_quote! {
         mod m {
             pub struct Wrap<T>(pub T);
@@ -2547,10 +2666,121 @@ fn full_resolve_with_a_graph_of_analyze_items_misses_leaves() {
         full_resolve_where_clauses(&module, true),
         ["Wrap<T> => ", "Stmt<S> => whereStmt<S>:Clone"]
     );
-    assert_eq!(
-        full_resolve_where_clauses(&module, false),
-        ["Wrap<T> => ", "Stmt<S> => "]
+    let out = full_resolve_output(&module, false);
+    assert!(
+        out.contains(
+            "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and \
+             `impl<T: Tr + Clone> Tr for Wrap<T>` needs `Stmt<S>: Clone` for it, which the graph \
+             does not show"
+        ),
+        "{out}"
     );
+}
+
+/// A graph of `analyze_announced` leaves the where clause of a node whose proof leaves something
+/// out `None`: here `T::Out: Clone`, which cannot be written once `T` is `Stmt<S>`. The rewrite
+/// reads it from `Wrap`'s impl, and it is an error, as in the engine: without it, `Stmt<S>: Tr`
+/// would hold for every `S`.
+#[test]
+fn full_resolve_rejects_a_cycle_that_leaves_a_bound_out() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct Wrap<T>(pub T);
+            pub struct Stmt<S>(pub S);
+            impl<T: Tr> Tr for Wrap<T> where T::Out: Clone {}
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr {}
+        }
+    };
+    let out = full_resolve_output(&module, true);
+    assert!(
+        out.contains(
+            "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and what proves that \
+             needs `T::Out: Clone`, a bound on an associated type of a parameter"
+        ),
+        "{out}"
+    );
+}
+
+/// A bound on an associated type of a node on the impl's own cycle: rustc proves the node to read
+/// the type, which needs the impl again (`E0275` before).
+#[test]
+fn full_resolve_rejects_a_projection_of_a_node_on_the_cycle() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct A;
+            pub struct B;
+            impl Tr for A where B: Tr, <B as Tr>::Out: Clone {}
+            impl Tr for B where A: Tr {}
+        }
+    };
+    let out = full_resolve_output(&module, true);
+    assert!(
+        out.contains(
+            "decycle: this bound names `<B as Tr>::Out`, an associated type of `B: Tr`, which is \
+             on a cycle with this impl"
+        ),
+        "{out}"
+    );
+}
+
+/// A bound with an associated-type constraint on a cycle, toward an impl with no parameters: the
+/// constraint would be lost (`B`'s impl may give `Out` another type), so it is an error, as in the
+/// engine.
+#[test]
+fn full_resolve_rejects_a_constraint_on_a_cycle() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct A;
+            pub struct B;
+            impl Tr for A where B: Tr<Out = u8> {}
+            impl Tr for B where A: Tr {}
+        }
+    };
+    let out = full_resolve_output(&module, true);
+    assert!(
+        out.contains(
+            "decycle: this bound is on a cycle through `B: Tr<Out = u8>`, whose associated-type \
+             constraint would be lost when the bounds on the cycle are replaced"
+        ),
+        "{out}"
+    );
+}
+
+/// `Self` in a node of `A`'s impl is `A`. `B`'s rewrite goes through `A`, which has no parameters:
+/// its bound `Vec<Self::Out>: Tr` is left out, not written in `B`, where `Self` is `B`. `A` states
+/// it. Before, `B` got `Vec<Self::Out>: Tr`.
+#[test]
+fn full_resolve_does_not_carry_self_of_another_impl() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct A;
+            pub struct B;
+            impl<T: Tr> Tr for Vec<T> {}
+            impl Tr for A where B: Tr, Vec<Self::Out>: Tr {}
+            impl Tr for B where A: Tr {}
+        }
+    };
+    assert_eq!(
+        full_resolve_where_clauses(&module, true),
+        ["Vec<T> => ", "A => whereVec<Self::Out>:Tr", "B => ",]
+    );
+}
+
+/// An impl with an elided lifetime in its header (`&Foo`) has a parameter: the rewrite does not
+/// see through it, so its `Self: Copy` is not carried into `Bar` as `&Foo: Copy`, which cannot be
+/// written there (`E0637`). `Bar` gets what its cycle needs, `&'static Foo: Copy`.
+#[test]
+fn full_resolve_does_not_see_through_an_elided_header() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct Foo;
+            pub struct Bar;
+            impl Tr for &Foo where Bar: Tr, Self: Copy {}
+            impl Tr for Bar where &'static Foo: Tr {}
+        }
+    };
+    let clauses = full_resolve_where_clauses(&module, true);
+    assert_eq!(clauses[1], "Bar => where&'staticFoo:Copy");
 }
 
 /// A malformed graph is a compile error, with the module as given, its markers taken.

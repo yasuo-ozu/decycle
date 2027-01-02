@@ -822,14 +822,15 @@ mod tree {
     #[decycle]
     use super::Count;
 
-    // A bound through `T::E`: once `T` is a concrete type it cannot be written, so it is left to
-    // rustc, which checks it where the impl is used.
+    // A bound on an associated type whose trait it names: on the cycle, it is carried as
+    // `<Leaf as crate::Elem>::E: Count`, which rustc proves (`u8: Count`). `T::E: Count` could not
+    // be written once `T` is `Leaf`, and is an error.
     pub struct Local<T>(pub Option<Box<T>>);
 
     impl<T> Count for Local<T>
     where
         T: Count + crate::Elem,
-        T::E: Count,
+        <T as crate::Elem>::E: Count,
     {
         fn count(&self) -> usize {
             self.0.as_ref().map_or(0, |t| t.count()) + 2
@@ -1549,4 +1550,148 @@ fn a_cycle_through_a_bound_under_for() {
     let list = List(Some(Box::new(Sub(&EMPTY))));
     assert_eq!(<List as Tr<u8>>::depth(&list), 2);
     assert_eq!(<Sub<'_> as Tr<()>>::depth(&Sub(&list)), 3);
+}
+
+// ----- a bound that a carried bound under for<..> states already -------------------------------
+
+/// `Sub<'r, T>` needs `&'r T: Clone`, and the cycle through `for<'r> Sub<'r, T>` carries
+/// `for<'r1> &'r1 T: Clone` into `Sub`'s impl. The two would be ambiguous to rustc (`E0283`), so
+/// the one it states is dropped: `T` is the impl's own `T`, a fixed name.
+#[decycle::decycle(full_resolve)]
+mod instance_on_a_parameter {
+    #[decycle]
+    pub trait Tr<A> {
+        fn depth(&self) -> usize;
+    }
+    pub struct List<T>(pub T, pub usize);
+    pub struct Sub<'r, T>(pub &'r List<T>);
+
+    impl<T, A> Tr<A> for List<T>
+    where
+        for<'r> Sub<'r, T>: Tr<A>,
+    {
+        fn depth(&self) -> usize {
+            if self.1 == 0 {
+                0
+            } else {
+                1 + <Sub<'_, T> as Tr<A>>::depth(&Sub(self))
+            }
+        }
+    }
+
+    impl<'r, T, A> Tr<A> for Sub<'r, T>
+    where
+        List<T>: Tr<A>,
+        &'r T: Clone,
+    {
+        fn depth(&self) -> usize {
+            let t: &'r T = &self.0 .0;
+            let _copy = t.clone();
+            self.0 .1 + 100
+        }
+    }
+}
+
+/// The same with an associated-type constraint on both, which must be the same.
+#[decycle::decycle(full_resolve)]
+mod instance_with_a_constraint {
+    pub trait Show {
+        type Out;
+        fn out(&self) -> Self::Out;
+    }
+    impl Show for &u8 {
+        type Out = u8;
+        fn out(&self) -> u8 {
+            **self
+        }
+    }
+    #[decycle]
+    pub trait Tr<A> {
+        fn depth(&self) -> usize;
+    }
+    pub struct List(pub u8, pub usize);
+    pub struct Sub<'r>(pub &'r List);
+
+    impl<A> Tr<A> for List
+    where
+        for<'r> Sub<'r>: Tr<A>,
+    {
+        fn depth(&self) -> usize {
+            if self.1 == 0 {
+                0
+            } else {
+                1 + <Sub<'_> as Tr<A>>::depth(&Sub(self))
+            }
+        }
+    }
+
+    impl<'r, A> Tr<A> for Sub<'r>
+    where
+        List: Tr<A>,
+        &'r u8: Show<Out = u8>,
+    {
+        fn depth(&self) -> usize {
+            let v: u8 = Show::out(&&self.0 .0);
+            v as usize + 100
+        }
+    }
+}
+
+/// The same with the bound spelled `Self: Clone`, which is `Sub<'a>: Clone`, with the self type
+/// written and elided.
+macro_rules! instance_through_self {
+    ($m:ident, $($header:tt)*) => {
+        #[decycle::decycle(full_resolve)]
+        mod $m {
+            #[decycle]
+            pub trait Tr {
+                fn depth(&self) -> usize;
+            }
+            pub struct List(pub Option<Box<List>>);
+            #[derive(Clone, Copy)]
+            pub struct Sub<'a>(pub &'a List);
+
+            impl $($header)*
+            where
+                List: Tr,
+                Self: Clone,
+            {
+                fn depth(&self) -> usize {
+                    1 + self.clone().0.depth()
+                }
+            }
+
+            impl Tr for List
+            where
+                for<'r> Sub<'r>: Tr,
+            {
+                fn depth(&self) -> usize {
+                    self.0.as_ref().map_or(0, |l| Sub(&**l).depth())
+                }
+            }
+        }
+    };
+}
+
+instance_through_self!(instance_through_self_named, <'a> Tr for Sub<'a>);
+instance_through_self!(instance_through_self_elided, Tr for Sub<'_>);
+
+#[test]
+fn a_stated_instance_is_dropped() {
+    {
+        use instance_on_a_parameter::{List, Tr};
+        assert_eq!(<List<u8> as Tr<u8>>::depth(&List(1, 1)), 102);
+    }
+    {
+        use instance_with_a_constraint::{List, Tr};
+        assert_eq!(<List as Tr<u8>>::depth(&List(1, 1)), 102);
+    }
+    {
+        use instance_through_self_named::{List, Tr};
+        assert_eq!(List(Some(Box::new(List(None)))).depth(), 1);
+    }
+    {
+        use instance_through_self_elided::{List, Tr};
+        assert_eq!(List(Some(Box::new(List(None)))).depth(), 1);
+    }
 }

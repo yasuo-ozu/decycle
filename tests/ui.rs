@@ -4395,6 +4395,161 @@ mod full_resolve {
         fn main() {}
     }
 
+    // `Wrap<Stmt<S>>: Tr` needs `<Stmt<S> as Tr>::Out: Clone`, which cannot be written in the
+    // impl of `Stmt` (`Stmt<S>::Out` is ambiguous). Replaced without it, the bound would hold for
+    // every `S`, and `(&w).name()` would call `Fallback::name`: a program that compiles and does
+    // something else. Before, it did.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and what proves that needs `T::Out: Clone`, a bound on an associated type of a parameter, which cannot be written once the parameter is a concrete type: the bounds on the cycle cannot be replaced without it",
+        should_error = "name the trait of the associated type (`<T as Trait>::Out`): such a bound is carried as written, if the trait is not on the cycle"
+    )]
+    mod bound_on_an_associated_type_through_a_cycle {
+        #[decycle::decycle(full_resolve)]
+        pub mod m {
+            use std::marker::PhantomData;
+
+            #[decycle]
+            pub trait Tr {
+                type Out;
+                fn name(&self) -> String;
+            }
+            pub trait Fallback {
+                fn name(&self) -> String;
+            }
+            impl<T> Fallback for &T {
+                fn name(&self) -> String {
+                    "fallback".to_string()
+                }
+            }
+
+            pub struct Wrap<T>(pub T);
+            impl<T: Tr> Tr for Wrap<T>
+            where
+                T::Out: Clone,
+            {
+                type Out = ();
+                fn name(&self) -> String {
+                    "Tr for Wrap".to_string()
+                }
+            }
+
+            pub struct Stmt<S>(pub PhantomData<S>);
+            impl<S> Tr for Stmt<S>
+            where
+                Wrap<Stmt<S>>: Tr,
+            {
+                type Out = S;
+                fn name(&self) -> String {
+                    #[allow(unused_imports)]
+                    use Fallback as _;
+                    let w: Wrap<Stmt<S>> = Wrap(Stmt(PhantomData));
+                    (&w).name()
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // `<Stmt<S> as Tr<A>>::Error` is read by proving `Stmt<S>: Tr<A>`, which is on a cycle with
+    // `Expr`'s impl: rustc would overflow (`E0275`), as it did before.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt<S>: Tr<A>`, which is on a cycle with this impl",
+        should_error = "rustc must prove `Stmt<S>: Tr<A>` to read the type, which needs this impl again (`E0275`); once the cycle is broken, rustc reads the type from the impl that proves it, so leave the bound out, or bound the type that impl gives it"
+    )]
+    mod bound_on_an_associated_type_of_a_type_on_the_cycle {
+        #[decycle::decycle(full_resolve)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<A> {
+                type Error;
+                fn run(&self, a: &A) -> Result<usize, Self::Error>;
+            }
+            pub struct Expr<S>(pub Option<Box<Stmt<S>>>);
+            pub struct Stmt<S>(pub Option<Box<Expr<S>>>, pub S);
+
+            impl<S, A> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A>,
+                <Stmt<S> as Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(s) => s.run(a).map_err(Into::into),
+                        None => Ok(1),
+                    }
+                }
+            }
+            impl<S, A> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(e) => e.run(a).map(|n| n + 1),
+                        None => Ok(1),
+                    }
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A bound with an associated-type constraint is followed as its trait bound. On a cycle, the
+    // constraint would be lost. Before, the cycle was not seen, and rustc overflowed (`E0275`).
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: this bound is on a cycle through `Stmt<S>: Tr<A, Error = String>`, whose associated-type constraint would be lost when the bounds on the cycle are replaced",
+        should_error = "write the bound without the constraint: once it is replaced, rustc reads the associated type from the impl that proves it"
+    )]
+    mod constraint_on_a_cycle {
+        #[decycle::decycle(full_resolve)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<A> {
+                type Error;
+                fn run(&self, a: &A) -> Result<usize, Self::Error>;
+            }
+            pub struct Expr<S>(pub Option<Box<Stmt<S>>>);
+            pub struct Stmt<S>(pub Option<Box<Expr<S>>>, pub S);
+
+            impl<S, A> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A, Error = String>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(s) => s.run(a),
+                        None => Ok(1),
+                    }
+                }
+            }
+            impl<S, A> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(e) => e.run(a).map(|n| n + 1),
+                        None => Ok(1),
+                    }
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     #[subcrate(
         ::decycle,
         error_count = 1,

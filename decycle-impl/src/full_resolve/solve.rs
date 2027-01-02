@@ -22,6 +22,13 @@
 //! the impl writes it, is replaced by the bounds that the cycle depends on outside itself: the
 //! leaves reached from it. The impls then have no cyclic bound, and each one still states every
 //! leaf that its body can need. This is the rewrite of the `coinduction` crate.
+//!
+//! The rewrite never drops what a cycle needs: that impl would hold where it does not, and a body
+//! or a caller could pick another method. So a cycle through a proof that leaves a predicate out
+//! ([`Gap`]) is an error: a predicate that cannot be written in the impl being rewritten, or the
+//! associated-type constraint of a bound (`Tr<Out = u8>`, which is followed as its trait bound).
+//! So is a bound that names an associated type of an obligation on the impl's own cycle: rustc
+//! proves the obligation to read it, which needs the impl again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -375,13 +382,104 @@ struct Candidate {
 pub(crate) struct Proof {
     pub(crate) children: Vec<Obligation>,
     pub(crate) sides: Vec<WherePredicate>,
-    /// No predicate was left out: a bound on an associated type that cannot be written, which rustc
-    /// checks where the impl is used.
-    pub(crate) complete: bool,
+    /// What the proof leaves out. Empty when nothing is.
+    pub(crate) gaps: Vec<Gap>,
     /// The impls of the module that the obligation reaches, by their index, in the graph of
     /// `crate::analysis::analyze_announced`. The engine leaves it empty.
     pub(crate) reaches: Vec<usize>,
 }
+
+/// What the proof of an obligation leaves out, or does not know. A bound on a cycle through such
+/// a proof cannot be replaced by what the cycle needs: the impl would hold where it does not, and
+/// a program could compile and do something else. That is an error.
+#[derive(Clone)]
+pub(crate) enum Gap {
+    /// A predicate of what proves the obligation that cannot be written in the impl being
+    /// rewritten: as written there, what it is, and how to write it instead.
+    Left {
+        written: String,
+        what: &'static str,
+        help: &'static str,
+    },
+    /// The obligation's own associated-type constraint (`Tr<Out = u8>`), which a replaced bound
+    /// loses.
+    Constraint,
+    /// The obligation reaches an impl of the module whose header it is not an instance of (it is
+    /// more general), so what proves it is not known. Only the graph of
+    /// `crate::analysis::analyze_announced` has it.
+    Unmatched,
+}
+
+impl Gap {
+    fn left(written: &impl ToTokens, what: &'static str, help: &'static str) -> Self {
+        Gap::Left {
+            written: display(written),
+            what,
+            help,
+        }
+    }
+
+    /// The error at `at`, a bound of the impl being rewritten, whose cycle goes through
+    /// `through`: the obligation whose proof has this gap.
+    pub(crate) fn failure(&self, at: &impl ToTokens, through: &TraitPred) -> Failure {
+        let through = display(&through.to_predicate());
+        match self {
+            Gap::Left {
+                written,
+                what,
+                help,
+            } => Failure::spanned(
+                at,
+                format!(
+                    "decycle: this bound is on a cycle through `{through}`, and what proves that \
+                     needs `{written}`, {what}: the bounds on the cycle cannot be replaced \
+                     without it"
+                ),
+            )
+            .help(*help),
+            Gap::Constraint => Failure::spanned(
+                at,
+                format!(
+                    "decycle: this bound is on a cycle through `{through}`, whose associated-type \
+                     constraint would be lost when the bounds on the cycle are replaced"
+                ),
+            )
+            .help(
+                "write the bound without the constraint: once it is replaced, rustc reads the \
+                 associated type from the impl that proves it",
+            ),
+            Gap::Unmatched => Failure::spanned(
+                at,
+                format!(
+                    "decycle: this bound is on a cycle through `{through}`, which no impl of the \
+                     module proves as written: what it needs is not known"
+                ),
+            )
+            .help(
+                "bound the types of the cycle so that each bound is an instance of the impl that \
+                 proves it",
+            ),
+        }
+    }
+}
+
+/// What a bound on `T::Out` is, when `T` is a concrete type where it is carried.
+const PROJECTION: &str = "a bound on an associated type of a parameter, which cannot be written \
+                          once the parameter is a concrete type";
+const PROJECTION_HELP: &str = "name the trait of the associated type (`<T as Trait>::Out`): such \
+                               a bound is carried as written, if the trait is not on the cycle";
+const SELF_PROJECTION: &str = "a bound on an associated type of `Self`, which is another type in \
+                               another impl";
+const SELF_PROJECTION_HELP: &str = "name the type and the trait (`<Type as Trait>::Out`): such a \
+                                    bound is carried as written, if the trait is not on the cycle";
+const TWO_BINDERS: &str = "a bound under a `for<..>` of its own, which cannot go under the \
+                           `for<..>` of the cycle's bound too";
+const TWO_BINDERS_HELP: &str = "write the bound under one `for<..>`";
+const BOUND_LIFETIME: &str = "a lifetime bound on a lifetime that the cycle's `for<..>` binds, \
+                              which no `where` clause can state";
+const BOUND_LIFETIME_HELP: &str =
+    "write the cycle's bound without `for<..>`, or bound the types so that the impl needs no \
+     bound on that lifetime";
 
 /// The traits, impls and announced types of a module, to solve its impls with.
 pub(crate) struct Solver<'a> {
@@ -389,6 +487,9 @@ pub(crate) struct Solver<'a> {
     /// The types of the module that are sized whatever their arguments are.
     pub(crate) sized_types: &'a HashSet<String>,
     module: Vec<Candidate>,
+    /// In the graph of `crate::analysis::analyze_announced`, the impls of the module that have no
+    /// node (their self type is not a path: `(A, B)`, `&T`). The engine has all in `module`.
+    others: Vec<Candidate>,
     announced: Vec<AnnouncedMatch<'a>>,
     /// How the graph of `crate::analysis::analyze_announced` names the traits. `None` for the
     /// engine.
@@ -441,6 +542,8 @@ pub(crate) struct Node {
     pub(crate) sides: Vec<WherePredicate>,
     /// An impl or a rule matched it, and none of their predicates was left out.
     matched: bool,
+    /// What its proof leaves out ([`Proof::gaps`]).
+    pub(crate) gaps: Vec<Gap>,
     /// Something matched it: it was followed, and proved.
     pub(crate) proved: bool,
     /// The impls of the module it reaches ([`Proof::reaches`]).
@@ -461,6 +564,7 @@ impl Builder {
             ob,
             sides: Vec::new(),
             matched: false,
+            gaps: Vec::new(),
             proved: false,
             reaches: Vec::new(),
             parent,
@@ -486,21 +590,27 @@ impl<'a> Solver<'a> {
     }
 
     /// The solver of the graph of `crate::analysis::analyze_announced`: the traits named as
-    /// `listed` says, and `impls` the impls of its `in_module = true` nodes, in order, each one an
-    /// impl of a listed trait.
+    /// `listed` says, `impls` the impls of its `in_module = true` nodes, in order, each one an
+    /// impl of a listed trait, and `others` the other impls of the module, in order. Those of
+    /// `others` that are not impls of a listed trait are left out.
     pub(crate) fn listed(
         traits: &'a [AnnouncedTrait],
         impls: &[ItemImpl],
+        others: &[ItemImpl],
         announced: &'a [AnnouncedType],
         sized_types: &'a HashSet<String>,
         listed: Listed,
     ) -> Self {
-        let solver = Self::with(traits, impls, announced, sized_types, Some(listed));
+        let mut solver = Self::with(traits, impls, announced, sized_types, Some(listed));
         assert_eq!(
             solver.module.len(),
             impls.len(),
             "each impl of a node is an impl of a listed trait"
         );
+        solver.others = others
+            .iter()
+            .filter_map(|im| solver.candidate(im, true))
+            .collect();
         solver
     }
 
@@ -515,6 +625,7 @@ impl<'a> Solver<'a> {
             traits,
             sized_types,
             module: Vec::new(),
+            others: Vec::new(),
             announced: Vec::new(),
             listed,
         };
@@ -651,12 +762,12 @@ impl<'a> Solver<'a> {
     }
 
     /// Whether `ob` is followed: a bound on a trait of the module, under one `for<..>` at most,
-    /// without an associated-type constraint (`Tr<Out = X>`, which a rewrite could not keep), and
-    /// not on an associated type.
+    /// and not on an associated type. One with an associated-type constraint (`Tr<Out = X>`) is
+    /// followed as its trait bound, so that a cycle through it is found. A rewrite could not keep
+    /// the constraint, so its proof has a [`Gap::Constraint`].
     pub(crate) fn followed(&self, ob: &Obligation, receiver: &Params) -> bool {
         ob.working.is_some()
             && ob.pred.bound_binder.is_none()
-            && !has_assoc_constraint(&ob.pred.path)
             && !is_projection(&ob.pred.ty, receiver)
     }
 
@@ -684,6 +795,46 @@ impl<'a> Solver<'a> {
     ) -> Option<Proof> {
         let c = &self.module[ix];
         self.instantiate(c, &c.self_ty, ob, receiver)
+    }
+
+    /// What proves `ob` through the first impl of the module that has no node and matches it
+    /// ([`Solver::listed`]).
+    pub(crate) fn expand_others(&self, ob: &Obligation, receiver: &Params) -> Option<Proof> {
+        let ix = ob.working?;
+        self.others
+            .iter()
+            .filter(|c| c.trait_ix == ix)
+            .find_map(|c| self.instantiate(c, &c.self_ty, ob, receiver))
+    }
+
+    /// What proves `ob` through the impl `im`, whatever trait it implements: its predicates, with
+    /// its parameters as the match of its header gives them, and a [`Gap::Constraint`] if `ob` has
+    /// an associated-type constraint. `None` when the header does not match `ob` one way.
+    pub(crate) fn fill_in(
+        &self,
+        im: &ItemImpl,
+        ob: &Obligation,
+        receiver: &Params,
+    ) -> Option<Proof> {
+        let (None, path, _) = im.trait_.as_ref()? else {
+            return None;
+        };
+        let (mut preds, sides) = split_predicates(&generics_predicates(&im.generics));
+        preds.extend(implicit_sized(&im.generics));
+        let mut proof = self.substitute(
+            &Params::of(im),
+            &im.self_ty,
+            &last_args(path),
+            &preds,
+            &sides,
+            None,
+            ob,
+            receiver,
+        )?;
+        if has_assoc_constraint(&ob.pred.path) {
+            proof.gaps.push(Gap::Constraint);
+        }
+        Some(proof)
     }
 
     /// What proves `ob` outside the module: the predicates of the first rule of the trait, or
@@ -777,28 +928,39 @@ impl<'a> Solver<'a> {
         // The lifetimes that the `for<..>` of `ob` binds: fixed names, which the match may have put
         // in the predicates.
         let bound_names = binder_names(ob.pred.binder.as_ref());
+        // An impl with no parameters states each of its predicates as a fact of its own, with no
+        // parameters, which rustc checks there (such a bound must hold). So one that cannot be
+        // written elsewhere may be left out: it holds, or that impl is an error.
+        let generic = !params.names.is_empty() || !params.lifetimes.is_empty();
         let mut children = Vec::new();
-        let mut complete = true;
+        let mut gaps = Vec::new();
         for original in preds {
             let mut pred = original.clone();
             replace_self.visit_type_mut(&mut pred.ty);
             replace_self.visit_path_mut(&mut pred.path);
             if mentions_self(&pred.ty) || mentions_self(&pred.path) {
-                // `Self::E` is the impl's own: in another impl `Self` is another type, and
-                // which trait `E` comes from is not known. Like a bound on `T::E` it is left to
-                // rustc, which checks it where the impl is used.
-                complete = false;
+                // `Self::E` is the impl's own: in another impl `Self` is another type, and which
+                // trait `E` comes from is not known.
+                if generic {
+                    gaps.push(Gap::left(
+                        &original.to_predicate(),
+                        SELF_PROJECTION,
+                        SELF_PROJECTION_HELP,
+                    ));
+                }
                 continue;
             }
             let mut apply = Apply::new(&subst, params, receiver, Reading::Premises);
             apply.visit_type_mut(&mut pred.ty);
             apply.visit_path_mut(&mut pred.path);
             if apply.failed {
-                // `T::E` with `T` a concrete type cannot be written (`Leaf::E` is ambiguous). Like
-                // any bound on an associated type it is left to rustc, which checks it where the
-                // impl is used.
+                // `T::E` with `T` a concrete type cannot be written (`Leaf::E` is ambiguous).
                 if is_projection(&original.ty, params) {
-                    complete = false;
+                    gaps.push(Gap::left(
+                        &original.to_predicate(),
+                        PROJECTION,
+                        PROJECTION_HELP,
+                    ));
                     continue;
                 }
                 return None;
@@ -823,8 +985,12 @@ impl<'a> Solver<'a> {
                 .collect();
             if let (false, Some(binder)) = (named.is_empty(), &ob.pred.binder) {
                 if pred.bound_binder.is_some() {
-                    // Under two `for<..>` already: left to rustc.
-                    complete = false;
+                    // Under a `for<..>` of its own, on the predicate and on the bound.
+                    gaps.push(Gap::left(
+                        &original.to_predicate(),
+                        TWO_BINDERS,
+                        TWO_BINDERS_HELP,
+                    ));
                     continue;
                 }
                 // Under `ob`'s `for<..>`, with its own lifetimes after those.
@@ -837,8 +1003,8 @@ impl<'a> Solver<'a> {
             children.push(self.obligation(&pred, own));
         }
         let mut out_sides = Vec::new();
-        for side in sides {
-            let mut side = side.clone();
+        for original in sides {
+            let mut side = original.clone();
             replace_self.visit_where_predicate_mut(&mut side);
             let mut apply = Apply::new(&subst, params, receiver, Reading::Premises);
             apply.visit_where_predicate_mut(&mut side);
@@ -848,7 +1014,7 @@ impl<'a> Solver<'a> {
             // A lifetime bound has no `for<..>` to put a name of `ob`'s under.
             let names = lifetime_names(&side);
             if bound_names.iter().any(|n| names.contains(n)) {
-                complete = false;
+                gaps.push(Gap::left(original, BOUND_LIFETIME, BOUND_LIFETIME_HELP));
                 continue;
             }
             out_sides.push(side);
@@ -856,7 +1022,7 @@ impl<'a> Solver<'a> {
         Some(Proof {
             children,
             sides: out_sides,
-            complete,
+            gaps,
             reaches: Vec::new(),
         })
     }
@@ -888,10 +1054,14 @@ impl<'a> Solver<'a> {
                 continue;
             }
             self.check_growth(graph, ix)?;
-            if let Some(proof) = expand(&ob) {
+            if let Some(mut proof) = expand(&ob) {
+                if has_assoc_constraint(&ob.pred.path) {
+                    proof.gaps.push(Gap::Constraint);
+                }
                 let node = &mut graph.nodes[ix];
                 node.sides = proof.sides;
-                node.matched = proof.complete;
+                node.matched = proof.gaps.is_empty();
+                node.gaps = proof.gaps;
                 node.proved = true;
                 node.reaches = proof.reaches;
                 for child in proof.children {
@@ -1048,12 +1218,23 @@ impl<'a> Solver<'a> {
         // The impl as written, with its bounds read as the solver reads them.
         let mut out = im.clone();
         let mut flattened = Vec::new();
-        map_generics(&mut out.generics, |pred| {
-            let mut pred = pred.clone();
+        let mut failure = None;
+        map_generics(&mut out.generics, |written| {
+            let mut pred = written.clone();
             normalizer.ty(&mut pred.ty);
             normalizer.path(&mut pred.path);
             let ob = self.obligation(&pred, None);
             let ci = component_of[*graph.index.get(&ob.key)?]?;
+            // A proof on the cycle that leaves something out: replacing the bound would drop it.
+            let gap = components[ci]
+                .iter()
+                .find_map(|&m| graph.nodes[m].gaps.first().map(|gap| (m, gap)));
+            if let Some((m, gap)) = gap {
+                failure.get_or_insert_with(|| {
+                    gap.failure(&written.to_predicate(), &graph.nodes[m].ob.pred)
+                });
+                return None;
+            }
             if !flattened.contains(&ci) {
                 flattened.push(ci);
             }
@@ -1064,6 +1245,9 @@ impl<'a> Solver<'a> {
                     .collect(),
             )
         });
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
         // The lifetime bounds that the bounds flattened away relied on.
         let sides: Vec<WherePredicate> = flattened
             .iter()
@@ -1074,7 +1258,22 @@ impl<'a> Solver<'a> {
             out.generics.make_where_clause().predicates.extend(sides);
         }
         dedup(&mut out.generics);
-        drop_instances(&mut out.generics);
+        drop_instances(&mut out.generics, &im.self_ty);
+        // A bound on an associated type of an obligation on the impl's own cycle: rustc proves the
+        // obligation to read the type, which needs this impl again.
+        if let Some(root_ci) = component_of[0] {
+            let on_cycle = |projected: &TraitPred| {
+                let mut projected = projected.clone();
+                normalizer.ty(&mut projected.ty);
+                normalizer.path(&mut projected.path);
+                let ob = self.obligation(&projected, None);
+                graph
+                    .index
+                    .get(&ob.key)
+                    .is_some_and(|&m| component_of[m] == Some(root_ci))
+            };
+            check_projections(&out.generics, on_cycle)?;
+        }
         // A bound that names an elided lifetime of the header needs it named. The impl is the same
         // (`impl<'a> Tr for &'a Foo` is `impl Tr for &Foo`), which clippy points out.
         if key(&out.generics.where_clause).contains(super::ELIDED) {
@@ -1204,6 +1403,74 @@ pub(crate) fn mentions_self(tokens: &impl ToTokens) -> bool {
         })
     }
     walk(tokens.to_token_stream())
+}
+
+/// The qualified projections that `pred` names (`<Stmt as Tr<A>>::Error`), each as the projection
+/// and its trait bound (`Stmt: Tr<A>`).
+fn projections(pred: &WherePredicate) -> Vec<(Type, TraitPred)> {
+    struct Find(Vec<(Type, TraitPred)>);
+    impl<'ast> syn::visit::Visit<'ast> for Find {
+        fn visit_type_path(&mut self, tp: &'ast TypePath) {
+            if let Some(qself) = &tp.qself {
+                if qself.position > 0 {
+                    let path = Path {
+                        leading_colon: tp.path.leading_colon,
+                        segments: tp
+                            .path
+                            .segments
+                            .iter()
+                            .take(qself.position)
+                            .cloned()
+                            .collect(),
+                    };
+                    self.0.push((
+                        Type::Path(tp.clone()),
+                        TraitPred {
+                            binder: None,
+                            bound_binder: None,
+                            ty: (*qself.ty).clone(),
+                            path,
+                        },
+                    ));
+                }
+            }
+            syn::visit::visit_type_path(self, tp);
+        }
+        fn visit_expr(&mut self, _: &'ast syn::Expr) {}
+    }
+    let mut find = Find(Vec::new());
+    syn::visit::Visit::visit_where_predicate(&mut find, pred);
+    find.0
+}
+
+/// An error at the first predicate of `generics` that names an associated type of a trait bound
+/// for which `on_cycle` holds: one on the cycle of the impl that `generics` are of. rustc must
+/// prove the trait bound to read the type, and that needs the impl again (`E0275`).
+pub(crate) fn check_projections(
+    generics: &Generics,
+    mut on_cycle: impl FnMut(&TraitPred) -> bool,
+) -> Result<(), Failure> {
+    for pred in generics_predicates(generics) {
+        for (projection, bound) in projections(&pred) {
+            if on_cycle(&bound) {
+                let bound = display(&bound.to_predicate());
+                return Err(Failure::spanned(
+                    &pred,
+                    format!(
+                        "decycle: this bound names `{}`, an associated type of `{bound}`, which is \
+                         on a cycle with this impl",
+                        display(&projection)
+                    ),
+                )
+                .help(format!(
+                    "rustc must prove `{bound}` to read the type, which needs this impl again \
+                     (`E0275`); once the cycle is broken, rustc reads the type from the impl that \
+                     proves it, so leave the bound out, or bound the type that impl gives it"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the trait of `path` has an associated-item constraint (`Tr<Out = X>`).
@@ -1415,23 +1682,39 @@ pub(crate) fn dedup(generics: &mut Generics) {
 /// Drop each trait bound of `generics` that a bound under `for<..>` in its `where` clause states
 /// already: `&'r u8: Show` beside `for<'x> &'x u8: Show`, or a second `for<'y> &'y u8: Show`. rustc
 /// finds the two ambiguous (`E0283`). A cycle's bound carried into an impl that writes an instance
-/// of it gives such a pair.
-pub(crate) fn drop_instances(generics: &mut Generics) {
+/// of it gives such a pair. The impl's parameters are fixed names (`&'r T` is an instance of
+/// `for<'x> &'x T`), `Self` is `self_ty`, and the two must have the same associated-type
+/// constraints (`Show<Out = u8>`).
+pub(crate) fn drop_instances(generics: &mut Generics, self_ty: &Type) {
     let Some(wc) = &generics.where_clause else {
         return;
+    };
+    let read = |pred: &TraitPred| {
+        let mut pred = pred.clone();
+        super::ReplaceSelf(self_ty).visit_type_mut(&mut pred.ty);
+        super::ReplaceSelf(self_ty).visit_path_mut(&mut pred.path);
+        pred
     };
     // The bounds under a `for<..>` of the predicate, in order.
     let general: Vec<TraitPred> = split_predicates(wc.predicates.iter())
         .0
-        .into_iter()
+        .iter()
         .filter(|pred| pred.binder.is_some() && pred.bound_binder.is_none())
+        .map(read)
         .collect();
     if general.is_empty() {
         return;
     }
-    let receiver = Params::of_params(&generics.params);
+    // The impl's parameters are not variables: only the lifetimes of the `for<..>` are.
+    let fixed = Params::of_params(std::iter::empty());
     // Whether one of the first `upto` of `general` states `ty: path`.
     let stated = |ty: &Type, path: &Path, upto: usize| {
+        let instance = read(&TraitPred {
+            binder: None,
+            bound_binder: None,
+            ty: ty.clone(),
+            path: path.clone(),
+        });
         general[..upto].iter().any(|g| {
             let vars = Params::of_params(
                 g.binder
@@ -1439,14 +1722,13 @@ pub(crate) fn drop_instances(generics: &mut Generics) {
                     .flat_map(|b| &b.lifetimes)
                     .filter(|p| matches!(p, GenericParam::Lifetime(_))),
             );
-            let mut matcher = Matcher::new(&vars, &receiver, Reading::Premises);
-            let as_type = |path: &Path| {
-                Type::Path(TypePath {
-                    qself: None,
-                    path: path.clone(),
-                })
-            };
-            matcher.ty(&g.ty, ty) && matcher.ty(&as_type(&g.path), &as_type(path))
+            let mut matcher = Matcher::new(&vars, &fixed, Reading::Premises);
+            let (g_path, g_constraints) = without_constraints(&g.path);
+            let (path, constraints) = without_constraints(&instance.path);
+            let as_type = |path: Path| Type::Path(TypePath { qself: None, path });
+            matcher.ty(&g.ty, &instance.ty)
+                && matcher.ty(&as_type(g_path), &as_type(path))
+                && same_constraints(&mut matcher, &vars, &g_constraints, &constraints)
         })
     };
     let mut seen = 0;
@@ -1504,6 +1786,66 @@ pub(crate) fn drop_instances(generics: &mut Generics) {
     if wc.predicates.is_empty() {
         generics.where_clause = None;
     }
+}
+
+/// `path` without the associated-item constraints of its last segment (`Show<Out = u8>` is
+/// `Show`), and those constraints.
+fn without_constraints(path: &Path) -> (Path, Vec<GenericArgument>) {
+    let mut path = path.clone();
+    let mut constraints = Vec::new();
+    if let Some(last) = path.segments.last_mut() {
+        if let PathArguments::AngleBracketed(args) = &mut last.arguments {
+            let (kept, taken): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut args.args).into_iter().partition(|arg| {
+                    matches!(
+                        arg,
+                        GenericArgument::Lifetime(_)
+                            | GenericArgument::Type(_)
+                            | GenericArgument::Const(_)
+                    )
+                });
+            constraints = taken;
+            args.args = kept.into_iter().collect();
+            if args.args.is_empty() {
+                last.arguments = PathArguments::None;
+            }
+        }
+    }
+    (path, constraints)
+}
+
+/// Whether the constraints `general` and `instance` are the same, one for one by name, the types
+/// of `general` matched by `matcher`. Others than `Out = X` must be spelled alike, and name none of
+/// `vars`.
+fn same_constraints(
+    matcher: &mut Matcher,
+    vars: &Params,
+    general: &[GenericArgument],
+    instance: &[GenericArgument],
+) -> bool {
+    let named = |arg: &GenericArgument| match arg {
+        GenericArgument::AssocType(a) => Some(a.ident.to_string()),
+        GenericArgument::AssocConst(a) => Some(a.ident.to_string()),
+        GenericArgument::Constraint(c) => Some(c.ident.to_string()),
+        _ => None,
+    };
+    general.len() == instance.len()
+        && instance.iter().all(|t| {
+            let Some(g) = general.iter().find(|g| named(g) == named(t)) else {
+                return false;
+            };
+            match (g, t) {
+                (GenericArgument::AssocType(g), GenericArgument::AssocType(t)) => {
+                    key(&g.generics) == key(&t.generics) && matcher.ty(&g.ty, &t.ty)
+                }
+                _ => {
+                    key(g) == key(t)
+                        && lifetime_names(g)
+                            .iter()
+                            .all(|name| !vars.lifetimes.contains(name))
+                }
+            }
+        })
 }
 
 /// The structs, enums and unions of `items` that are sized whatever their arguments are: an enum or

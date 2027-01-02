@@ -80,16 +80,21 @@ fn edges(g: &Graph) -> Vec<String> {
     edges.iter().map(|(a, b)| format!("{a} -> {b}")).collect()
 }
 
-/// The where clause of the node at `i`: the premises of an `in_module = true` node, the leaves of
-/// an `in_module = false` one.
+/// The where clause of the node at `i`: the premises of an `in_module = true` node (`None` when
+/// there are none), the leaves of an `in_module = false` one (an empty where clause when there are
+/// none, and `None`, here `["?"]`, when they are not known).
 fn where_of(g: &Graph, i: usize) -> Vec<String> {
     let (nodes, _) = decompose(g);
     let Some(where_clause) = &nodes[i].generics.where_clause else {
-        return Vec::new();
+        return if nodes[i].in_module {
+            Vec::new()
+        } else {
+            strings(&["?"])
+        };
     };
     assert!(
-        !where_clause.predicates.is_empty(),
-        "an empty where clause is `None`"
+        !nodes[i].in_module || !where_clause.predicates.is_empty(),
+        "an impl with no premises has no where clause"
     );
     where_clause.predicates.iter().map(tokens).collect()
 }
@@ -309,8 +314,9 @@ fn case_4_only_one_use_is_on_the_cycle() {
 }
 
 /// Case 5: `A: Tr<V>` is more general than `impl<T> Tr<Vec<T>> for A`: it gets the edge, and
-/// nothing filled in. `X: Tr<Vec<T>>` is an instance of `impl<V> Tr<V> for X`, which fills in
-/// `A: Tr<Vec<T>>`, `A`'s own header. A cycle.
+/// nothing filled in, so what it needs is not known (its where clause is `None`).
+/// `X: Tr<Vec<T>>` is an instance of `impl<V> Tr<V> for X`, which fills in `A: Tr<Vec<T>>`, `A`'s
+/// own header. A cycle.
 #[test]
 fn case_5_a_more_general_bound() {
     let m: syn::ItemMod = parse_quote! {
@@ -336,6 +342,7 @@ fn case_5_a_more_general_bound() {
         strings(&["0 -> 2", "1 -> 3", "2 -> 1", "3 -> 0", "3 -> 1"])
     );
     assert_eq!(cycles(&g), vec![vec![0, 1, 2, 3]]);
+    assert_eq!(where_of(&g, 2), strings(&["?"]));
     // `Vec<T>: Sized` and `T: Sized` hold.
     assert!(where_of(&g, 3).is_empty());
 }
@@ -674,4 +681,100 @@ fn the_doc_example() {
     );
     assert_eq!(where_of(&g, 4), strings(&["Stmt : Clone"]));
     assert_eq!(cycles(&g), vec![vec![2, 3]]);
+}
+
+// ----- what a node cannot say --------------------------------------------------------------------
+
+/// Two impls that one bound matches, one for each `#[cfg]`: the graph is built without evaluating
+/// `#[cfg]`, so it cannot tell which one exists. Before, it filled in the first one, here the one
+/// that is not compiled, and the rewrite dropped the `Stmt<S>: Clone` of the other.
+#[test]
+fn two_impls_that_a_bound_matches_are_an_error() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            pub struct Wrap<T>(T);
+            pub struct Stmt<S>(S);
+            #[cfg(any())]
+            impl<T: Tr> Tr for Wrap<T> {}
+            #[cfg(all())]
+            impl<T: Tr + Clone> Tr for Wrap<T> {}
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr {}
+        }
+    };
+    let Err(error) =
+        analyze_announced(items(&m), &traits(&[parse_quote!(Tr)]), &Default::default())
+    else {
+        panic!("an error");
+    };
+    assert_eq!(
+        error.to_string(),
+        "decycle: `Wrap<Stmt<S>>: Tr` matches two impls of the module, `impl<T: Tr> Tr for \
+         Wrap<T>` and `impl<T: Tr + Clone> Tr for Wrap<T>`; the graph is built without evaluating \
+         `#[cfg]`, so which of them exists is not known\n\n  = help: evaluate the `#[cfg]` of \
+         the impls before building the graph, and give it only the impls that exist\n"
+    );
+}
+
+/// A node whose proof leaves something out has the where clause `None`: its leaves are not known.
+/// `T::Out: Clone` cannot be written once `T` is `Stmt<S>`. A node with no leaves has an empty
+/// where clause.
+#[test]
+fn a_node_whose_proof_leaves_something_out_has_no_where_clause() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            pub struct Wrap<T>(T);
+            pub struct Pair<T>(T);
+            pub struct Stmt<S>(S);
+            impl<T: Tr> Tr for Wrap<T> where T::Out: Clone {}
+            impl<T: Tr> Tr for Pair<T> {}
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr, Pair<Stmt<S>>: Tr {}
+        }
+    };
+    let g = graph(&m);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Wrap < T > : Tr",
+            "in_module = true Pair < T > : Tr",
+            "in_module = true Stmt < S > : Tr",
+            "in_module = false Wrap < Stmt < S > > : Tr",
+            "in_module = false Pair < Stmt < S > > : Tr",
+        ])
+    );
+    assert_eq!(where_of(&g, 3), strings(&["?"]));
+    let (nodes, _) = decompose(&g);
+    let empty = nodes[4]
+        .generics
+        .where_clause
+        .as_ref()
+        .expect("a where clause");
+    assert!(empty.predicates.is_empty());
+}
+
+/// An impl of the module for a type that is not a path (`(A, B)`) has no node, but fills in a
+/// bound on such a type, as in the engine. Before, the bound was a leaf, and the cycle was not
+/// seen.
+#[test]
+fn an_impl_with_no_node_fills_in_a_bound() {
+    let m: syn::ItemMod = parse_quote! {
+        mod m {
+            pub struct Stmt(Option<Box<Expr>>);
+            pub struct Expr(Stmt);
+            impl<A: Tr, B: Tr> Tr for (A, B) {}
+            impl Tr for Stmt where (Expr, u8): Tr {}
+            impl Tr for Expr where Stmt: Tr {}
+        }
+    };
+    let g = graph(&m);
+    assert_eq!(
+        nodes(&g),
+        strings(&[
+            "in_module = true Stmt : Tr",
+            "in_module = true Expr : Tr",
+            "in_module = false (Expr , u8) : Tr",
+        ])
+    );
+    assert_eq!(edges(&g), strings(&["0 -> 2", "1 -> 0", "2 -> 1"]));
+    assert_eq!(cycles(&g), vec![vec![0, 1, 2]]);
+    assert_eq!(where_of(&g, 2), strings(&["u8 : Tr"]));
 }

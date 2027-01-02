@@ -711,9 +711,27 @@ parameters taken from the bound. This works across crates.
 ### What is left to rustc
 
 These bounds are kept as written: a bound on another trait, a bound that no impl, rule or announced
-type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), a bound under two
-`for<..>` (on the predicate and on the bound), and a bound with an associated-type constraint
-(`Tr<Out = u8>`). rustc proves each of them. If one of them closes a cycle, rustc reports `E0275`.
+type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), and a bound under two
+`for<..>` (on the predicate and on the bound). rustc proves each of them. If one of them closes a
+cycle, rustc reports `E0275`.
+
+The engine never replaces a bound on a cycle without something that the cycle needs: the impl would
+hold where it does not, and a body or a caller could pick another method, so the program would
+compile and do something else. These are errors:
+
+- An impl that the cycle goes through needs a bound that cannot be written in the other impls of
+  the cycle: a bound on `T::Out` once `T` is a concrete type (`Leaf::Out` is ambiguous), on
+  `Self::Out` of an impl with parameters (`Self` is another type there), or a lifetime bound on a
+  lifetime of the cycle's `for<..>`. Write `<T as Trait>::Out`: such a bound is carried as
+  written. An impl with no parameters states its own `Self::Out` bound as a fact with no
+  parameters, which rustc checks there, so that one is left out of the other impls.
+- A bound with an associated-type constraint (`Stmt<S>: Tr<A, Error = String>`) is followed as its
+  trait bound. Off a cycle it stays as written, but on one the constraint would be lost. Leave it
+  out: once the bound is replaced, rustc reads the associated type from the impl that proves it.
+- A bound that names an associated type of a type on the impl's own cycle
+  (`<Stmt<S> as Tr<A>>::Error: Into<String>`, with `Stmt<S>: Tr<A>` on the cycle). rustc must prove
+  `Stmt<S>: Tr<A>` to read it, which needs the impl again (`E0275`). Leave it out, as above, or
+  bound the type that the impl of `Stmt` gives it.
 
 A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is followed
 like any other. The lifetimes it binds are fixed names: `for<'r> Sub<'r>` matches
@@ -733,10 +751,11 @@ Limits:
   order of the source (an impl under `#[cfg]` keeps its place), then through the rules, then
   through the impls of announced types. rustc may pick another impl, as with
   `impl<T: Marker> Tr for T` before `impl Tr for Wrap`.
-- A bound on `T::E` in an impl that a cycle goes through cannot be written once `T` is a concrete
-  type (`Leaf::E` is ambiguous). It is not carried to the other impls of the cycle, so one that
-  needs it fails with `E0277`. Write it as `<T as Trait>::E`. A bound on `Self::E` is not carried
-  either.
+- Two bounds of a rewritten impl that differ only in their lifetimes (`Sub<'a>: Clone` and
+  `Sub<'static>: Clone`) are ambiguous to rustc (`E0283`), and dropping either changes what the
+  impl needs. A cycle that reaches `impl<'a> .. for Sub<'a>` at `Sub<'static>` gives such a pair.
+  Write the bound on the cycle under `for<'r>` (`for<'r> Sub<'r>: Tr`): a bound that one under
+  `for<..>` states already is dropped.
 - Traits are compared by their names. A trait of another crate with the name of a trait of the
   module is taken for it, in the rules and in the impls of announced types. And a trait that the
   announcing module brings in by a name that is neither its definition's name nor the reading
@@ -762,13 +781,23 @@ impl is followed through the rules and the announced types of `announced`. What 
 (`Stmt: Clone`) is a leaf, kept in the where clause of the node that needs it. Bounds that grow
 without end, and more than 1000 obligations for one impl, are an error.
 
+The where clause of an `in_module = false` node holds its leaves: an empty one says that it needs
+nothing, and `None` that its leaves are not known. `analyze_announced` leaves it `None` where the
+node's proof leaves something out (as above), or where the bound is more general than the impl it
+reaches. A bound that reaches no impl with a node is followed through the impls of `items` with no
+node (`impl<A: Tr, B: Tr> Tr for (A, B)`), then the rules and the announced types. A bound that
+two impls of `items` match (one for each `#[cfg]`) is an error: the graph is built without
+evaluating `#[cfg]`, so give it only the impls that exist.
+
 The rewrite finds the impl of each `in_module = true` node by its whole header. Each bound of it on
 a cycle of what that impl sees of the graph is replaced, where the impl writes it, by the premises
 and leaves of the cycle and the bounds that leave it, as this engine does. The output is the module
-without its markers, and these impls: nothing at run time. A graph of `analyze_items` keeps no
-leaves, so a leaf that it does not show (the `T: Clone` of `impl<T: Clone> Tr for Wrap<T>`) is
-missing from the impl. rustc then reports the impl that needs it: a compile error, never a wrong
-program.
+without its markers, and these impls: nothing at run time. For a node on the cycle whose leaves are
+not known, the rewrite reads what it needs from the impl of the module that proves it. It is an
+error when the graph does not show all of it, or when no impl of the module proves the node. A
+graph of `analyze_items` has `None` in every `in_module = false` node, so a cycle through
+`Wrap<Stmt>: Tr` toward `impl<T: Tr + Clone> Tr for Wrap<T>` is an error there: the graph does not
+show `Stmt: Clone`. A missing leaf is a compile error, never a wrong program.
 
 `announced` is a `decycle::analysis::Announced`: the traits, with their rules, and the announced
 types, with their impls. A macro of your own fetches them the way a `#[decycle(full_resolve)]`

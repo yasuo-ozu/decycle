@@ -181,7 +181,8 @@ pub struct ObligationNode {
     /// premises. With `in_module = false`, the where clause is `None` in a graph of
     /// [`analyze_items`]. In one of [`analyze_announced`](super::analyze_announced), it holds the
     /// leaves that the obligation's resolution needs (`Stmt: Clone` for `Wrap<Stmt>: Tr` through
-    /// `impl<T: Clone> Tr for Wrap<T>`), and is `None` when there are none.
+    /// `impl<T: Clone> Tr for Wrap<T>`): it is empty when there are none, and `None` when they are
+    /// not known.
     pub generics: Generics,
     /// The self type, arguments kept. With `in_module = true`, the impl's, as written
     /// (`crate::ast::Expr<S>`): always a path type, with no `<X as T>`. With `in_module = false`,

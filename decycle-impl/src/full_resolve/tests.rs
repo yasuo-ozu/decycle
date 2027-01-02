@@ -521,3 +521,220 @@ fn a_for_on_the_bound_is_the_predicates() {
         "wherefor<'r>B:for<'s>Tr<&'ru8>"
     );
 }
+
+/// The message of the error that solving `impls` gives.
+fn solve_error(traits: &[AnnouncedTrait], impls: &[ItemImpl]) -> String {
+    let sized = SIZED.iter().map(|s| s.to_string()).collect();
+    match solve::solve(traits, &[], impls, &sized) {
+        Ok(out) => panic!("no error: {out}"),
+        Err(failure) => format!("{} / {}", failure.message, failure.help.unwrap_or_default()),
+    }
+}
+
+/// `Wrap<Stmt<S>>: Tr` needs `<Stmt<S> as Tr>::Out: Clone`, which cannot be written in `Stmt`'s
+/// impl (`Stmt<S>::Out` is ambiguous). Replaced without it, the bound would hold for every `S`, so
+/// a body or a caller could pick another method: an error.
+#[test]
+fn a_cycle_through_a_bound_on_an_associated_type_is_an_error() {
+    let traits = [working("Tr", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(
+            impl<T: Tr> Tr for Wrap<T> where T::Out: Clone {}
+        ),
+        parse_quote!(
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr {}
+        ),
+    ];
+    assert_eq!(
+        solve_error(&traits, &impls),
+        "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and what proves that \
+         needs `T::Out: Clone`, a bound on an associated type of a parameter, which cannot be \
+         written once the parameter is a concrete type: the bounds on the cycle cannot be replaced \
+         without it / name the trait of the associated type (`<T as Trait>::Out`): such a bound \
+         is carried as written, if the trait is not on the cycle"
+    );
+}
+
+/// `Self::Out` of another impl: of a generic one, the cycle cannot be replaced without it. An
+/// impl with no parameters states it as a fact of its own, which rustc checks there: it is left
+/// out of the other impls.
+#[test]
+fn a_self_projection_is_left_out_only_of_an_impl_with_no_parameters() {
+    let traits = [working("Tr", "", parse_quote!())];
+    let generic: Vec<ItemImpl> = vec![
+        parse_quote!(
+            impl<T> Tr for W<T>
+            where
+                Self::Out: Clone,
+                A: Tr,
+            {
+            }
+        ),
+        parse_quote!(impl Tr for A where W<u8>: Tr {}),
+    ];
+    assert!(
+        solve_error(&traits, &generic).starts_with(
+            "decycle: this bound is on a cycle through `W<u8>: Tr`, and what proves that needs \
+             `Self::Out: Clone`, a bound on an associated type of `Self`"
+        ),
+        "{}",
+        solve_error(&traits, &generic)
+    );
+    let plain: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for B where Self::Out: Clone, A: Tr {}),
+        parse_quote!(impl Tr for A where B: Tr {}),
+    ];
+    let out = solve(&traits, &[], &plain);
+    assert_eq!(where_of(&out, "impl Tr for B"), "whereSelf::Out:Clone");
+    assert_eq!(where_of(&out, "impl Tr for A"), "");
+}
+
+/// A bound with an associated-type constraint is followed as its trait bound: on a cycle, the
+/// constraint would be lost, which is an error. Before, the cycle was not seen, and rustc
+/// overflowed (`E0275`).
+#[test]
+fn a_bound_with_a_constraint_on_a_cycle_is_an_error() {
+    let traits = [working("Tr", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for A where B: Tr<Out = u8> {}),
+        parse_quote!(impl Tr for B where A: Tr {}),
+    ];
+    assert_eq!(
+        solve_error(&traits, &impls),
+        "decycle: this bound is on a cycle through `B: Tr<Out = u8>`, whose associated-type \
+         constraint would be lost when the bounds on the cycle are replaced / write the bound \
+         without the constraint: once it is replaced, rustc reads the associated type from the \
+         impl that proves it"
+    );
+    // Off a cycle, it stays as written.
+    let off: Vec<ItemImpl> = vec![parse_quote!(impl Tr for A where B: Tr<Out = u8> {})];
+    assert_eq!(
+        where_of(&solve(&traits, &[], &off), "impl Tr for A"),
+        "whereB:Tr<Out=u8>"
+    );
+}
+
+/// `<B as Tr>::Out` is read by proving `B: Tr`, which is on a cycle with `A`: rustc would overflow
+/// (`E0275`). The associated type of a type off the cycle is fine.
+#[test]
+fn a_bound_on_an_associated_type_of_a_type_on_the_cycle_is_an_error() {
+    let traits = [working("Tr", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for A where B: Tr, <B as Tr>::Out: Clone {}),
+        parse_quote!(impl Tr for B where A: Tr {}),
+    ];
+    assert!(
+        solve_error(&traits, &impls).starts_with(
+            "decycle: this bound names `<B as Tr>::Out`, an associated type of `B: Tr`, which is \
+             on a cycle with this impl / rustc must prove `B: Tr` to read the type"
+        ),
+        "{}",
+        solve_error(&traits, &impls)
+    );
+    let off: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for A where B: Tr, <C as Tr>::Out: Clone {}),
+        parse_quote!(impl Tr for B where A: Tr {}),
+        parse_quote!(impl Tr for C {}),
+    ];
+    assert_eq!(
+        where_of(&solve(&traits, &[], &off), "impl Tr for B"),
+        "where<CasTr>::Out:Clone"
+    );
+}
+
+/// A lifetime bound on a lifetime that the cycle's `for<..>` binds cannot be written in a `where`
+/// clause (`for<'r> 'r: 'static`). It was dropped: an error now.
+#[test]
+fn a_lifetime_bound_under_the_cycles_for_is_an_error() {
+    let traits = [working("Tr", "", parse_quote!())];
+    let impls: Vec<ItemImpl> = vec![
+        parse_quote!(impl Tr for L where for<'r> Sub<'r>: Tr {}),
+        parse_quote!(
+            impl<'a> Tr for Sub<'a>
+            where
+                'a: 'static,
+                L: Tr,
+            {
+            }
+        ),
+    ];
+    assert!(
+        solve_error(&traits, &impls).starts_with(
+            "decycle: this bound is on a cycle through `for<'r> Sub<'r>: Tr`, and what proves \
+             that needs `'a: 'static`, a lifetime bound"
+        ),
+        "{}",
+        solve_error(&traits, &impls)
+    );
+}
+
+/// The squished `where` clause of `impl<..> X for Self` after `solve::drop_instances`.
+fn instances_dropped(im: ItemImpl) -> String {
+    let mut generics = im.generics.clone();
+    solve::drop_instances(&mut generics, &im.self_ty);
+    squish(&template_quote::ToTokens::to_token_stream(&generics.where_clause).to_string())
+}
+
+/// `drop_instances` reads the impl's parameters as fixed names (`&'r T` is an instance of
+/// `for<'x> &'x T`; before, no bound on a parameter matched), `Self` as the impl's type, and the
+/// associated-type constraints as part of the bound.
+#[test]
+fn an_instance_of_a_bound_under_for_is_dropped() {
+    assert_eq!(
+        instances_dropped(parse_quote!(
+            impl<'r, T> Tr for Sub<'r, T>
+            where
+                &'r T: Clone,
+                for<'x> &'x T: Clone,
+            {
+            }
+        )),
+        "wherefor<'x>&'xT:Clone"
+    );
+    assert_eq!(
+        instances_dropped(parse_quote!(
+            impl<'a> Tr for Sub<'a>
+            where
+                Self: Clone,
+                for<'x> Sub<'x>: Clone,
+            {
+            }
+        )),
+        "wherefor<'x>Sub<'x>:Clone"
+    );
+    assert_eq!(
+        instances_dropped(parse_quote!(
+            impl<'r> Tr for Sub<'r>
+            where
+                &'r u8: Show<Out = u8>,
+                for<'x> &'x u8: Show<Out = u8>,
+            {
+            }
+        )),
+        "wherefor<'x>&'xu8:Show<Out=u8>"
+    );
+    // Without the constraint, the general bound does not say as much: both stay, as written.
+    assert_eq!(
+        instances_dropped(parse_quote!(
+            impl<'r> Tr for Sub<'r>
+            where
+                &'r u8: Show<Out = u8>,
+                for<'x> &'x u8: Show,
+            {
+            }
+        )),
+        "where&'ru8:Show<Out=u8>,for<'x>&'xu8:Show"
+    );
+    // Another type is no instance.
+    assert_eq!(
+        instances_dropped(parse_quote!(
+            impl<'r, T, U> Tr for Sub<'r, T>
+            where
+                &'r U: Clone,
+                for<'x> &'x T: Clone,
+            {
+            }
+        )),
+        "where&'rU:Clone,for<'x>&'xT:Clone"
+    );
+}

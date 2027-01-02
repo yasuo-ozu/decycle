@@ -1,5 +1,6 @@
 use proc_macro2::TokenStream;
 use proc_macro_error::*;
+use std::collections::HashSet;
 use syn::punctuated::Punctuated;
 use syn::*;
 use template_quote::quote;
@@ -11,10 +12,72 @@ const PARENTHESIZED_ARGS_MSG: &str =
 
 /// The head (outermost path) ident of a type: `Box` for `Box<Stmt>`, `Stmt` for `Stmt<S>`.
 /// `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
+///
+/// It reads the last segment, so use it only on the self type of an impl taken over, which is
+/// spelled bare. To read the type of a bound, use `ranked_target`.
 pub fn type_head_ident(ty: &Type) -> Option<Ident> {
     match ty {
         Type::Path(TypePath { qself: None, path }) => path.segments.last().map(|s| s.ident.clone()),
         _ => None,
+    }
+}
+
+/// What the ranked chain finds at the type of a bound on a `#[decycle]` trait, when it descends it
+/// (see `ranked_target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// `Self`.
+    SelfType,
+    /// One of the impl's type parameters, bare (`T`).
+    Param,
+    /// A type whose head is a participant, named bare or with `self::`: `B`, `Stmt<S>`, or
+    /// `Vec<u8>` beside `impl<T: Tr> Tr for Vec<T>`.
+    Member,
+    /// A type that names a participant inside it by its bare name, but has no participant head:
+    /// a wrapper `peel` kept whole, such as `(B, crate::other::Leaf)`.
+    Wrapper,
+}
+
+/// The ranked engine's one test of whether a bound on a `#[decycle]` trait is an edge or a premise.
+/// `ty` is the bound's type, `heads` are the heads of the self types of the impls taken over, and
+/// `params` are the type parameters in scope. `None` means a premise: the bound is kept on the
+/// original trait. Any other answer is an edge, which the rank chain descends.
+///
+/// A participant is read only by the name the module gives it: bare, or with `self::`. Any other
+/// path is the opt-out and names the item itself, even when its last segment is a participant's:
+/// `crate::p1::B: Tr` beside `use crate::p1::B;`, or `::std::vec::Vec<u8>: Tr` beside
+/// `impl<T: Tr> Tr for Vec<T>`. So a cycle through such a path fails to compile, as documented.
+///
+/// Every place that tells edges from premises uses this: the peel, the premise sharing of
+/// `process_module`, and `finalize` (the rank rewrite, the registrations, the wrapper plans and
+/// the coverage pass). If they disagreed, a frame could miss a premise that its ranked chain needs,
+/// skip a registration, and panic past the floor.
+///
+/// It works on the impls before `nesting` and after it. `nesting` renames a cycle type the module
+/// declares (`B` to `__DecycleNat_B_m`) in its bare spellings only, so a bare name stays bare and
+/// keeps matching its renamed head, and a path such as `crate::m::B` keeps not matching it.
+pub(crate) fn ranked_target(
+    ty: &Type,
+    heads: &HashSet<Ident>,
+    params: &HashSet<Ident>,
+) -> Option<Target> {
+    if let Type::Path(TypePath { qself: None, path }) = ty {
+        if path.is_ident("Self") {
+            return Some(Target::SelfType);
+        }
+        if path.leading_colon.is_none()
+            && path.segments.len() == 1
+            && params.contains(&path.segments[0].ident)
+        {
+            return Some(Target::Param);
+        }
+    }
+    if crate::names::local_type_head_ident(ty).is_some_and(|h| heads.contains(&h)) {
+        Some(Target::Member)
+    } else if crate::names::names_bare(ty, heads) {
+        Some(Target::Wrapper)
+    } else {
+        None
     }
 }
 

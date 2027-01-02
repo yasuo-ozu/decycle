@@ -46,6 +46,15 @@ struct TraitReplacer {
     /// Trait ident → (rank_loc, ranked path such as `ranked_traits::EvaluateRanked`).
     table: HashMap<Ident, (usize, Path)>,
     rank_type: Type,
+    /// Set by `keep_premise_calls`.
+    premises: Option<Premises>,
+}
+
+/// What `TraitReplacer` needs to tell a qualified path on a premise from one on an edge: the heads
+/// of the impls taken over, and every type parameter declared in the impl.
+struct Premises {
+    heads: HashSet<Ident>,
+    params: HashSet<Ident>,
 }
 
 impl TraitReplacer {
@@ -58,7 +67,82 @@ impl TraitReplacer {
                 (ident.clone(), (*rank_loc, ranked))
             })
             .collect();
-        Self { table, rank_type }
+        Self {
+            table,
+            rank_type,
+            premises: None,
+        }
+    }
+
+    /// For the inductive copy of `impl_`, inside `shadowing_module`: leave a qualified path whose
+    /// self type is a premise (`<Leaf as Tr<A>>::run`) on the original trait, spelled `super::Tr`,
+    /// as `requalify_foreign_premises` leaves the premise `Leaf: Tr<A>`. The self type is read by
+    /// `ranked_target`, the test that tells the bounds apart. Its ranked twin has no impl for a
+    /// type outside the cycle (E0277).
+    ///
+    /// A type parameter of any item inside `impl_` counts as the impl's, so a method's `T` in
+    /// `<T as Tr>::run` stays ranked, as its bound `T: Tr` is.
+    fn keep_premise_calls(mut self, impl_: &ItemImpl, table: &Table) -> Self {
+        struct Params(HashSet<Ident>);
+        impl<'ast> syn::visit::Visit<'ast> for Params {
+            fn visit_type_param(&mut self, tp: &'ast TypeParam) {
+                self.0.insert(tp.ident.clone());
+                syn::visit::visit_type_param(self, tp);
+            }
+        }
+        let mut params = Params(HashSet::new());
+        syn::visit::Visit::visit_item_impl(&mut params, impl_);
+        self.premises = Some(Premises {
+            heads: cycle_self_heads(table),
+            params: params.0,
+        });
+        self
+    }
+
+    /// Whether `ty`, the self type of a qualified path, is a premise target (see
+    /// `keep_premise_calls`). A type that syntax cannot place is not: `_`, a projection (`T::Out`,
+    /// `<T as X>::Y`, `Self::Out`), `dyn ..` or `impl ..`. It stays on the ranked twin, as before.
+    fn is_premise_target(&self, ty: &Type) -> bool {
+        let Some(premises) = &self.premises else {
+            return false;
+        };
+        struct Placeable<'a> {
+            premises: &'a Premises,
+            ok: bool,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for Placeable<'_> {
+            fn visit_type(&mut self, ty: &'ast Type) {
+                match ty {
+                    Type::Infer(_)
+                    | Type::ImplTrait(_)
+                    | Type::TraitObject(_)
+                    | Type::Macro(_)
+                    | Type::Verbatim(_)
+                    | Type::Path(TypePath { qself: Some(_), .. }) => self.ok = false,
+                    _ => syn::visit::visit_type(self, ty),
+                }
+            }
+            fn visit_path(&mut self, path: &'ast Path) {
+                // `Self::Out`, `T::Out`, `B::Out`: a projection.
+                let projection = path.leading_colon.is_none()
+                    && path.segments.len() > 1
+                    && path.segments.first().is_some_and(|first| {
+                        first.ident == "Self"
+                            || self.premises.params.contains(&first.ident)
+                            || self.premises.heads.contains(&first.ident)
+                    });
+                if projection {
+                    self.ok = false;
+                }
+                syn::visit::visit_path(self, path);
+            }
+            fn visit_expr(&mut self, _: &'ast Expr) {
+                // An array length says nothing about the type.
+            }
+        }
+        let mut v = Placeable { premises, ok: true };
+        syn::visit::Visit::visit_type(&mut v, ty);
+        v.ok && ranked_target(ty, &premises.heads, &premises.params).is_none()
     }
 
     /// The ranked path for the written trait segment `seg` (`Trait<A>` →
@@ -96,6 +180,10 @@ impl TraitReplacer {
 
     /// The same for qualified paths such as `<_ as Trait>::method` or `<T as Trait>::Assoc`,
     /// where the trait is the first segment (optionally after `self`).
+    ///
+    /// With `keep_premise_calls`, a path whose self type is a premise target is respelled
+    /// `<Leaf as super::Trait>::method` instead. It returns `false` then, so the caller still
+    /// visits the self type and the arguments.
     fn try_replace_qself_path(&self, qself: &mut Option<QSelf>, path: &mut Path) -> bool {
         // `<_ as ::Trait>::method` names the item itself, the opt-out: left as written.
         let Some(qs) = qself.as_mut().filter(|_| path.leading_colon.is_none()) else {
@@ -115,6 +203,17 @@ impl TraitReplacer {
         let Some(mut new_path) = self.ranked(&path.segments[offset]) else {
             return false;
         };
+        if self.is_premise_target(&qs.ty) {
+            // `<Leaf as self::Tr>::run` -> `<Leaf as super::Tr>::run`: the public trait, seen
+            // from `shadowing_module`.
+            let span = path.segments[offset].ident.span();
+            let rest: Vec<PathSegment> = path.segments.iter().skip(offset).cloned().collect();
+            path.segments = std::iter::once(PathSegment::from(Ident::new("super", span)))
+                .chain(rest)
+                .collect();
+            qs.position = qs.position - offset + 1;
+            return false;
+        }
         // Shift the QSelf position for the dropped `self::` and the longer replacement.
         qs.position = qs.position - offset - 1 + new_path.segments.len();
         new_path
@@ -170,13 +269,15 @@ impl syn::visit_mut::VisitMut for TraitReplacer {
 /// A bound is cyclic when either holds:
 ///
 /// 1. its trait is spelled bare (`Tr`, `self::Tr`) and names a `#[decycle]` trait, and its target
-///    is one the ranked chain descends: a cycle self type, `Self`, or a bare type parameter;
+///    is one the ranked chain descends (`ranked_target`): a cycle self type named bare, `Self`, a
+///    bare type parameter, or a wrapper that names a member bare;
 /// 2. its trait path is depth-fragile (`super::`/`self::`-rooted) and its last segment names a
 ///    `#[decycle]` trait. These impls are re-emitted in deeper modules, where such a prefix
 ///    names a different item.
 ///
 /// So a leaf bound such as `Integer: Spanned<Span = X>` survives: its target has no ranked impl.
-/// A `crate::`-rooted or absolute path is never cyclic; that is the opt-out.
+/// A `crate::`-rooted or absolute path is never cyclic, for the trait or for the target
+/// (`crate::p1::B: Tr` beside `use crate::p1::B;`); that is the opt-out.
 ///
 /// With `keep_bareparam`, a cyclic bound on a bare type parameter (`impl<T: Cb>`) is kept. The
 /// final delegating impl keeps the user's real `T: Cb` this way. The extra premise never blocks
@@ -200,19 +301,14 @@ fn remove_cyclic_bounds(
             last_names_cyclic && crate::helper::path_is_depth_fragile(trait_path);
         let bare_names_cyclic = crate::names::bare_ident(trait_path)
             .is_some_and(|ident| replacing_table.contains_key(ident));
-        let is_bareparam_target = matches!(ty, Type::Path(TypePath { qself: None, path })
-            if path.segments.len() == 1 && param_idents.contains(&path.segments[0].ident));
-        let is_self_target = is_self_type(ty);
-        // Targets the ranked chain can descend: a cycle self type, `Self`, or a bare impl param.
-        // A bare param counts even though it is often a leaf premise. From the impls alone,
+        // Targets the ranked chain can descend (`ranked_target`): a cycle self type, `Self`, a
+        // bare impl param, or a wrapper peel kept whole (`(B, crate::other::Leaf)`). A bare param
+        // counts even though it is often a leaf premise. From the impls alone,
         // `impl<T: Cb> Ca for Wrap<T>` (a real edge through `T`) and a leaf `T: Parse<A>` look the
         // same; telling them apart needs the field graph, which decycle never reads.
-        // A wrapper peel kept whole that names a member by its bare name
-        // (`(B, crate::other::Leaf)`) is an edge too.
-        let target_is_participant = is_self_target
-            || is_bareparam_target
-            || crate::helper::type_head_ident(ty).is_some_and(|h| self_heads.contains(&h))
-            || crate::names::names_bare(ty, &self_heads);
+        let target = ranked_target(ty, &self_heads, &param_idents);
+        let is_bareparam_target = target == Some(Target::Param);
+        let target_is_participant = target.is_some();
         // A crate-rooted or absolute path is never cyclic. That opt-out is the only way a leaf
         // premise on a bare type parameter survives.
         let is_cyclic_bound = names_cyclic_trait || (bare_names_cyclic && target_is_participant);
@@ -292,12 +388,8 @@ fn requalify_foreign_premises(generics: &mut Generics, replacing_table: &Table) 
         let WherePredicate::Type(pt) = pred else {
             continue;
         };
-        let target_is_participant = matches!(&pt.bounded_ty, Type::Path(TypePath { qself: None, path })
-                if path.is_ident("Self")
-                    || (path.segments.len() == 1 && param_idents.contains(&path.segments[0].ident)))
-            || crate::helper::type_head_ident(&pt.bounded_ty)
-                .is_some_and(|h| self_heads.contains(&h))
-            || crate::names::names_bare(&pt.bounded_ty, &self_heads);
+        let target_is_participant =
+            ranked_target(&pt.bounded_ty, &self_heads, &param_idents).is_some();
         if target_is_participant || !pt.bounds.iter().any(is_bare_routed) {
             continue;
         }
@@ -1119,13 +1211,13 @@ fn fresh_binder_lifetimes<'a>(
 }
 
 /// The impl's cyclic `where`-predicates: each bare decycle-trait bound whose target is a cycle
-/// participant but not a bare type parameter.
+/// participant (`ranked_target`) but not a bare type parameter.
 ///
 /// A bare-param target is skipped: its original-trait obligation cannot be proved inside the
 /// rank-rewritten impl. Rule 1 of the callee's own frames covers it instead. A target that is no
-/// participant (`u8: Cb`) is skipped too. It is a premise that `remove_cyclic_bounds` keeps as a
-/// side bound, not an edge. As an edge it would find no impl, fail `reachable_side_bounds_ok`,
-/// and leave re-entry fns unregistered.
+/// participant (`u8: Cb`, or a path such as `crate::p1::B: Cb`) is skipped too. It is a premise
+/// that `remove_cyclic_bounds` keeps as a side bound, not an edge. As an edge it would find no
+/// impl, fail `reachable_side_bounds_ok`, and leave re-entry fns unregistered.
 ///
 /// An HRTB binder is fresh-renamed and returned, so the register-once fn can declare it (E0261).
 ///
@@ -1138,10 +1230,8 @@ fn cyclic_where_bounds(impl_: &ItemImpl, replacing_table: &Table) -> Vec<CyclicB
     let self_heads = cycle_self_heads(replacing_table);
     let mut hr_counter = 0usize; // distinct fresh names across all HRTB bounds of this impl
     for pt in crate::names::type_predicates(&impl_.generics) {
-        if let Type::Path(TypePath { qself: None, path }) = &pt.bounded_ty {
-            if path.segments.len() == 1 && param_idents.contains(&path.segments[0].ident) {
-                continue;
-            }
+        if ranked_target(&pt.bounded_ty, &self_heads, &param_idents) == Some(Target::Param) {
+            continue;
         }
         for b in &pt.bounds {
             let TypeParamBound::Trait(tb) = b else {
@@ -1158,9 +1248,7 @@ fn cyclic_where_bounds(impl_: &ItemImpl, replacing_table: &Table) -> Vec<CyclicB
             );
             let mut target = subst_bare_self_in_type(&pt.bounded_ty, &impl_.self_ty);
             // A premise, not an edge. A wrapper peel kept whole is an edge.
-            if !crate::helper::type_head_ident(&target).is_some_and(|h| self_heads.contains(&h))
-                && !crate::names::names_bare(&target, &self_heads)
-            {
+            if ranked_target(&target, &self_heads, &param_idents).is_none() {
                 continue;
             }
             if !rename.is_empty() {
@@ -2302,9 +2390,9 @@ fn rule2_targets(
         .map(|cb| key(&cb.trait_ident, &cb.target, &cb.targs))
         .collect();
     let mut out = Vec::new();
+    let params = crate::names::type_param_idents(&impl_.generics);
     for cb in cbs {
-        let headed = crate::helper::type_head_ident(&cb.target).is_some_and(|h| heads.contains(&h));
-        let is_wrapper = !headed && crate::names::names_bare(&cb.target, &heads);
+        let is_wrapper = ranked_target(&cb.target, &heads, &params) == Some(Target::Wrapper);
         let plan = cb
             .binder
             .is_empty()
@@ -3419,6 +3507,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                             .visit_path_mut(&mut modified_impl.trait_.as_mut().unwrap().1);
 
                         TraitReplacer::new(&replacing_table, &rt_prefix, rank)
+                            .keep_premise_calls(impl_, &replacing_table)
                             .visit_item_impl_mut(&mut modified_impl);
 
                         // Desugar input-position `impl Trait` after the ranking passes, so its

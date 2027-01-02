@@ -384,6 +384,13 @@ bound fails with `E0283` ("type annotations needed", on `…BaseRanked…<_>`). 
 - a supertrait: `trait Eval: Base`, whose ranked twin carries `Base`'s at the same rank;
 - a call by path, through the public trait: `crate::m::Base::base(self)`.
 
+**Calls on a type outside the cycle.** Only the cycle members implement the ranked twin. A qualified
+call names its type, so `<Leaf as Eval>::eval(&leaf)`, with the premise `Leaf: Eval`, goes to the
+public trait, as the premise does. A member, bare or `self::` (`<self::B as Eval>`), stays on the
+ranked twin. A call that names no type (`Eval::eval(&leaf)`) and a method call (`leaf.eval()`) go to
+the ranked twin, and fail with `E0277` and `E0599`. Name the type, or the trait by its path
+(`crate::m::Eval::eval(&leaf)`).
+
 **Bounds on wrapper types.** A bound on a wrapper, such as `(B, crate::other::Leaf): Loop`, becomes
 a bound on the bare cycle members inside it (`B: Loop`). The other parts get no bound, so a body
 that calls `Leaf` itself fails with `E0283`.
@@ -393,11 +400,14 @@ keeps the whole bound, and adds what that impl needs of the other parts as premi
 (`crate::other::Leaf: Loop`). Then `(B, crate::other::Leaf).step(n)` works at any depth. For this,
 each part outside the cycle gets a ranked impl, which must not overlap another impl. So name each
 part by its path, once. A part named through a `use .. as` rename, a type alias or a relative path,
-a part named in two ways, or a part that the module's impls may implement fails with `E0283` (by
-path: `E0277`). decycle cannot see a type alias declared outside the module: if it names the same
-type as another path in the module, the build fails with `E0119`. A wrapper implemented outside the
-module can be called by path only:
-`<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`.
+a part named in two ways, or a part whose path ends like a type the module implements
+(`crate::other::Wrap<u8>` beside `impl<T: Loop> Loop for Wrap<T>`) fails with `E0283`. A type the
+module implements, named by its path (`::std::vec::Vec<u8>` beside `impl<T: Loop> Loop for Vec<T>`),
+is a premise on the public trait. That premise fails with `E0277` (on `u8`): the module's impl for
+`Vec<T>` is ranked, and `u8` is outside the module. Write `Vec<u8>`, which makes it a cycle member.
+decycle cannot see a type alias declared outside the module: if it names the same type as another
+path in the module, the build fails with `E0119`. A wrapper implemented outside the module can be
+called by path only: `<(B, Leaf) as crate::m::Loop>::step(&(B, Leaf), n)`.
 
 </details>
 
@@ -563,8 +573,9 @@ related bounds into one flat set, which removes the loop at the type level.
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait
     or type written as another path (`impl crate::m::Eval for X`, `impl super::Eval for X`,
     `where crate::m::Term: Eval`) is the **opt-out**. It is left as written, so a cycle through it
-    fails with `E0275`, which may name internal `…Ranked` traits. For bounds on wrapper types, see
-    *Bounds on wrapper types* above.
+    fails with `E0275`, which may name internal `…Ranked` traits. This holds for a type the module
+    imports as well (`use crate::p1::B;` with `where crate::p1::B: Eval`). For bounds on wrapper
+    types, see *Bounds on wrapper types* above.
   - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
     that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
     `C`'s impl leads back to the impl with the bound through impls without generics:

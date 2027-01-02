@@ -130,11 +130,7 @@ fn cyclic_requirements(
             return;
         }
         let seg = tb.path.segments.last().unwrap();
-        let participant = is_bare_param(target, &params)
-            || is_self_type(target)
-            || crate::helper::type_head_ident(target).is_some_and(|h| heads.contains(&h))
-            || crate::names::names_bare(target, heads);
-        if participant {
+        if ranked_target(target, heads, &params).is_some() {
             out.push((
                 target.clone(),
                 seg.ident.clone(),
@@ -680,15 +676,12 @@ fn plannable_edges(
         let WherePredicate::Type(pt) = pred else {
             continue;
         };
-        if is_bare_param(&pt.bounded_ty, &params) || is_self_type(&pt.bounded_ty) {
-            continue;
-        }
-        let headed =
-            crate::helper::type_head_ident(&pt.bounded_ty).is_some_and(|h| heads.contains(&h));
-        let wrapper = !headed && crate::names::names_bare(&pt.bounded_ty, heads);
-        if !headed && !wrapper {
-            continue;
-        }
+        // `Self`, a bare parameter and a premise are not planned.
+        let wrapper = match ranked_target(&pt.bounded_ty, heads, &params) {
+            Some(Target::Member) => false,
+            Some(Target::Wrapper) => true,
+            Some(Target::SelfType | Target::Param) | None => continue,
+        };
         for (bi, b) in pt.bounds.iter().enumerate() {
             let TypeParamBound::Trait(tb) = b else {
                 continue;

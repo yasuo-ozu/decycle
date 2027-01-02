@@ -52,10 +52,9 @@ pub(crate) fn peel_cyclic_bounds(
     keep_whole: &dyn Fn(&Type, &TypeParamBound) -> bool,
     whole_premises: &WholePremises<'_>,
 ) {
+    let params = crate::names::type_param_idents(&item_impl.generics);
     // A type parameter that shadows a member's name would read as the member below.
-    let shadows_member = crate::names::type_param_idents(&item_impl.generics)
-        .iter()
-        .any(|p| cycle_self_heads.contains(p));
+    let shadows_member = params.iter().any(|p| cycle_self_heads.contains(p));
     let Some(where_clause) = &mut item_impl.generics.where_clause else {
         return;
     };
@@ -78,8 +77,8 @@ pub(crate) fn peel_cyclic_bounds(
             continue;
         }
         // Already fine: a head that is a cycle member, by its bare or `self::` spelling only.
-        if crate::names::local_type_head_ident(&pt.bounded_ty)
-            .is_some_and(|h| cycle_self_heads.contains(&h))
+        if crate::helper::ranked_target(&pt.bounded_ty, cycle_self_heads, &params)
+            == Some(crate::helper::Target::Member)
         {
             // Emit the bare spelling, as for the peeled targets below. `nesting` would lift a
             // `self::` path to an alias, and `finalize` would no longer see the member's head.

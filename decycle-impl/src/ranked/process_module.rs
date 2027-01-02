@@ -1,5 +1,5 @@
 use crate::generics_fmt::type_const_idents;
-use crate::helper::type_head_ident;
+use crate::helper::{ranked_target, type_head_ident, Target};
 use crate::names::{use_leaves, UseLeaf};
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -177,8 +177,8 @@ fn validate_impl_where_bounds(
                 //
                 // The head is matched by its bare (or `self::`) name. `crate::other::Stmt` is a
                 // different item from the local `Stmt`.
-                let head_ok = crate::names::local_type_head_ident(bounded_ty)
-                    .is_some_and(|h| cycle_self_heads.contains(&h));
+                let head_ok = ranked_target(bounded_ty, cycle_self_heads, &impl_type_params)
+                    == Some(Target::Member);
                 // Checked before the next abort, so a bound with associated-type constraints
                 // gets the more specific message.
                 if has_assoc_constraints(&path) && !head_ok {
@@ -211,13 +211,11 @@ fn validate_impl_where_bounds(
 ///
 /// `routed_traits` holds all routed traits, since a cross-trait edge is stripped like an own-trait
 /// one. `participants` are the heads of the impls the engine takes over. A bare bound on any other
-/// target (`u8: Tr`, `crate::other::Leaf: Tr`) is a premise, not an edge, and must be shared.
-/// Otherwise a sibling cannot prove what the rank chain needs, and recursion past the floor
-/// panics.
+/// target (`u8: Tr`, `crate::other::Leaf: Tr`, or `crate::p1::B: Tr` for an imported member `B`)
+/// is a premise, not an edge, and must be shared. Otherwise a sibling cannot prove what the rank
+/// chain needs, and recursion past the floor panics.
 ///
-/// `im`, `pred` and `participants` must be taken from the impls as `finalize` gets them, after
-/// `nesting::defuse_nesting` renamed the module's own cycle types: before that, the member `Stmt`
-/// and `crate::other::Stmt` have the same head.
+/// This is `finalize`'s test (`helper::ranked_target`), so an edge here is an edge there.
 fn is_ranked_edge(
     im: &ItemImpl,
     pred: &WherePredicate,
@@ -228,7 +226,7 @@ fn is_ranked_edge(
         && targets_participant(
             pred,
             participants,
-            &crate::premise_flow::impl_param_idents(im),
+            &crate::names::type_param_idents(&im.generics),
         )
 }
 
@@ -244,25 +242,17 @@ fn is_bare_trait_pred(pred: &WherePredicate, routed_traits: &HashSet<Ident>) -> 
 }
 
 /// Does the ranked chain descend the predicate's bounded type? True for `Self`, an impl type
-/// parameter, a participant head, or a wrapper naming a participant by its bare name. This is the
-/// same test as `finalize::remove_cyclic_bounds`.
+/// parameter, a participant head named bare, or a wrapper naming a participant by its bare name.
+/// This is the test of `finalize::remove_cyclic_bounds`.
 fn targets_participant(
     pred: &WherePredicate,
     heads: &HashSet<Ident>,
-    params: &HashSet<String>,
+    params: &HashSet<Ident>,
 ) -> bool {
     let WherePredicate::Type(pt) = pred else {
         return false;
     };
-    if let syn::Type::Path(syn::TypePath { qself: None, path }) = &pt.bounded_ty {
-        if path.is_ident("Self")
-            || (path.segments.len() == 1 && params.contains(&path.segments[0].ident.to_string()))
-        {
-            return true;
-        }
-    }
-    crate::helper::type_head_ident(&pt.bounded_ty).is_some_and(|h| heads.contains(&h))
-        || crate::names::names_bare(&pt.bounded_ty, heads)
+    ranked_target(&pt.bounded_ty, heads, params).is_some()
 }
 
 /// The cyclic bounds of `im`: each edge naming a routed trait on an adopted head, with the impls
@@ -295,10 +285,7 @@ fn ranked_cycle_edges(
             }
             other => other.clone(),
         };
-        let Some(head) = crate::names::local_type_head_ident(&target) else {
-            continue;
-        };
-        if type_params.contains(&head) || !adopted_heads.contains(&head) {
+        if ranked_target(&target, adopted_heads, &type_params) != Some(Target::Member) {
             continue;
         }
         for bound in &pt.bounds {
@@ -360,29 +347,30 @@ fn spell_renamed_relative(im: &mut ItemImpl, renamed: &HashSet<Ident>) {
 /// other. An impl with no path to a sibling inherits nothing from it.
 ///
 /// An edge is a bound naming `trait_ident` (bare or `self::`) whose target's head is another
-/// member's head. Nodes are keyed by head ident, as elsewhere in the engine, so `impl Tr for A<u8>`
-/// and `impl Tr for A<i32>` share a node. A target that is `Self` or an impl type parameter adds
-/// no edge.
+/// member's head, read by `helper::ranked_target` as everywhere else. Nodes are keyed by head
+/// ident, as elsewhere in the engine, so `impl Tr for A<u8>` and `impl Tr for A<i32>` share a
+/// node. A target that is `Self` or an impl type parameter adds no edge.
 fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>> {
     // A self type with no head (`&A`, `(A, B)`) gets a key no bound can name.
     let keys: Vec<String> = members
         .iter()
         .enumerate()
         .map(|(i, im)| {
-            type_head_ident(&im.self_ty)
+            crate::names::local_type_head_ident(&im.self_ty)
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| format!("#unheaded_{i}"))
         })
         .collect();
     let member_heads: HashSet<&String> = keys.iter().collect();
+    let head_idents: HashSet<Ident> = members
+        .iter()
+        .filter_map(|im| crate::names::local_type_head_ident(&im.self_ty))
+        .collect();
     let mut edges: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (i, im) in members.iter().enumerate() {
         let impl_type_params = crate::names::type_param_idents(&im.generics);
         for pt in crate::names::type_predicates(&im.generics) {
-            if is_local_impl_bound_target(&pt.bounded_ty, &impl_type_params) {
-                continue;
-            }
             let names_this_trait = pt.bounds.iter().any(|b| {
                 matches!(b, TypeParamBound::Trait(TraitBound { path, .. })
                     if crate::names::bare_ident(path) == Some(trait_ident))
@@ -392,15 +380,17 @@ fn sharing_sources(members: &[&ItemImpl], trait_ident: &Ident) -> Vec<Vec<usize>
             }
             // Peeling already ran, so the bound's head names the member it obligates. Only a bare
             // (or `self::`) name counts: `crate::other::B: Tr` is not the local member `B`.
+            if ranked_target(&pt.bounded_ty, &head_idents, &impl_type_params)
+                != Some(Target::Member)
+            {
+                continue;
+            }
             let Some(head) = crate::names::local_type_head_ident(&pt.bounded_ty) else {
                 continue;
             };
-            let head = head.to_string();
-            if member_heads.contains(&head) {
-                let edge = (keys[i].clone(), head);
-                if seen.insert(edge.clone()) {
-                    edges.push(edge);
-                }
+            let edge = (keys[i].clone(), head.to_string());
+            if seen.insert(edge.clone()) {
+                edges.push(edge);
             }
         }
     }
@@ -923,11 +913,9 @@ fn process_module_inner(
         &all_traits,
         &module.ident,
     );
-    // Shared only now, so a predicate is an edge or a premise exactly as `finalize` reads it
-    // (`remove_cyclic_bounds`, keyed on `cycle_self_heads`): a bare bound is an edge only on the
-    // head of an impl taken over, and here that head is the renamed one (`__DecycleNat_Stmt_m`).
-    // Read before the rename, `crate::other::Stmt: Tr` matched a member `Stmt` by its last segment
-    // and was not shared, while `finalize` keeps it as a premise.
+    // Shared on the impls as `finalize` gets them, so a predicate is an edge or a premise exactly
+    // as `finalize` reads it: both use `helper::ranked_target`, keyed on the heads of the impls
+    // taken over (here the renamed ones, `__DecycleNat_Stmt_m`).
     let adopted_heads: HashSet<Ident> = contents
         .iter()
         .filter_map(|im| type_head_ident(&im.self_ty))

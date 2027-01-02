@@ -5,6 +5,25 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking, ranked: a run past the floor that would find no re-entry fn is a compile error.** A
+  premise that decycle cannot carry to another impl (one naming a lifetime or a const parameter of
+  that impl, a projection such as `T::Out`, or an opt-out bound by path) still leaves that impl's
+  registration out. Where a descent through the module's bounds can then reach the floor with no
+  frame registering the fn, decycle now reports the bound, with what to add:
+
+  ```text
+  error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state `crate::m::Leaf: Loop`, which proving this bound needs, so it cannot register the re-entry fn
+           = help: add `crate::m::Leaf: Loop` to this impl's `where` clause, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)
+  ```
+
+  Such a program used to compile, and panicked once a call went past the floor there. The check
+  reads the bounds, not the calls, so it also rejects a module whose calls never go past the floor
+  on such a descent. A module with an opt-out premise that used to compile can now fail this way:
+  add the premise the error names, or set `support_infinite_cycle = false` if its calls stay above
+  the floor (`tests/module_path_opt_out.rs` does this for `past_the_floor`).
+
 ### Fixed
 
 - **Ranked: a `for<..>` premise reaches the impls of a cycle that name their parameters
@@ -16,22 +35,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   renamed apart from the receiving impl's lifetimes where needed. That holds also when the
   parameter stands for a type with the receiving impl's own lifetime: with
   `impl<'x> Parse<&'x str> for Stmt where Group: Parse<&'x str>`, `Stmt` gets the premise as
-  `for<'y> &'y &'x str: Debug`, the binder renamed. Before, it got nothing, and the new error
-  below suggested `for<'x> &'x &'x str: Debug`, whose `'x` shadows the impl's (`E0496`). The
-  error renames such a binder too now. A bound on `Self` (`Self: Send`) is carried too, as a
+  `for<'y> &'y &'x str: Debug`, the binder renamed. Before, it got nothing, and the new error (see
+  **Changed**) suggested `for<'x> &'x &'x str: Debug`, whose `'x` shadows the impl's (`E0496`).
+  The error renames such a binder too now. A bound on `Self` (`Self: Send`) is carried too, as a
   bound on the reached impl's self type.
-- **Ranked: a run past the floor that would find no re-entry fn is a compile error.** A premise
-  that decycle cannot carry to another impl (one naming a lifetime or a const parameter of that
-  impl, a projection such as `T::Out`, or an opt-out bound by path) still leaves that impl's
-  registration out. Where a descent through the module's bounds can then reach the floor with no
-  frame registering the fn, decycle now reports the bound, with what to add:
-
-  ```text
-  error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state `crate::m::Leaf: Loop`, which proving this bound needs, so it cannot register the re-entry fn
-           = help: add `crate::m::Leaf: Loop` to this impl's `where` clause, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)
-  ```
-
-  Such a program used to compile, and panicked once a call went past the floor there.
 - **Ranked: a generic impl may spell out an associated type in a signature.** With
   `trait Mk<P> { type Out; fn mk(p: &P) -> Result<Self, Self::Out>; }`, the impl
   `impl<P> Mk<P> for A where B: Mk<P>`, with `type Out = i64` and

@@ -163,10 +163,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `Term<Leaf>` (`T::Out: Clone` is not copied to it), and a frame of `Term<T>` registers only
     `Term<T>`. Now the frames of `Term<T>` also register `Term<Leaf>`.
 
-  decycle reads a call on `Self` from the body: a call whose receiver or qualified type is plainly
-  another member (`B.step(n)`, `<B as Tr>::f(b)`) is not one, and one call of the cycle's methods
-  either calls `Self` or goes down a bound, never both. Cycles whose frames all register what they
-  call emit the same code as before.
+  decycle reads a call on `Self` from the body. A call is on `Self` when its receiver is `self`
+  (also behind `*`, `&` or `&mut`, or through a local bound to it), a value of the impl's own type
+  (`Self(..)`, `A(x)`), or when its qualified type or first argument is. A call on another member
+  (`B.step(n)`, `<B as Tr>::f(b)`) or on a closure's parameter goes down a bound: the three-member
+  cycle of the entry above, with `A`'s body calling `b.count()` on its `B` fields, runs. A call on a
+  field of `self`, one that names no type, or one inside a macro whose expansion decycle cannot see
+  may be on `Self`, and an error it leads to points at the call and asks for its qualified path. One
+  call of the cycle's methods either calls `Self` or goes down a bound, never both. Cycles whose
+  frames all register what they call emit the same code as before.
 
 ## [0.9.2] — 2027-01-02
 

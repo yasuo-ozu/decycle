@@ -308,7 +308,9 @@ engines! {
 // (`for<'x__decycle_hr> &'x__decycle_hr &'x str: Debug`). It used to be left out, and decycle
 // reported the bound, with a hint whose binder captured `Stmt`'s `'x` (`for<'x> &'x &'x str`).
 // Ranked only: the structural engine drops `Group`'s bound `Stmt: Parse<A>`, which only
-// `A = &'x str` meets.
+// `A = &'x str` meets. Not at `recurse_level = 1`: there a run that enters at `Group` meets
+// `Stmt`'s floor at once, and no frame can register `Stmt`'s fn before it (`Group`'s cannot, as no
+// impl covers `Stmt: Parse<A>` for every `A`), so decycle reports the bound.
 macro_rules! own_lifetime {
     ($m:ident [$($args:tt)*]) => {
         #[decycle::decycle($($args)*)]
@@ -339,7 +341,6 @@ macro_rules! own_lifetime {
 }
 
 own_lifetime!(own_lifetime_ranked []);
-own_lifetime!(own_lifetime_ranked_l1[recurse_level = 1]);
 own_lifetime!(own_lifetime_ranked_l2[recurse_level = 2]);
 
 macro_rules! parse_own_lifetime {
@@ -355,6 +356,5 @@ macro_rules! parse_own_lifetime {
 #[test]
 fn own_lifetime_in_the_reached_argument() {
     parse_own_lifetime!(own_lifetime_ranked);
-    parse_own_lifetime!(own_lifetime_ranked_l1);
     parse_own_lifetime!(own_lifetime_ranked_l2);
 }

@@ -212,6 +212,8 @@ struct Node<'a> {
     /// Where the calls come from, for the error: `Call::origin` indexes it.
     origins: Vec<Origin>,
     self_calls: SelfCalls,
+    /// The call sites that may be on `Self`, for the error.
+    self_sites: Vec<SelfSite>,
 }
 
 /// A call a frame makes: the key of the floor it reaches when the frame stands `dist` ranks above
@@ -269,8 +271,10 @@ impl<'a> Node<'a> {
             entry_regs: Vec::new(),
             calls: Vec::new(),
             origins: Vec::new(),
-            self_calls: SelfCalls::of(trait_, im, table, heads),
+            self_calls: SelfCalls::None,
+            self_sites: Vec::new(),
         };
+        (node.self_calls, node.self_sites) = SelfCalls::of(trait_, im, table, heads);
         let own_targs = impl_trait_args(im);
         node.header = node
             .reader()
@@ -1128,11 +1132,7 @@ impl Body {
         struct Macros(bool);
         impl<'ast> syn::visit::Visit<'ast> for Macros {
             fn visit_macro(&mut self, m: &'ast Macro) {
-                let plain = m
-                    .path
-                    .get_ident()
-                    .is_some_and(|i| PLAIN_MACROS.contains(&i.to_string().as_str()));
-                self.0 |= !plain;
+                self.0 |= !plain_macro(&m.path);
             }
         }
         let mut idents = HashSet::new();
@@ -1159,9 +1159,13 @@ impl Body {
 }
 
 /// Whether an impl's body may call its own trait's methods (or its ranked supertraits') on `Self`,
-/// through the rank-lowered `Self` bound. Read from the call sites: a call whose receiver or
-/// qualified self type is plainly another type of the cycle (`B.step(n)`, `A(x).f()`,
-/// `<B as Tr>::f(b)`, `B::f(b)`) is not one. Any other call of such a method may be.
+/// through the rank-lowered `Self` bound. Read from the call sites. A call is on `Self` when its
+/// receiver is `self`, `*self`, `&self` or `&mut self`, a local bound to one of those
+/// (`let s = &*self;`), a value of the impl's own type (`Self(..)`, `A(..)`, `Self::new()`), or its
+/// qualified type or first argument is (`<Self as Tr>::f(..)`, `Tr::f(self, ..)`). Another member
+/// or a closure's parameter is not: such a call goes down a bound. A call that cannot be placed (on
+/// a field of `self`, which may be a `Box<Self>`; a trait's method called with no argument; a
+/// method named as a value; one inside a macro whose expansion is not known) may be on `Self`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SelfCalls {
     /// No call may be.
@@ -1171,6 +1175,28 @@ enum SelfCalls {
     OnlyOwn,
     /// Any other body: several calls, or a macro whose expansion is not known.
     Any,
+}
+
+/// Whether `path` names one of `PLAIN_MACROS`, bare or rooted at `std`, `core` or `alloc`
+/// (`::std::format!`).
+fn plain_macro(path: &Path) -> bool {
+    let Some(last) = path.segments.last() else {
+        return false;
+    };
+    if !PLAIN_MACROS.contains(&last.ident.to_string().as_str()) {
+        return false;
+    }
+    match path.segments.len() {
+        1 => path.leading_colon.is_none(),
+        2 => ["std", "core", "alloc"].contains(&path.segments[0].ident.to_string().as_str()),
+        _ => false,
+    }
+}
+
+/// Whether `ident` is the impl's self type head `head`, as written or as `nesting` aliases it.
+fn names_own_head(head: &Ident, ident: &Ident) -> bool {
+    let (h, l) = (crate::helper::unraw(head), crate::helper::unraw(ident));
+    h == l || h.starts_with(&format!("__DecycleNat_{l}_"))
 }
 
 /// Macros whose expansion calls no method their tokens do not name.
@@ -1206,8 +1232,20 @@ const PLAIN_MACROS: &[&str] = &[
     "writeln",
 ];
 
+/// A call site that may be on `Self`, for the error.
+struct SelfSite {
+    at: TokenStream,
+    /// Plainly on `Self`; else it cannot be placed.
+    plain: bool,
+}
+
 impl SelfCalls {
-    fn of(trait_: &ItemTrait, im: &ItemImpl, table: &Table, heads: &HashSet<Ident>) -> Self {
+    fn of(
+        trait_: &ItemTrait,
+        im: &ItemImpl,
+        table: &Table,
+        heads: &HashSet<Ident>,
+    ) -> (Self, Vec<SelfSite>) {
         let methods = |t: &ItemTrait| {
             trait_fns(t)
                 .map(|f| f.sig.ident.to_string())
@@ -1231,23 +1269,62 @@ impl SelfCalls {
             own: &own,
             others: &others,
             own_head: own_head.as_ref(),
+            self_locals: HashSet::new(),
             total: 0,
-            maybe_self: 0,
+            maybe_self: Vec::new(),
             unknown: false,
+            in_call: false,
         };
         for item in &im.items {
             if let ImplItem::Fn(f) = item {
+                sites.self_locals = self_locals(&f.block, &sites);
                 syn::visit::Visit::visit_block(&mut sites, &f.block);
             }
         }
-        if sites.unknown {
+        let calls = if sites.unknown {
             SelfCalls::Any
-        } else if sites.maybe_self == 0 {
+        } else if sites.maybe_self.is_empty() {
             SelfCalls::None
         } else if sites.total >= 2 {
             SelfCalls::Any
         } else {
             SelfCalls::OnlyOwn
+        };
+        (calls, sites.maybe_self)
+    }
+}
+
+/// The locals of `block` bound to `self` or a local bound so (`let s = &*self;`), by a `let` with
+/// a plain name.
+fn self_locals(block: &Block, sites: &Sites) -> HashSet<Ident> {
+    struct Lets<'a>(Vec<(&'a Ident, &'a Expr)>);
+    impl<'ast> syn::visit::Visit<'ast> for Lets<'ast> {
+        fn visit_local(&mut self, l: &'ast Local) {
+            let mut pat = &l.pat;
+            if let Pat::Type(pt) = pat {
+                pat = &pt.pat;
+            }
+            if let (Pat::Ident(pi), Some(init)) = (pat, &l.init) {
+                if pi.subpat.is_none() {
+                    self.0.push((&pi.ident, &init.expr));
+                }
+            }
+            syn::visit::visit_local(self, l);
+        }
+        fn visit_item(&mut self, _: &'ast Item) {}
+    }
+    let mut lets = Lets(Vec::new());
+    syn::visit::Visit::visit_block(&mut lets, block);
+    let mut found: HashSet<Ident> = HashSet::new();
+    loop {
+        let before = found.len();
+        for (ident, init) in &lets.0 {
+            if sites.self_value(init, &found) {
+                found.insert((*ident).clone());
+            }
+        }
+        if found.len() == before {
+            return found;
         }
     }
 }
@@ -1261,36 +1338,127 @@ struct Sites<'a> {
     /// The heads of the cycle's other types.
     others: &'a HashSet<Ident>,
     own_head: Option<&'a Ident>,
+    /// The locals of the method being read that are bound to `self` (`self_locals`).
+    self_locals: HashSet<Ident>,
     total: usize,
-    maybe_self: usize,
+    /// The sites that may call `Self`.
+    maybe_self: Vec<SelfSite>,
     /// A macro whose expansion is not known.
     unknown: bool,
+    /// The path being visited is the function of a call, which `visit_expr_call` reads.
+    in_call: bool,
+}
+
+/// Where a call site goes, as far as the syntax tells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    OnSelf,
+    Elsewhere,
+    Unknown,
 }
 
 impl Sites<'_> {
-    /// A value plainly of another type of the cycle: `B`, `B(..)`, `B { .. }`, `&B`.
-    fn other_value(&self, e: &Expr) -> bool {
-        let names_other = |p: &Path| p.get_ident().is_some_and(|i| self.others.contains(i));
+    /// Whether `path` names the impl's own type: `Self`, or its head.
+    fn own_type(&self, path: &Path) -> bool {
+        path.is_ident("Self")
+            || path
+                .get_ident()
+                .is_some_and(|i| self.own_head.is_some_and(|h| names_own_head(h, i)))
+    }
+
+    /// A value plainly of the impl's own type: `self` (also behind `*`, `&` and `&mut`), a local in
+    /// `locals`, `Self` or the impl's own head as a value (`Self(..)`, `A { .. }`), or the result
+    /// of an associated fn of it (`Self::new()`).
+    fn self_value(&self, e: &Expr, locals: &HashSet<Ident>) -> bool {
         match e {
-            Expr::Paren(p) => self.other_value(&p.expr),
-            Expr::Group(g) => self.other_value(&g.expr),
-            Expr::Reference(r) => self.other_value(&r.expr),
-            Expr::Path(p) => p.qself.is_none() && names_other(&p.path),
-            Expr::Call(c) => {
-                matches!(&*c.func, Expr::Path(p) if p.qself.is_none() && names_other(&p.path))
+            Expr::Paren(p) => self.self_value(&p.expr, locals),
+            Expr::Group(g) => self.self_value(&g.expr, locals),
+            Expr::Reference(r) => self.self_value(&r.expr, locals),
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.self_value(&u.expr, locals),
+            Expr::Path(p) if p.qself.is_none() => {
+                p.path.is_ident("self")
+                    || p.path.get_ident().is_some_and(|i| locals.contains(i))
+                    || self.own_type(&p.path)
             }
-            Expr::Struct(s) => s.qself.is_none() && names_other(&s.path),
+            Expr::Struct(st) => st.qself.is_none() && self.own_type(&st.path),
+            Expr::Call(c) => match &*c.func {
+                Expr::Path(p) if p.qself.is_none() => {
+                    let segs = &p.path.segments;
+                    self.own_type(&p.path)
+                        || (segs.len() == 2
+                            && p.path.leading_colon.is_none()
+                            && self.own_type(&Path::from(segs[0].ident.clone())))
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
 
-    /// A call by path plainly on another type: `<B as Tr>::f` with `B` not `Self`, or `B::f`.
-    fn other_path(&self, p: &ExprPath) -> bool {
+    /// Where a call with receiver `e` goes. A field of `self` may be a `Box<Self>`, which a method
+    /// call reaches by auto-deref.
+    fn receiver(&self, e: &Expr) -> Placed {
+        if self.self_value(e, &self.self_locals) {
+            Placed::OnSelf
+        } else if self.self_field(e) {
+            Placed::Unknown
+        } else {
+            Placed::Elsewhere
+        }
+    }
+
+    /// A field of `self` (`self.0`, `self.a.b`), also behind `&`, `*` or parentheses.
+    fn self_field(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Paren(p) => self.self_field(&p.expr),
+            Expr::Group(g) => self.self_field(&g.expr),
+            Expr::Reference(r) => self.self_field(&r.expr),
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.self_field(&u.expr),
+            Expr::Field(f) => {
+                self.self_value(&f.base, &self.self_locals) || self.self_field(&f.base)
+            }
+            _ => false,
+        }
+    }
+
+    /// Where a call by the path `p` goes, with its first argument `first` (`None` when the path is
+    /// named as a value, not called).
+    fn by_path(&self, p: &ExprPath, first: Option<Option<&Expr>>) -> Placed {
         if let Some(q) = &p.qself {
-            return !self.may_be_self(&q.ty);
+            return if self.may_be_self(&q.ty) {
+                Placed::OnSelf
+            } else {
+                Placed::Elsewhere
+            };
         }
         let segs = &p.path.segments;
-        segs.len() == 2 && p.path.leading_colon.is_none() && self.others.contains(&segs[0].ident)
+        if segs.len() == 2 && p.path.leading_colon.is_none() {
+            let head = Path::from(segs[0].ident.clone());
+            if self.own_type(&head) {
+                return Placed::OnSelf;
+            }
+            if self.others.contains(&segs[0].ident) {
+                return Placed::Elsewhere;
+            }
+        }
+        // A trait's method: the first argument is the receiver.
+        match first {
+            Some(Some(a)) => self.receiver(a),
+            _ => Placed::Unknown,
+        }
+    }
+
+    fn count(&mut self, name: &str, placed: Placed, at: TokenStream) {
+        if !self.all.contains(name) {
+            return;
+        }
+        self.total += 1;
+        if self.own.contains(name) && placed != Placed::Elsewhere {
+            self.maybe_self.push(SelfSite {
+                at,
+                plain: placed == Placed::OnSelf,
+            });
+        }
     }
 
     /// `Self`, or a path whose last segment may name the impl's self type.
@@ -1301,54 +1469,60 @@ impl Sites<'_> {
                     return true;
                 };
                 last.ident == "Self"
-                    || self.own_head.is_some_and(|h| {
-                        let (h, l) = (crate::helper::unraw(h), crate::helper::unraw(&last.ident));
-                        h == l || h.starts_with(&format!("__DecycleNat_{l}_"))
-                    })
+                    || self
+                        .own_head
+                        .is_some_and(|h| names_own_head(h, &last.ident))
             }
             Type::Path(_) | Type::Macro(_) | Type::Infer(_) | Type::Verbatim(_) => true,
             _ => false,
         }
     }
 
-    fn tokens(&mut self, tokens: TokenStream) {
-        for tt in tokens {
-            match tt {
-                proc_macro2::TokenTree::Ident(i) => {
-                    let name = i.to_string();
-                    if self.all.contains(&name) {
-                        self.total += 1;
-                        if self.own.contains(&name) {
-                            self.maybe_self += 1;
-                        }
-                    }
+    /// The cycle's methods a macro's tokens name: each may be a call on `Self`.
+    fn tokens(&mut self, m: &Macro) {
+        fn names(tokens: TokenStream, out: &mut Vec<String>) {
+            for tt in tokens {
+                match tt {
+                    proc_macro2::TokenTree::Ident(i) => out.push(i.to_string()),
+                    proc_macro2::TokenTree::Group(g) => names(g.stream(), out),
+                    _ => {}
                 }
-                proc_macro2::TokenTree::Group(g) => self.tokens(g.stream()),
-                _ => {}
             }
+        }
+        let mut found = Vec::new();
+        names(m.tokens.clone(), &mut found);
+        for name in found {
+            self.count(&name, Placed::Unknown, quote!(#m));
         }
     }
 }
 
 impl<'ast> syn::visit::Visit<'ast> for Sites<'_> {
     fn visit_expr_method_call(&mut self, m: &'ast ExprMethodCall) {
-        let name = m.method.to_string();
-        if self.all.contains(&name) {
-            self.total += 1;
-            if self.own.contains(&name) && !self.other_value(&m.receiver) {
-                self.maybe_self += 1;
-            }
-        }
+        let placed = self.receiver(&m.receiver);
+        self.count(&m.method.to_string(), placed, quote!(#m));
         syn::visit::visit_expr_method_call(self, m);
     }
 
+    fn visit_expr_call(&mut self, c: &'ast ExprCall) {
+        if let Expr::Path(p) = &*c.func {
+            if let Some(last) = p.path.segments.last() {
+                if p.qself.is_some() || p.path.segments.len() > 1 {
+                    let placed = self.by_path(p, Some(c.args.first()));
+                    self.count(&last.ident.to_string(), placed, quote!(#c));
+                }
+            }
+            self.in_call = true;
+        }
+        syn::visit::visit_expr_call(self, c);
+    }
+
     fn visit_expr_path(&mut self, p: &'ast ExprPath) {
-        if let Some(last) = p.path.segments.last() {
-            let name = last.ident.to_string();
-            if self.all.contains(&name) && (p.qself.is_some() || p.path.segments.len() > 1) {
-                self.total += 1;
-                if self.own.contains(&name) && !self.other_path(p) {
-                    self.maybe_self += 1;
+        if !std::mem::take(&mut self.in_call) {
+            if let Some(last) = p.path.segments.last() {
+                if p.qself.is_some() || p.path.segments.len() > 1 {
+                    let placed = self.by_path(p, None);
+                    self.count(&last.ident.to_string(), placed, quote!(#p));
                 }
             }
         }
@@ -1356,14 +1530,14 @@ impl<'ast> syn::visit::Visit<'ast> for Sites<'_> {
     }
 
     fn visit_macro(&mut self, m: &'ast Macro) {
-        let plain = m
-            .path
-            .get_ident()
-            .is_some_and(|i| PLAIN_MACROS.contains(&i.to_string().as_str()));
-        if !plain {
+        if !plain_macro(&m.path) {
             self.unknown = true;
+            self.maybe_self.push(SelfSite {
+                at: quote!(#m),
+                plain: false,
+            });
         }
-        self.tokens(m.tokens.clone());
+        self.tokens(m);
     }
 
     // A nested item does not see the impl's bounds.
@@ -1410,11 +1584,39 @@ fn report(
             }
         }
         Origin::SelfCall => (
-            quote!(#{&node.im.self_ty}),
+            // At the call site decycle reads as one on `Self`; a plain one first.
+            node.self_sites
+                .iter()
+                .find(|s| s.plain)
+                .or(node.self_sites.first())
+                .map_or_else(|| quote!(#{&node.im.self_ty}), |s| s.at.clone()),
             format!("a call on `Self` here finds no re-entry fn for `{wanted}` and panics"),
             "proving it",
         ),
     };
+    // A call that cannot be placed is read as one on `Self`. If it is not, its qualified path says
+    // so.
+    let unplaced = matches!(node.origins[call.origin], Origin::SelfCall)
+        .then(|| node.self_sites.iter().filter(|s| !s.plain).count())
+        .filter(|n| *n > 0)
+        .map(|n| {
+            let example = format!(
+                "`<B as {}>::{}(..)`",
+                aliases.shown(&quote!(#{&node.trait_.ident})),
+                trait_fns(node.trait_)
+                    .next()
+                    .map_or_else(|| "f".to_string(), |f| f.sig.ident.to_string()),
+            );
+            if n == 1 {
+                format!(
+                    "decycle cannot tell which type this call goes to (it names no type, or it is inside a macro whose expansion decycle cannot see), so it reads it as a call on `Self`: if it calls another member, write its qualified path ({example})"
+                )
+            } else {
+                format!(
+                    "decycle cannot tell which type {n} calls of this impl's body go to (they name no type, or they are inside a macro whose expansion decycle cannot see), so it reads them as calls on `Self`: if they call another member, write their qualified paths ({example})"
+                )
+            }
+        });
     let depth = "set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)";
     let entry_note = entry.map(|e| {
         let targs = impl_trait_args(e.im);
@@ -1456,6 +1658,7 @@ fn report(
                 "decycle: past the floor, {}: this impl does not state {}, which {} needs, so it cannot register the re-entry fn",
                 lead, missing, needs;
                 help = "add {} to this impl's `where` clause, or {}", missing, depth;
+                note =? unplaced;
                 note =? entry_note;
                 note =? hint_note
             );
@@ -1492,6 +1695,7 @@ fn report(
                 "decycle: past the floor, {}: this impl cannot register the re-entry fn, since no impl matches `{}` {}, and no frame above it is sure to register it first",
                 lead, unmatched, every;
                 help = "narrow the bound to what an impl covers, or {}", depth;
+                note =? unplaced;
                 note =? covers_note;
                 note =? entry_note;
                 note =? hint_note
@@ -1502,6 +1706,7 @@ fn report(
             "decycle: past the floor, {}: decycle cannot tell whether this impl states what {} needs, so it does not register the re-entry fn",
             lead, needs;
             help = "{}", depth;
+            note =? unplaced;
             note =? entry_note;
             note =? hint_note
         ),
@@ -1510,6 +1715,7 @@ fn report(
             "decycle: past the floor, {}: this impl does not register the re-entry fn, and no frame above it is sure to register it first",
             lead;
             help = "{}", depth;
+            note =? unplaced;
             note =? entry_note;
             note =? hint_note
         ),

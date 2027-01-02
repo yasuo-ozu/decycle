@@ -4734,6 +4734,60 @@ mod floor_coverage {
         }
     }
 
+    // The `ranked_floor_general_bound` cycle, with `A`'s body calling `B` through a macro decycle
+    // cannot see into. Such a call may be on `Self`, and on `Self` it would find no re-entry fn.
+    // The error is at the call, and says to write the qualified path. Called as `b.count()`, it
+    // runs (`tests/ranked_floor_coverage.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call on `Self` here finds no re-entry fn for `A: Tr<V>` and panics",
+        should_error = "decycle cannot tell which type this call goes to (it names no type, or it is inside a macro whose expansion decycle cannot see), so it reads it as a call on `Self`: if it calls another member, write its qualified path (`<B as Tr>::count(..)`)",
+        should_spanned = "count_of!(b)"
+    )]
+    mod ranked_floor_self_call_site {
+        macro_rules! count_of {
+            ($b:expr) => {
+                $b.count()
+            };
+        }
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<V> {
+                fn count(&self) -> usize;
+            }
+            pub struct X(pub Option<Box<A>>);
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<X>>);
+            impl<V> Tr<V> for X
+            where
+                A: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |a| <A as Tr<V>>::count(a))
+                }
+            }
+            impl<V> Tr<V> for A
+            where
+                B: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| count_of!(b))
+                }
+            }
+            impl<T> Tr<(T, u8)> for B
+            where
+                X: Tr<(T, u8)>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |x| <X as Tr<(T, u8)>>::count(x))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // `A` names the pair the module implements, and the pair's frames register nothing, so `A`
     // registers the types of its chain: the pair and `B`. It cannot: `B`'s impl needs
     // `&'a str: Clone`, which names `B`'s own lifetime. At the default level a run that enters at

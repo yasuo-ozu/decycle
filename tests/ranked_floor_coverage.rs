@@ -299,3 +299,79 @@ macro_rules! other_instantiation {
 }
 
 other_instantiation!(other_instantiation_level_2[recurse_level = 2]);
+
+// The `general_bound` cycle with `A`'s body calling `B` twice by method syntax, on closure
+// parameters. Such a receiver is no value of `A`, so decycle does not read the calls as calls on
+// `Self`. It used to, and reported them ("a call on `Self` here finds no re-entry fn"), though the
+// program runs.
+macro_rules! calls_by_method {
+    ($name:ident [$($args:tt)*]) => {
+        mod $name {
+            #[decycle::decycle($($args)*)]
+            pub mod m {
+                #[decycle]
+                pub trait Tr<V> {
+                    fn count(&self) -> usize;
+                }
+                pub struct X(pub Option<Box<A>>);
+                pub struct A(pub Option<Box<B>>, pub Option<Box<B>>);
+                pub struct B(pub Option<Box<X>>);
+                impl<V> Tr<V> for X
+                where
+                    A: Tr<V>,
+                {
+                    fn count(&self) -> usize {
+                        1 + self.0.as_ref().map_or(0, |a| Tr::<V>::count(&**a))
+                    }
+                }
+                impl<V> Tr<V> for A
+                where
+                    B: Tr<V>,
+                {
+                    fn count(&self) -> usize {
+                        let s = &*self;
+                        1 + s.0.as_ref().map_or(0, |b| b.count())
+                            + self.1.as_ref().map_or(0, |b| b.count())
+                    }
+                }
+                impl<T> Tr<(T, u8)> for B
+                where
+                    X: Tr<(T, u8)>,
+                {
+                    fn count(&self) -> usize {
+                        1 + self.0.as_ref().map_or(0, |x| <X as Tr<(T, u8)>>::count(x))
+                    }
+                }
+            }
+
+            #[test]
+            fn runs_past_the_floor() {
+                use m::*;
+                for k in 0..3 {
+                    let n = std::thread::spawn(move || {
+                        let mut x = X(None);
+                        for _ in 0..100 {
+                            x = X(Some(Box::new(A(
+                                Some(Box::new(B(Some(Box::new(x))))),
+                                None,
+                            ))));
+                        }
+                        match k {
+                            0 => <X as Tr<(u16, u8)>>::count(&x),
+                            1 => <A as Tr<(u16, u8)>>::count(x.0.as_ref().unwrap()),
+                            _ => <B as Tr<(u16, u8)>>::count(
+                                x.0.as_ref().unwrap().0.as_ref().unwrap(),
+                            ),
+                        }
+                    })
+                    .join()
+                    .unwrap();
+                    assert_eq!(n, 301 - k);
+                }
+            }
+        }
+    };
+}
+
+calls_by_method!(calls_by_method_default[]);
+calls_by_method!(calls_by_method_level_3[recurse_level = 3]);

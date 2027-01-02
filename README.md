@@ -381,11 +381,19 @@ error: decycle: past the floor, a call here finds no re-entry fn and panics: thi
 ```
 
 A note names the impl at which such a run enters the cycle, and, where there is one, the
-`recurse_level` from which a frame that registers the fn always comes first. decycle reads a call
-on `Self` from the body: a call whose receiver or qualified type is plainly another member
-(`B.step(n)`, `A(x).f()`, `<B as Tr>::f(b)`) is not one, and a body with a single call of the
-cycle's methods either calls `Self` or goes down a bound, never both. Any other call of the trait's
-methods may be a call on `Self`, also through a macro whose expansion decycle cannot see.
+`recurse_level` from which a frame that registers the fn always comes first.
+
+decycle reads a call on `Self` from the body. A call is on `Self` when its receiver is `self`,
+`*self`, `&self` or `&mut self`, a local bound to one of them (`let s = &*self;`), or a value of the
+impl's own type (`Self(..)`, `A(x)`, `Self::new()`), or when its qualified type or first argument is
+(`<Self as Tr>::f(..)`, `Tr::f(self)`). A call on another member (`B.step(n)`, `<B as Tr>::f(b)`) or
+on a closure's parameter goes down a bound, and a body with a single call of the cycle's methods
+either calls `Self` or goes down a bound, never both. A call on a field of `self` (which may be a
+`Box<Self>`), one that names no type (`Tr::f()`), or one inside a macro whose expansion decycle
+cannot see may be on `Self`. If that makes a run unsafe, the error points at the call: write its
+qualified path (`<B as Tr>::f(..)`). A value of the impl's own type that decycle does not see as one
+(a closure's parameter of type `&Box<Self>`) is read as a call down a bound; call it as
+`<Self as Tr>::f(..)` there.
 
 **At the floor (`support_infinite_cycle = false`).** Nothing is emitted for run time; this is the
 zero-cost mode. A call that recurses deeper than `recurse_level` panics with "decycle: cycle limit

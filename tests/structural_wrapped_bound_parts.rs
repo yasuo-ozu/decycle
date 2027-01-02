@@ -6,8 +6,11 @@
 //! generic `A` failed (E0308 with method syntax, E0277 otherwise).
 //!
 //! The parts outside the cycle (`Sep`, `Open`, `Close`) implement the trait for `u8` only, so the
-//! premise holds for no generic `A` unless it is stated. Each scenario recurses 300 levels. Where
-//! the ranked engine handles it too, it runs under both.
+//! premise holds for no generic `A` unless it is stated. A part gets a premise only when its impl
+//! of the trait is in the module, spelled as the bound spells the part, and demands nothing of a
+//! member. So each module below implements its parts itself, but `by_hand`, which states the
+//! premise. Each scenario recurses 300 levels. Where the ranked engine handles it too, it runs
+//! under both.
 
 #![allow(dead_code)]
 
@@ -19,7 +22,7 @@ pub mod other {
     pub struct Group<O, T, C>(pub O, pub T, pub C);
 }
 
-// `Sep`, `Open` and `Close` implement each module's trait for `u8` only.
+// `Sep`, `Open` and `Close` implement a module's trait for `u8` only, outside the module.
 macro_rules! leaves {
     ($m:ident) => {
         impl $m::Tr<u8> for other::Sep {
@@ -50,6 +53,11 @@ pub mod pair {
     }
     pub struct List;
     pub struct Item;
+    impl Tr<u8> for crate::other::Sep {
+        fn run(&self, _: &u8, _: u32) -> u32 {
+            100
+        }
+    }
     impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P> {
         fn run(&self, a: &A, depth: u32) -> u32 {
             self.0.run(a, depth) + self.1.run(a, 0)
@@ -76,7 +84,6 @@ pub mod pair {
         }
     }
 }
-leaves!(pair);
 
 #[test]
 fn a_wrappers_part_outside_the_cycle_becomes_a_premise() {
@@ -85,9 +92,9 @@ fn a_wrappers_part_outside_the_cycle_becomes_a_premise() {
     assert_eq!(Item.run(&0u8, 300), 100 * 300 + 300);
 }
 
-// A tuple. The ranked engine handles this one too.
+// A tuple. The ranked engine handles this one too, with `Sep`'s impl outside the module.
 macro_rules! tuple {
-    ($name:ident $(, $engine:ident)?) => {
+    ($name:ident, [$($engine:ident)?], { $($inside:tt)* }, { $($outside:tt)* }) => {
         #[decycle::decycle($($engine)?)]
         pub mod $name {
             #[decycle]
@@ -96,6 +103,7 @@ macro_rules! tuple {
             }
             pub struct List;
             pub struct Item;
+            $($inside)*
             impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for (T, P) {
                 fn run(&self, a: &A, depth: u32) -> u32 {
                     self.0.run(a, depth) + self.1.run(a, 0)
@@ -122,11 +130,24 @@ macro_rules! tuple {
                 }
             }
         }
-        leaves!($name);
+        $($outside)*
     };
 }
-tuple!(tuple_ranked);
-tuple!(tuple_structural, structural);
+tuple!(tuple_ranked, [], {}, {
+    leaves!(tuple_ranked);
+});
+tuple!(
+    tuple_structural,
+    [structural],
+    {
+        impl Tr<u8> for crate::other::Sep {
+            fn run(&self, _: &u8, _: u32) -> u32 {
+                100
+            }
+        }
+    },
+    {}
+);
 
 #[test]
 fn a_tuples_part_outside_the_cycle_becomes_a_premise() {
@@ -154,11 +175,6 @@ impl Make<u8> for Leaf {
         Some(Leaf)
     }
 }
-impl Make<u8> for Sep {
-    fn make(_: &u8, _: u32) -> Option<Self> {
-        Some(Sep)
-    }
-}
 
 #[decycle::decycle(structural)]
 pub mod generic {
@@ -168,6 +184,11 @@ pub mod generic {
     use core::marker::PhantomData;
     pub struct List<S>(pub PhantomData<S>);
     pub struct Item<S>(pub PhantomData<S>);
+    impl Make<u8> for Sep {
+        fn make(_: &u8, _: u32) -> Option<Self> {
+            Some(Sep)
+        }
+    }
     impl<A, T: Make<A>, P: Make<A>> Make<A> for Pair<T, P> {
         fn make(a: &A, depth: u32) -> Option<Self> {
             Some(Pair(T::make(a, depth)?, P::make(a, 0)?))
@@ -216,6 +237,16 @@ pub mod group {
     pub struct List;
     pub struct Item;
     pub struct RefList;
+    impl Tr<u8> for Open {
+        fn run(&self, _: &u8, _: u32) -> u32 {
+            10
+        }
+    }
+    impl Tr<u8> for Close {
+        fn run(&self, _: &u8, _: u32) -> u32 {
+            20
+        }
+    }
     impl<A, X: Tr<A>> Tr<A> for &X {
         fn run(&self, a: &A, depth: u32) -> u32 {
             (**self).run(a, depth)
@@ -256,17 +287,6 @@ pub mod group {
         }
     }
 }
-impl group::Tr<u8> for other::Open {
-    fn run(&self, _: &u8, _: u32) -> u32 {
-        10
-    }
-}
-impl group::Tr<u8> for other::Close {
-    fn run(&self, _: &u8, _: u32) -> u32 {
-        20
-    }
-}
-
 #[test]
 fn parts_around_the_member_and_under_a_binder() {
     use group::*;
@@ -360,6 +380,11 @@ pub mod nested {
     pub struct List;
     pub struct TupleList;
     pub struct Item;
+    impl Tr<u8> for Sep {
+        fn run(&self, _: &u8, _: u32) -> u32 {
+            100
+        }
+    }
     impl<A, T: Tr<A>> Tr<A> for Wrap<T> {
         fn run(&self, a: &A, depth: u32) -> u32 {
             self.0.run(a, depth)
@@ -405,12 +430,6 @@ pub mod nested {
         }
     }
 }
-impl nested::Tr<u8> for other::Sep {
-    fn run(&self, _: &u8, _: u32) -> u32 {
-        100
-    }
-}
-
 #[test]
 fn wrappers_inside_wrappers() {
     use nested::*;
@@ -483,6 +502,11 @@ pub mod general {
     }
     pub struct X(pub Option<Box<A>>);
     pub struct A(pub Option<Box<X>>);
+    impl<T> Tr<Vec<T>> for Sep {
+        fn count(&self) -> usize {
+            10
+        }
+    }
     impl<V, T: Tr<V>, P: Tr<V>> Tr<V> for Pair<T, P> {
         fn count(&self) -> usize {
             self.0.count() + self.1.count()
@@ -508,12 +532,6 @@ pub mod general {
         }
     }
 }
-impl<T> general::Tr<Vec<T>> for other::Sep {
-    fn count(&self) -> usize {
-        10
-    }
-}
-
 #[test]
 fn a_demand_more_general_than_the_members_impl() {
     use general::*;
@@ -572,7 +590,8 @@ fn a_part_that_names_a_member_is_left_out() {
     assert_eq!(List.run(&0u8, 300), 300);
 }
 
-// The part's premise written by hand, as the workaround was: it is not stated twice.
+// The part's impl is outside the module, so it gets no premise: written by hand, it is kept, and
+// not stated twice.
 #[decycle::decycle(structural)]
 pub mod by_hand {
     use crate::other::{Pair, Sep};

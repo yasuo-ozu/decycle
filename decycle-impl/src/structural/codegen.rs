@@ -1460,11 +1460,23 @@ fn carried_bounds(container: &Type, trait_path: &syn::Path, model: &Model) -> Ve
         module_impls: Vec<&'a ItemImpl>,
         out: Vec<syn::TraitBound>,
         seen: HashSet<String>,
+        /// The types walked already under a trait, by spelling and depth: what they carry is in
+        /// `out`. Nested wrappers that each ask several traits of their parts reach the same part
+        /// along many ways.
+        walked: HashSet<(String, String, usize)>,
     }
     impl Carry<'_> {
         fn walk(&mut self, ty: &Type, tb: &syn::TraitBound, depth: usize) {
             let elem: HashSet<String> = std::iter::once(self.elem.to_string()).collect();
             if depth >= WRAPPER_DEPTH || is_elem(ty, &self.elem) || !type_mentions(ty, &elem) {
+                return;
+            }
+            let walked = (
+                ty.to_token_stream().to_string(),
+                tb.to_token_stream().to_string(),
+                depth,
+            );
+            if !self.walked.insert(walked) {
                 return;
             }
             let pt = syn::PredicateType {
@@ -1509,6 +1521,7 @@ fn carried_bounds(container: &Type, trait_path: &syn::Path, model: &Model) -> Ve
         module_impls: model.module_impls.iter().collect(),
         out: Vec::new(),
         seen: std::iter::once(tb.to_token_stream().to_string()).collect(),
+        walked: HashSet::new(),
     };
     carry.walk(container, &tb, 0);
     carry.out

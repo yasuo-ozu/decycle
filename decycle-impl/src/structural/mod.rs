@@ -9,7 +9,7 @@
 //! points at `fn(&Self)` or `&dyn Fn(&Self)`, which the layout cast can carry.
 
 use proc_macro2::{Span, TokenStream};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::{
     parse_quote, spanned::Spanned, Attribute, GenericArgument, Ident, ImplItem, Item, ItemEnum,
     ItemImpl, ItemMod, ItemStruct, Path, PathArguments, ReturnType, Type, WherePredicate,
@@ -190,7 +190,7 @@ fn expand(
     // A cyclic bound on a wrapper the module implements becomes what that impl demands of the
     // wrapper's arguments: bounds on members, and premises (`strip::unfold_wrapped_bounds`). This
     // comes first, so the premises are shared below like written ones.
-    let unfolded = unfold_wrapped_bounds(brace_items, &sccs, &model);
+    let unfolded = unfold_wrapped_bounds(brace_items, &sccs, &model, &decycle_traits);
     if unfolded {
         model = Model::collect(brace_items, nonce)?;
     }
@@ -394,12 +394,13 @@ fn cycle_edges(
     scc: &Scc,
     adt_names: &HashSet<String>,
 ) -> Vec<crate::premise_flow::CycleEdge> {
-    let cx = EdgeCx {
+    let mut cx = EdgeCx {
         im,
         impls,
         module_impls,
         scc,
         adt_names,
+        seen: HashSet::new(),
     };
     let mut out = Vec::new();
     for pt in crate::names::type_predicates(&im.generics) {
@@ -421,16 +422,23 @@ struct EdgeCx<'a> {
     module_impls: &'a [&'a ItemImpl],
     scc: &'a Scc,
     adt_names: &'a HashSet<String>,
+    /// The predicates read already, by spelling and depth: their edges are in `out`. Nested
+    /// wrappers that each ask several traits of their parts reach the same predicate along many
+    /// ways, and reading it again only repeats its edges.
+    seen: HashSet<(String, usize)>,
 }
 
 impl EdgeCx<'_> {
     /// The edges of predicate `pt` of `self.im`, `Self` resolved.
     fn edges_of(
-        &self,
+        &mut self,
         pt: &syn::PredicateType,
         depth: usize,
         out: &mut Vec<crate::premise_flow::CycleEdge>,
     ) {
+        if !self.seen.insert((pt.to_token_stream().to_string(), depth)) {
+            return;
+        }
         let members = local_ref_paths(&pt.bounded_ty, self.adt_names);
         let head = crate::names::local_type_head_ident(crate::names::strip_parens(&pt.bounded_ty));
         for bound in &pt.bounds {
@@ -477,20 +485,26 @@ fn reached_impls(
     impls: &[&ItemImpl],
     edges: &[Vec<crate::premise_flow::CycleEdge>],
 ) -> Vec<HashSet<usize>> {
-    let pair = |k: usize| (impl_self_ident(impls[k]), impl_trait_key(impls[k]));
-    let step = |k: usize| -> Vec<usize> {
-        (0..impls.len())
-            .filter(|s| pair(*s) == pair(k))
-            .flat_map(|s| edges[s].iter().flat_map(|e| e.candidates.iter().copied()))
-            .collect()
-    };
+    let pairs: Vec<_> = impls
+        .iter()
+        .map(|im| (impl_self_ident(im), impl_trait_key(im)))
+        .collect();
+    // The impls one step from each impl, worked out once.
+    let steps: Vec<Vec<usize>> = (0..impls.len())
+        .map(|k| {
+            (0..impls.len())
+                .filter(|s| pairs[*s] == pairs[k])
+                .flat_map(|s| edges[s].iter().flat_map(|e| e.candidates.iter().copied()))
+                .collect()
+        })
+        .collect();
     (0..impls.len())
         .map(|i| {
             let mut seen = HashSet::new();
-            let mut todo = step(i);
+            let mut todo = steps[i].clone();
             while let Some(j) = todo.pop() {
                 if seen.insert(j) {
-                    todo.extend(step(j));
+                    todo.extend(steps[j].iter().copied());
                 }
             }
             seen

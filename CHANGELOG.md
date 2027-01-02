@@ -16,13 +16,22 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   get too. This covers tuples, wrappers inside wrappers, `for<'r>` bounds read through the
   module's impl for `&X`, and parts that project through a parameter. A part that names a member
   by a path, a type alias or a `use .. as` rename gets no premise: shared with the member, it
-  would overflow. Writing the premise by hand was the workaround, and still works. A wrapper
-  implemented outside the module is unchanged, so its parts still need the premise by hand.
+  would overflow. So does a part whose impl of the trait is not in the module, spelled as the
+  bound spells the part, or asks something of a member: with
+  `impl Tr for other::Sep where m::Item: m::Tr` outside the module, the premise `Sep: Tr` made
+  `Item`'s impl need itself (`E0275`). The body then proves the part through its impl, as before.
+  Writing the premise by hand was the workaround, and still works for such a part whose impl
+  holds only for some `A`. A wrapper implemented outside the module is unchanged, so its parts
+  still need the premise by hand.
 - **Structural: a wrapper whose impl asks another trait of its argument makes no cycle.** With
   `impl<T: Clone> Tr for Wrap<T>` and `impl Tr for Stmt where Wrap<Stmt>: Tr`, the build failed
   with `E0277` (`__DecycleElem: Clone` is not satisfied), though `Wrap<Stmt>: Tr` needs only
   `Stmt: Clone`. The engine now reads the module's impl of a wrapper to find the cycle, instead of
-  taking the wrapper to need `Stmt: Tr`. The same error came from the check that a wrapper
+  taking the wrapper to need `Stmt: Tr`. This holds for a trait that cannot lead back to a
+  `#[decycle]` trait. A trait that may still makes the edge: one with a blanket impl, a
+  supertrait or an impl in the module that leads to one (`trait TrAlias: Tr {}` with
+  `impl<T: Tr> TrAlias for T {}`), one declared outside the module, and the cycle's own trait
+  spelled by path (`T: crate::m::Tr`). The same error came from the check that a wrapper
   forwards the trait (`for<E: Tr> Box<Wrap<E>>: Tr`, with `Box`'s impl outside the module) when
   `Wrap`'s impl asks `T: Tr + Clone`. That check now gives its element the other bounds that the
   module's wrapper impls ask of it.
@@ -32,6 +41,12 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   for `V = Vec<_>`. Now such a bound stays on `X`'s impl as a premise, and only the bounds that the
   cycle proves are dropped (here `X: Tr<Vec<T>>`). An impl that reaches `X` through a dropped bound
   gets the premise too, with the parameters mapped.
+
+- **Structural: a bound on nested wrappers whose impls ask each part for several traits expands
+  in time.** With `impl<A, X: T0<A> + T1<A>, Y: T0<A> + T1<A>> T0<A> for (X, Y)` and the like,
+  and a bound such as `(((M0, L), L), L): T0<A> + T1<A>`, the walks over what the wrappers demand
+  reached the same part under the same trait along exponentially many ways. Eight tuples deep
+  with five traits took minutes to expand. They now remember what they read.
 
 ## [0.9.2] — 2027-01-02
 

@@ -16,7 +16,8 @@
 
 use super::*;
 use crate::names::strip_parens;
-use crate::unify::{spelling, Matcher, Params, Reading};
+use crate::unify::{spelling, Matcher, Names, Params, Reading};
+use std::cell::RefCell;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{PredicateType, TraitBound, TypeParamBound, TypePath};
@@ -118,19 +119,31 @@ pub(crate) fn outruns_headers(
 /// premise would be shared to the other members, and a member whose natural impl demands itself
 /// overflows (E0275). The body still proves it through the member's impls.
 ///
+/// A demand on a part whose impl of the trait is not in sight is left out too
+/// (`Unfold::premise_in_sight`): `crate::other::Sep: Tr` with `impl Tr for other::Sep where
+/// m::Item: m::Tr` outside the module would overflow the same way. The body proves it through
+/// that impl, as it did when the strip dropped the whole bound. Write it by hand if the impl
+/// holds only for some arguments (`Sep: Tr<A>` with only `impl Tr<u8> for Sep` outside).
+///
 /// A bound is left as it is when the module's impl of the wrapper is not in sight (`Box<Item>`,
 /// an impl outside the module), or when it demands something that cannot be said in the
 /// receiving impl's terms. The strip then removes it and checks that the wrapper forwards the
 /// trait (`emit_forwarding_assertion`).
-pub(crate) fn unfold_wrapped_bounds(items: &mut [Item], sccs: &[Scc], model: &Model) -> bool {
-    let module_impls: Vec<&ItemImpl> = model.module_impls.iter().collect();
+pub(crate) fn unfold_wrapped_bounds(
+    items: &mut [Item],
+    sccs: &[Scc],
+    model: &Model,
+    decycle_traits: &HashSet<String>,
+) -> bool {
     let adt_names: HashSet<String> = model.adts.keys().cloned().collect();
     let hidden = hidden_type_names(items);
+    let reach = TraitReach::new(model, decycle_traits);
     let mut changed = false;
     for scc in sccs {
         let members = scc.types();
         let mut guarded = members.clone();
         guarded.extend(hidden.iter().cloned());
+        let known = Known::default();
         for item in items.iter_mut() {
             let Item::Impl(im) = item else {
                 continue;
@@ -142,13 +155,17 @@ pub(crate) fn unfold_wrapped_bounds(items: &mut [Item], sccs: &[Scc], model: &Mo
                 continue;
             }
             let cx = Unfold {
+                model,
                 receiver: im,
                 params: crate::premise_flow::impl_param_idents(im),
-                module_impls: &module_impls,
                 scc,
                 members: &members,
                 guarded: &guarded,
                 adt_names: &adt_names,
+                reach: &reach,
+                known: &known,
+                generics: im.generics.params.to_token_stream().to_string(),
+                checking: RefCell::new(HashSet::new()),
             };
             if let Some((predicates, demands)) = cx.rewrite() {
                 let mut wc_predicates = Punctuated::new();
@@ -196,15 +213,34 @@ fn hidden_type_names(items: &[Item]) -> HashSet<String> {
 
 /// What `unfold_wrapped_bounds` reads one impl against.
 struct Unfold<'a> {
+    model: &'a Model,
     receiver: &'a ItemImpl,
     /// The receiver's parameter names.
     params: HashSet<String>,
-    module_impls: &'a [&'a ItemImpl],
     scc: &'a Scc,
     members: &'a HashSet<String>,
     /// The members, the module's type aliases and its `use .. as` renames.
     guarded: &'a HashSet<String>,
     adt_names: &'a HashSet<String>,
+    reach: &'a TraitReach<'a>,
+    known: &'a Known,
+    /// The receiver's generic parameters, spelled. The answers depend on the receiver only
+    /// through them, so the impls of a cycle with the same parameters share `known`.
+    generics: String,
+    /// The demands `premise_in_sight` is reading.
+    checking: RefCell<HashSet<String>>,
+}
+
+/// What `Unfold` has read already in one cycle, by the receiver's parameters and the spelling of
+/// a bound. A bound on nested wrappers that each ask several traits of their parts reaches the
+/// same part under the same trait along many ways, and the members of a cycle often read the
+/// same wrappers: without this, the walk is exponential in the depth.
+#[derive(Default)]
+struct Known {
+    /// `unfold`'s answers, also by depth.
+    unfolded: RefCell<HashMap<ReadKey, Option<Vec<PredicateType>>>>,
+    /// `premise_in_sight`'s answers.
+    in_sight: RefCell<HashMap<(String, String), bool>>,
 }
 
 impl Unfold<'_> {
@@ -267,16 +303,30 @@ impl Unfold<'_> {
     }
 
     /// What the module's impl of the wrapper in `pt` (one bound, `tb`) demands, each demand on a
-    /// wrapper replaced in turn. `None` if that impl is not in sight.
+    /// wrapper replaced in turn, without repeats. `None` if that impl is not in sight.
     fn unfold(
         &self,
         pt: &PredicateType,
         tb: &TraitBound,
         depth: usize,
     ) -> Option<Vec<PredicateType>> {
-        let demands =
-            crate::premise_flow::all_wrapper_demands(self.receiver, pt, tb, self.module_impls)?;
-        let mut out = Vec::new();
+        let key = (self.generics.clone(), spelling(pt), depth);
+        if let Some(known) = self.known.unfolded.borrow().get(&key) {
+            return known.clone();
+        }
+        let out = self.unfold_once(pt, tb, depth);
+        self.known.unfolded.borrow_mut().insert(key, out.clone());
+        out
+    }
+
+    fn unfold_once(
+        &self,
+        pt: &PredicateType,
+        tb: &TraitBound,
+        depth: usize,
+    ) -> Option<Vec<PredicateType>> {
+        let demands = self.model.all_wrapper_demands(self.receiver, pt, tb)?;
+        let mut out = Demands::default();
         for q in demands {
             let Some(TypeParamBound::Trait(qb)) = q.bounds.first() else {
                 continue;
@@ -289,11 +339,120 @@ impl Unfold<'_> {
                     }
                 }
                 out.push(q);
-            } else if !self.names_guarded(&q) {
+            } else if !self.names_guarded(&q) && self.premise_in_sight(&q, qb) {
                 out.push(q);
             }
         }
-        Some(out)
+        Some(out.list)
+    }
+
+    /// May `q`, a demand on a part outside the cycle, be a premise of the receiver, and so of the
+    /// impls that reach it? Only if proving it cannot lead back into the cycle.
+    ///
+    /// - A demand on a parameter of the receiver, or on a projection through one, is the caller's
+    ///   to prove, as it was through the wrapped bound.
+    /// - Under a standard trait that cannot lead to a `#[decycle]` trait (`TraitReach`,
+    ///   `Sep: Clone`), it may be.
+    /// - Under a `#[decycle]` trait, or another trait of the module that cannot lead to one, the
+    ///   module must implement it for the part, and what that impl demands must not name a member
+    ///   and must be in sight in turn. An impl outside the module may demand a member
+    ///   (`impl Tr for other::Sep where m::Item: m::Tr`): shared with `Item`, the premise would
+    ///   make `Item`'s natural impl demand itself.
+    fn premise_in_sight(&self, q: &PredicateType, qb: &TraitBound) -> bool {
+        let key = spelling(q);
+        let known_key = (self.generics.clone(), key.clone());
+        if let Some(known) = self.known.in_sight.borrow().get(&known_key) {
+            return *known;
+        }
+        if self.checking.borrow().len() >= WRAPPER_DEPTH {
+            return false;
+        }
+        if !self.checking.borrow_mut().insert(key.clone()) {
+            // Parts outside the cycle whose impls demand each other.
+            return true;
+        }
+        let answer = self.premise_in_sight_once(q, qb);
+        let mut checking = self.checking.borrow_mut();
+        checking.remove(&key);
+        // A `true` read while another demand was open may rest on that one.
+        if !answer || checking.is_empty() {
+            self.known.in_sight.borrow_mut().insert(known_key, answer);
+        }
+        answer
+    }
+
+    fn premise_in_sight_once(&self, q: &PredicateType, qb: &TraitBound) -> bool {
+        if self.is_callers(&q.bounded_ty) {
+            return true;
+        }
+        let key = match self.reach.of(&qb.path) {
+            Reach::Routed(key) => key,
+            Reach::Closed => match self.reach.module_trait(&qb.path) {
+                Some(name) => name,
+                None => return true,
+            },
+            Reach::Leads(_) | Reach::Unknown => return false,
+        };
+        let qb = crate::structural::bare_trait_bound(qb);
+        let mut bare = q.clone();
+        bare.bounds = std::iter::once(TypeParamBound::Trait(qb.clone())).collect();
+        if let Some(demands) = self.model.all_wrapper_demands(self.receiver, &bare, &qb) {
+            return demands.iter().all(|d| self.part_in_sight(d));
+        }
+        // An impl narrower than the demand (`impl Tr<u8> for Sep` for `Sep: Tr<A>`): what it
+        // demands of its own parameters is for the caller to prove.
+        let receiver_params = Params::of(self.receiver);
+        let mut found = false;
+        for w in &self.model.module_impls {
+            let Some(header) = w
+                .trait_
+                .as_ref()
+                .and_then(|(_, path, _)| path.segments.last())
+                .filter(|seg| seg.ident == key)
+            else {
+                continue;
+            };
+            let header_params = Params::of(w);
+            let mut backward = Matcher::new(&receiver_params, &header_params, Reading::Premises);
+            let covered = qb.path.segments.last().is_some_and(|seg| {
+                backward.ty(&bare.bounded_ty, &w.self_ty)
+                    && backward.args(&seg.arguments, &header.arguments)
+            });
+            if !covered {
+                continue;
+            }
+            found = true;
+            for d in impl_trait_demands(w) {
+                let names = Names::of_predicate(&WherePredicate::Type(d.clone()));
+                if !header_params.mentioned_by(&names) && !self.part_in_sight(&d) {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    /// `premise_in_sight` for what the impl of a part demands: not a member, by any name.
+    fn part_in_sight(&self, d: &PredicateType) -> bool {
+        let Some(TypeParamBound::Trait(db)) = d.bounds.first() else {
+            return true;
+        };
+        !is_cyclic_bound(&d.bounded_ty, db, self.scc, self.adt_names)
+            && !self.names_guarded(d)
+            && self.premise_in_sight(d, db)
+    }
+
+    /// Is `ty` the caller's to choose: a parameter of the receiver, or a projection through one
+    /// (`H::Open`, `<H as Delims>::Open`)?
+    fn is_callers(&self, ty: &Type) -> bool {
+        match strip_parens(ty) {
+            Type::Path(TypePath { qself: Some(q), .. }) => self.is_callers(&q.ty),
+            Type::Path(TypePath { qself: None, path }) => path
+                .segments
+                .first()
+                .is_some_and(|s| self.params.contains(&s.ident.to_string())),
+            _ => false,
+        }
     }
 
     /// Does `q` name a member, a type alias or a `use .. as` rename, by the last segment of a path?
@@ -331,6 +490,57 @@ impl Unfold<'_> {
         find.visit_predicate_type(q);
         find.found
     }
+}
+
+/// Demands in the order they come, without repeats.
+#[derive(Default)]
+struct Demands {
+    list: Vec<PredicateType>,
+    seen: HashSet<String>,
+}
+
+impl Demands {
+    fn push(&mut self, q: PredicateType) {
+        if self.seen.insert(spelling(&q)) {
+            self.list.push(q);
+        }
+    }
+
+    fn extend(&mut self, qs: impl IntoIterator<Item = PredicateType>) {
+        for q in qs {
+            self.push(q);
+        }
+    }
+}
+
+/// The trait bounds of `im`, inline and in its `where` clause, one per predicate, `Self` resolved
+/// to the self type. `?Sized` is left out.
+fn impl_trait_demands(im: &ItemImpl) -> Vec<PredicateType> {
+    let mut out = Vec::new();
+    let mut add = |bounded: Type, lifetimes: Option<syn::BoundLifetimes>, b: &TypeParamBound| {
+        let plain = |tb: &TraitBound| matches!(tb.modifier, syn::TraitBoundModifier::None);
+        if matches!(b, TypeParamBound::Trait(tb) if plain(tb)) {
+            out.push(PredicateType {
+                lifetimes,
+                bounded_ty: bounded,
+                colon_token: Default::default(),
+                bounds: std::iter::once(b.clone()).collect(),
+            });
+        }
+    };
+    for tp in im.generics.type_params() {
+        let ident = &tp.ident;
+        for b in &tp.bounds {
+            add(parse_quote!(#ident), None, b);
+        }
+    }
+    for pt in crate::names::type_predicates(&im.generics) {
+        let bounded = subst_self(&pt.bounded_ty, &im.self_ty);
+        for b in &pt.bounds {
+            add(bounded.clone(), pt.lifetimes.clone(), b);
+        }
+    }
+    out
 }
 
 /// Add `pred` to the inline bounds of the type parameter it bounds, if that parameter has inline

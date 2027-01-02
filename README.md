@@ -510,9 +510,12 @@ mod ast {
 - a wrapped cyclic bound such as `Box<Stmt>: Tr`. Decycle checks at compile time that
   `Box<T>: Tr` holds for every `T: Tr`. For a wrapper the module implements, the engine reads that
   impl instead: with `impl<T: Tr, P: Tr> Tr for Pair<T, P>`, `Pair<Stmt, Sep>: Tr` becomes
-  `Stmt: Tr` and the premise `Sep: Tr`, and a part that the impl asks only another trait of
-  (`T: Clone`) is no part of the cycle. For a wrapper implemented outside the module, write the
-  premises of its other parts by hand (`Sep: Tr`);
+  `Stmt: Tr` and, when the module implements `Tr` for `Sep` too, the premise `Sep: Tr`. A part
+  that the impl asks only for a trait that cannot lead back to a `#[decycle]` trait (`T: Clone`)
+  is no part of the cycle. A trait with a blanket impl, a supertrait or an impl in the module that
+  leads to one still counts, and so does a trait declared outside the module. For a wrapper
+  implemented outside the module, or a part whose impl is outside it, write the premises of the
+  parts by hand (`Sep: Tr`);
 - a cyclic bound more general than the impls of its type, such as `A: Tr<V>` with only
   `impl<T> Tr<Vec<T>> for A`. It is kept as a premise.
 

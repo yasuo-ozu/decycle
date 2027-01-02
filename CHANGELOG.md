@@ -3,7 +3,7 @@
 Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.2] — 2027-01-02
 
 ### Added
 

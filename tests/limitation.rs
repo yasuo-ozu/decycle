@@ -264,66 +264,6 @@ fn bare_param_bound_compiles_and_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Each impl has a different side bound that names `Self` (`Self: Send` on `A`, `Self: Sync` on
-// `B`). The ranked engine does not carry these to the other impl, so a deep crossing fails
-// closed. Side bounds on `T` are carried and run past the floor (see `unbounded_reentry.rs`).
-// ---------------------------------------------------------------------------------------------
-
-#[decycle(recurse_level = 3)]
-mod hetero_side_bounds {
-    #[decycle]
-    pub trait Ca {
-        fn ca(&self, n: usize) -> usize;
-    }
-    #[decycle]
-    pub trait Cb {
-        fn cb(&self, n: usize) -> usize;
-    }
-    pub struct A<T>(pub T);
-    pub struct B<T>(pub T);
-
-    impl<T: Clone> Ca for A<T>
-    where
-        B<T>: Cb,
-        Self: Send,
-    {
-        fn ca(&self, n: usize) -> usize {
-            if n == 0 {
-                0
-            } else {
-                B(self.0.clone()).cb(n - 1) + 1
-            }
-        }
-    }
-    impl<T: Default> Cb for B<T>
-    where
-        A<T>: Ca,
-        Self: Sync,
-    {
-        fn cb(&self, n: usize) -> usize {
-            if n == 0 {
-                0
-            } else {
-                A(T::default()).ca(n - 1) + 1
-            }
-        }
-    }
-}
-
-#[test]
-fn hetero_side_bounds_deep_fails_closed() {
-    use hetero_side_bounds::Ca;
-    let e = std::panic::catch_unwind(|| hetero_side_bounds::A(1i32).ca(50)).unwrap_err();
-    assert!(
-        panic_msg(e).contains("re-entry fn not registered"),
-        "expected the actionable not-registered panic"
-    );
-    // Not poisoned: an unrelated cycle keeps working.
-    use mutual_l1::Ca as _;
-    assert_eq!(mutual_l1::A.ca(500), 500);
-}
-
-// ---------------------------------------------------------------------------------------------
 // Bounded mode (`support_infinite_cycle = false`) has no registry. A call past `recurse_level`
 // hits the leaf's `unimplemented!("decycle: cycle limit reached")`.
 // ---------------------------------------------------------------------------------------------

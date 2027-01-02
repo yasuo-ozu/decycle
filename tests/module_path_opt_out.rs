@@ -286,9 +286,15 @@ fn another_module_s_type_of_the_same_name_is_not_this_module_s() {
 // ---- a chain longer than `recurse_level` reaches the rank floor before it leads back ----
 
 // `C` enters at rank 2, `D` is at 1, and `E` at the floor, which has no cycle edge to `A`. rustc
-// never comes back to `A`'s premise, so this compiles and the check reports nothing. A call that
-// reaches the floor on this chain (`A.step(3)`) still fails closed at run time.
-#[decycle::decycle(module = crate::past_the_floor, recurse_level = 2)]
+// never comes back to `A`'s premise, so this compiles and the check reports nothing. Past the
+// floor there is no re-entry here: `D` and `E` cannot state `A`'s premise, so their frames could
+// not register the floor's re-entry fn, and decycle would report that. A call that reaches the
+// floor on this chain (`A.step(3)`) stops there.
+#[decycle::decycle(
+    module = crate::past_the_floor,
+    recurse_level = 2,
+    support_infinite_cycle = false
+)]
 pub mod past_the_floor {
     #[decycle]
     pub trait Loop {

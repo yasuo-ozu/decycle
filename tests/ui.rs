@@ -3822,6 +3822,58 @@ mod opt_out {
             m::A.step(5);
         }
     }
+
+    // The opt-out `crate::m::Leaf: Loop` is not copied to `B`, so `B`'s frame cannot register
+    // `A`'s re-entry fn. At `recurse_level = 1` a call on `B` meets `A`'s floor at once. This used
+    // to compile and panic there ("re-entry fn not registered"). Stating the bound on `B` fixes it
+    // (the `ranked_floor_unregistered_fixed` pass case).
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state `crate::m::Leaf: Loop`, which proving this bound needs, so it cannot register the re-entry fn",
+        should_error = "add `crate::m::Leaf: Loop` to this impl's `where` clause, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)",
+        should_spanned = "A",
+        error_count = 1
+    )]
+    mod ranked_floor_unregistered {
+        #[decycle::decycle(module = crate::m, recurse_level = 1)]
+        pub mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            pub struct Leaf;
+            impl Loop for A
+            where
+                B: Loop,
+                crate::m::Leaf: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        <crate::m::Leaf as crate::m::Loop>::step(&Leaf, 0)
+                    } else {
+                        B.step(n - 1) + 1
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    A.step(n)
+                }
+            }
+            impl Loop for Leaf {
+                fn step(&self, n: u32) -> u32 {
+                    n + 100
+                }
+            }
+        }
+
+        fn main() {}
+    }
 }
 
 /// Cycles that grow, in a bound or in an instantiation.
@@ -4209,6 +4261,57 @@ mod growth {
 /// Programs that must compile, and run. Without a build script, subcrate can check only a case that
 /// fails to compile, so these are plain modules of this test crate, and each has a `#[test]`.
 mod pass {
+    // The `ranked_floor_unregistered` case, with `B` stating the opt-out bound that `A`'s impl
+    // needs: `B`'s frame registers `A`'s re-entry fn, and a call on `B` runs past the floor.
+    mod ranked_floor_unregistered_fixed {
+        #[decycle::decycle(module = crate::pass::ranked_floor_unregistered_fixed::m, recurse_level = 1)]
+        pub mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            pub struct Leaf;
+            impl Loop for A
+            where
+                B: Loop,
+                crate::pass::ranked_floor_unregistered_fixed::m::Leaf: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        use crate::pass::ranked_floor_unregistered_fixed::m as here;
+                        <here::Leaf as here::Loop>::step(&Leaf, 0)
+                    } else {
+                        B.step(n - 1) + 1
+                    }
+                }
+            }
+            impl Loop for B
+            where
+                A: Loop,
+                crate::pass::ranked_floor_unregistered_fixed::m::Leaf: Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    A.step(n)
+                }
+            }
+            impl Loop for Leaf {
+                fn step(&self, n: u32) -> u32 {
+                    n + 100
+                }
+            }
+        }
+
+        #[test]
+        fn runs() {
+            use m::Loop;
+            // On a thread of its own: no earlier frame registered `A`'s re-entry fn.
+            let deep = std::thread::spawn(|| m::B.step(50)).join().unwrap();
+            assert_eq!(deep, 150);
+        }
+    }
+
     // A wrapped cyclic bound (`Box<Stmt>: Tr`) is peeled to the cycle member in it (`Stmt: Tr`), so
     // this compiles. It used to be rejected. The structural engine needs the container to forward
     // the trait instead (the `wrapped_bound_not_forwarded` case).

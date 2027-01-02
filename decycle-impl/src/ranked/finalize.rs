@@ -30,6 +30,9 @@ fn name(s: &str) -> Ident {
 #[path = "wrapper.rs"]
 pub(crate) mod wrapper;
 
+#[path = "coverage.rs"]
+mod coverage;
+
 /// The `#[decycle]` traits of the module by ident: each trait, the position of its rank parameter,
 /// and the impls of it the module takes over.
 type Table = HashMap<Ident, (ItemTrait, usize, Vec<ItemImpl>)>;
@@ -457,8 +460,258 @@ fn emit_impl_items_leaf(
     output
 }
 
+/// `impl_`'s method `sig` as `trait_` declares it, in the impl's terms, for the final delegating
+/// impl. The trait's parameters become the impl's trait arguments, and a parameter of the method
+/// that would clash with a name of the impl is renamed.
+///
+/// The delegating impl's associated types are its ranked twin's (`type Out = <Self as
+/// MkRanked<..>>::Out`), which it proves by a `where` clause. When that clause names a parameter,
+/// rustc reads `Self::Out` through it and cannot normalize it to what the impl wrote. So the impl's
+/// own signature (`-> Result<Self, i64>`) would not match the trait's (`-> Result<Self, Self::Out>`,
+/// E0053), while the trait's own does.
+///
+/// The trait's signature is pasted into the impl's scope, so a name must not change meaning there.
+/// A lifetime a `for<..>` binds in it is renamed apart from the impl's lifetimes and those of its
+/// trait arguments (else `for<'a>` shadows the impl's `'a`, E0496, or captures an `'a` a trait
+/// argument brings in).
+///
+/// `None` when the trait's signature cannot be said in the impl's terms; the impl's own signature
+/// is used then. That is so for a `'_` trait argument or one with an elided lifetime, a projection
+/// through a parameter the impl fixes, a name of the trait's signature that the impl declares as a
+/// parameter (the trait's `Q` is an item, the impl's a parameter), and a trait argument with a
+/// lifetime in an input of a method with no `&self` and an elided lifetime in its output (the
+/// output's lifetime would no longer be the one input lifetime, E0106).
+fn trait_declared_signature(
+    trait_: &ItemTrait,
+    impl_: &ItemImpl,
+    sig: &Signature,
+) -> Option<Signature> {
+    use crate::unify::{Apply, Names, Params, Reading, Value};
+    use syn::visit::Visit;
+    use syn::visit_mut::VisitMut;
+    let mut decl = trait_fns(trait_)
+        .find(|tf| tf.sig.ident == sig.ident)?
+        .sig
+        .clone();
+    let args: Vec<GenericArgument> = match &impl_.trait_.as_ref()?.1.segments.last()?.arguments {
+        PathArguments::None => Vec::new(),
+        PathArguments::AngleBracketed(ab) => ab.args.iter().cloned().collect(),
+        PathArguments::Parenthesized(_) => return None,
+    };
+
+    // An elided lifetime in a trait argument is the impl's own. Pasted into the method it would be
+    // a new one of the method's.
+    if args.iter().any(has_elided_lifetime) {
+        return None;
+    }
+
+    // Rename the method's own parameters apart from every name the impl brings in.
+    let mut taken = Names::default();
+    for arg in &args {
+        taken.visit_generic_argument(arg);
+    }
+    let mut written = Names::default();
+    written.visit_signature(&decl);
+    let impl_params = Params::of(impl_);
+    let trait_params = Params::of_generics(&trait_.generics);
+    let in_use = |name: &str| {
+        taken.idents.contains(name)
+            || taken.lifetimes.contains(name)
+            || impl_params.names.contains(name)
+            || impl_params.lifetimes.contains(name)
+            || trait_params.names.contains(name)
+            || trait_params.lifetimes.contains(name)
+    };
+    // In the case each kind's lint asks for: `TDcl`, `N_DCL`, `'a_dcl`.
+    let mut fresh_names: HashSet<String> = HashSet::new();
+    let mut fresh = |name: &str, suffix: &str| {
+        let mut n = 0;
+        loop {
+            let candidate = format!(
+                "{name}{suffix}{}",
+                if n == 0 { String::new() } else { n.to_string() }
+            );
+            if !in_use(&candidate)
+                && !written.idents.contains(&candidate)
+                && !written.lifetimes.contains(&candidate)
+                && fresh_names.insert(candidate.clone())
+            {
+                return candidate;
+            }
+            n += 1;
+        }
+    };
+    let (mut method, mut renamed) = (Params::none(), Params::none());
+    let mut rename = crate::unify::Subst::new();
+    for p in decl.generics.params.iter_mut() {
+        match p {
+            GenericParam::Type(tp) if in_use(&tp.ident.to_string()) => {
+                let to = Ident::new(&fresh(&tp.ident.to_string(), "Dcl"), tp.ident.span());
+                method.names.insert(tp.ident.to_string());
+                renamed.names.insert(to.to_string());
+                rename.insert(tp.ident.to_string(), Value::Type(parse_quote!(#to)));
+                tp.ident = to;
+            }
+            GenericParam::Const(cp) if in_use(&cp.ident.to_string()) => {
+                let to = Ident::new(&fresh(&cp.ident.to_string(), "_DCL"), cp.ident.span());
+                method.names.insert(cp.ident.to_string());
+                method.consts.insert(cp.ident.to_string());
+                renamed.names.insert(to.to_string());
+                renamed.consts.insert(to.to_string());
+                rename.insert(cp.ident.to_string(), Value::Const(parse_quote!(#to)));
+                cp.ident = to;
+            }
+            GenericParam::Lifetime(lp) if in_use(&lp.lifetime.to_string()) => {
+                let name = fresh(&lp.lifetime.to_string(), "_dcl");
+                method.lifetimes.insert(lp.lifetime.to_string());
+                rename.insert(
+                    lp.lifetime.to_string(),
+                    Value::Lifetime(Lifetime::new(&name, lp.lifetime.span())),
+                );
+            }
+            _ => {}
+        }
+    }
+    // A lifetime a `for<..>` binds. The trait's signature cannot use its name for anything else (a
+    // binder may not shadow a lifetime in scope, E0496), so renaming every use of it is sound.
+    let binder_renames: HashMap<String, Lifetime> = written
+        .bound
+        .iter()
+        .filter(|b| in_use(b))
+        .map(|b| {
+            let to = fresh(b, "_dcl");
+            (b.clone(), Lifetime::new(&to, Span::call_site()))
+        })
+        .collect();
+    crate::premise_flow::RenameLifetimes(&binder_renames).visit_signature_mut(&mut decl);
+    let mut apply = Apply::new(&rename, &method, &renamed, Reading::Premises);
+    apply.visit_signature_mut(&mut decl);
+    if apply.failed {
+        return None;
+    }
+    // A name the trait's signature uses that the impl declares as a parameter means that
+    // parameter in the impl (`Q` an item in the trait's scope, the impl's `impl<Q>`). The trait's
+    // own parameters are substituted below, so they do not count.
+    let mut heads = PathHeads::default();
+    heads.visit_signature(&decl);
+    if heads.0.iter().any(|h| {
+        impl_params.names.contains(h)
+            && !trait_params.names.contains(h)
+            && !renamed.names.contains(h)
+    }) {
+        return None;
+    }
+
+    // The trait's parameters, as the impl's trait arguments.
+    let (mut lifetimes, mut rest) = (Vec::new(), Vec::new());
+    for arg in args {
+        match arg {
+            GenericArgument::Lifetime(l) if l.ident != "_" => lifetimes.push(l),
+            GenericArgument::Type(_) | GenericArgument::Const(_) => rest.push(arg),
+            _ => return None,
+        }
+    }
+    let (mut lifetimes, mut rest) = (lifetimes.into_iter(), rest.into_iter());
+    let mut subst = crate::unify::Subst::new();
+    for p in &trait_.generics.params {
+        let (name, value) = match p {
+            GenericParam::Lifetime(lp) => {
+                (lp.lifetime.to_string(), Value::Lifetime(lifetimes.next()?))
+            }
+            GenericParam::Type(tp) => match rest.next()? {
+                GenericArgument::Type(ty) => (tp.ident.to_string(), Value::Type(ty)),
+                _ => return None,
+            },
+            GenericParam::Const(cp) => match rest.next()? {
+                GenericArgument::Const(e) => (cp.ident.to_string(), Value::Const(e)),
+                GenericArgument::Type(Type::Path(tp)) if tp.qself.is_none() => (
+                    cp.ident.to_string(),
+                    Value::Const(Expr::Path(ExprPath {
+                        attrs: Vec::new(),
+                        qself: None,
+                        path: tp.path,
+                    })),
+                ),
+                _ => return None,
+            },
+        };
+        subst.insert(name, value);
+    }
+    if lifetimes.next().is_some() || rest.next().is_some() {
+        return None;
+    }
+    // Without `&self`, an elided output lifetime is the one input lifetime. A trait argument that
+    // brings a lifetime into an input makes it two (E0106).
+    let self_ref =
+        matches!(decl.receiver(), Some(r) if r.reference.is_some() && r.colon_token.is_none());
+    if !self_ref && output_elides_a_lifetime(&decl.output) {
+        let mut inputs = Names::default();
+        for input in &decl.inputs {
+            inputs.visit_fn_arg(input);
+        }
+        let brings_lifetime = |v: &Value| match v {
+            Value::Lifetime(_) => true,
+            Value::Type(t) => {
+                let names = Names::of_value(v);
+                !names.lifetimes.is_empty() || type_has(t, &|t| matches!(t, Type::Reference(_)))
+            }
+            Value::Const(_) => false,
+        };
+        if subst.iter().any(|(name, v)| {
+            (inputs.idents.contains(name) || inputs.lifetimes.contains(name)) && brings_lifetime(v)
+        }) {
+            return None;
+        }
+    }
+    let mut apply = Apply::new(&subst, &trait_params, &impl_params, Reading::Premises);
+    apply.visit_signature_mut(&mut decl);
+    (!apply.failed).then_some(decl)
+}
+
+/// The first segment of each relative path a node names: what the path resolves through.
+#[derive(Default)]
+struct PathHeads(HashSet<String>);
+
+impl syn::visit::Visit<'_> for PathHeads {
+    fn visit_path(&mut self, p: &Path) {
+        if p.leading_colon.is_none() {
+            if let Some(first) = p.segments.first() {
+                self.0.insert(first.ident.to_string());
+            }
+        }
+        syn::visit::visit_path(self, p);
+    }
+}
+
+/// Whether `arg` has an elided lifetime: a `&` without one, or `'_`.
+fn has_elided_lifetime(arg: &GenericArgument) -> bool {
+    #[derive(Default)]
+    struct Elided(bool);
+    impl syn::visit::Visit<'_> for Elided {
+        fn visit_type_reference(&mut self, r: &TypeReference) {
+            self.0 |= r.lifetime.is_none();
+            syn::visit::visit_type_reference(self, r);
+        }
+        fn visit_lifetime(&mut self, l: &Lifetime) {
+            self.0 |= l.ident == "_";
+        }
+    }
+    let mut e = Elided::default();
+    syn::visit::Visit::visit_generic_argument(&mut e, arg);
+    e.0
+}
+
+/// Whether the return type elides a lifetime (`&u8`, `Ref<'_>`).
+fn output_elides_a_lifetime(output: &ReturnType) -> bool {
+    match output {
+        ReturnType::Default => false,
+        ReturnType::Type(_, ty) => has_elided_lifetime(&GenericArgument::Type((**ty).clone())),
+    }
+}
+
 fn emit_impl_items_delegate(
     impl_: &ItemImpl,
+    trait_: &ItemTrait,
     path: TokenStream,
     // `Some` for a bare-param impl's final delegating impl: prepend its own `Self: T`
     // registrations to each method body.
@@ -478,7 +731,8 @@ fn emit_impl_items_delegate(
                 if !crate::extract_cfg_attrs(attrs).is_empty() {
                     continue;
                 }
-                let mut sig = sig.clone();
+                let mut sig =
+                    trait_declared_signature(trait_, impl_, sig).unwrap_or_else(|| sig.clone());
                 for (ix, input) in sig.inputs.iter_mut().enumerate() {
                     input.reduce_pat(ix);
                 }
@@ -1208,8 +1462,10 @@ fn impl_has_bare_param_cyclic_bound(impl_: &ItemImpl, replacing_table: &Table) -
 // `impl<T: Clone> Ca for A<T> where B<T>: Cb` needs `B<T>: Cb`, whose impl may need
 // `T: Default`. So a registration is safe only when every non-cyclic bound reachable through
 // the impl's cyclic-bound graph is among the registering impl's own bounds. The check is
-// syntactic and fails closed: the caller then skips the registration, which leaves a lookup
-// panic instead of an expansion that does not compile.
+// syntactic and fails closed: the caller then skips the registration, rather than emit one that
+// does not compile. Another frame may register the same fn; where no frame on some descent
+// does, `coverage` reports the bound at compile time, since a run past the floor through it
+// would panic.
 // ---------------------------------------------------------------------------------------------
 
 /// Rewrites projection targets to concrete types per the caller's `also_rank` normalize rules,
@@ -1243,13 +1499,66 @@ fn normalize_obligation_targets(impl_: &mut ItemImpl, rules: &[(Type, Type)]) {
     );
 }
 
-/// Renders one `Bounded : Bound` side predicate. `bt` is already substituted; with `subst`, so
-/// are `tb`'s own generic arguments. Otherwise a sibling's `X: Fixed<Y>` could string-match a
-/// different `u8: Fixed<Y>` on the registering impl once both bounded types read `u8`. The
-/// registering impl's own side passes `None`: it already reads in its own terms.
-fn format_side_bound(bt: &Type, tb: &TraitBound, subst: Option<&Subst>) -> String {
-    let mut tb = tb.clone();
+/// One side bound as the registration check reads it. `key` is what it compares: the bound with
+/// `Self` read as the impl's self type and the names its `for<..>` binds made canonical, so that
+/// `for<'x> &'x T: Debug` and `for<'y> &'y T: Debug` are one bound. `written` is the bound with
+/// the names the user chose, for an error.
+struct SideBound {
+    key: String,
+    written: TokenStream,
+}
+
+/// The side bound `bt: tb` under the predicate's binder `binder`, in the terms of the impl whose
+/// self type is `self_ty`, with `subst` applied to `bt` and to `tb`'s generic arguments. Otherwise
+/// a sibling's `X: Fixed<Y>` could string-match a different `u8: Fixed<Y>` on the registering impl
+/// once both bounded types read `u8`. The registering impl's own side passes `None`: it already
+/// reads in its own terms.
+///
+/// The binder's names are made canonical before `subst`, so a substituted type cannot capture
+/// them. In `written` they are the user's again, except one the substituted bound uses freely or
+/// `avoid` holds (the registering impl's lifetimes), which gets a new name: the reached
+/// `for<'x> &'x A: Debug` with `A = &'x str` is written `for<'x1> &'x1 &'x str: Debug`. The key
+/// drops a top-level leading `::`, so `::core::fmt::Debug` and `core::fmt::Debug` are one bound;
+/// nested paths keep theirs.
+fn side_bound(
+    bt: &Type,
+    binder: Option<&BoundLifetimes>,
+    tb: &TraitBound,
+    self_ty: &Type,
+    subst: Option<&Subst>,
+    avoid: &HashSet<String>,
+) -> SideBound {
+    use syn::visit_mut::VisitMut;
+    let (mut bt, mut tb) = (bt.clone(), tb.clone());
+    let mut resolve = crate::premise_flow::SelfAs(self_ty);
+    resolve.visit_type_mut(&mut bt);
+    resolve.visit_trait_bound_mut(&mut tb);
+    let bound: Vec<Lifetime> = binder
+        .into_iter()
+        .chain(tb.lifetimes.as_ref())
+        .flat_map(|bl| &bl.lifetimes)
+        .filter_map(|p| match p {
+            GenericParam::Lifetime(l) => Some(l.lifetime.clone()),
+            _ => None,
+        })
+        .collect();
+    tb.lifetimes = None;
+    let leading_colon = tb.path.leading_colon.take();
+    let canonical: Vec<Lifetime> = (0..bound.len())
+        .map(|k| Lifetime::new(&format!("'__decycle_b{k}"), Span::call_site()))
+        .collect();
+    let renames = |from: &[Lifetime], to: &[Lifetime]| -> HashMap<String, Lifetime> {
+        from.iter()
+            .map(ToString::to_string)
+            .zip(to.iter().cloned())
+            .collect()
+    };
+    let to_canonical = renames(&bound, &canonical);
+    let mut rename = crate::premise_flow::RenameLifetimes(&to_canonical);
+    rename.visit_type_mut(&mut bt);
+    rename.visit_trait_bound_mut(&mut tb);
     if let Some(s) = subst {
+        bt = crate::unify::substitute(&bt, s);
         for seg in tb.path.segments.iter_mut() {
             if let PathArguments::AngleBracketed(ab) = &mut seg.arguments {
                 for arg in ab.args.iter_mut() {
@@ -1260,41 +1569,100 @@ fn format_side_bound(bt: &Type, tb: &TraitBound, subst: Option<&Subst>) -> Strin
             }
         }
     }
-    // Drop a top-level leading `::` so `::core::fmt::Debug` and `core::fmt::Debug` compare
-    // equal. Nested paths keep theirs.
-    tb.path.leading_colon = None;
-    format!("{} : {}", quote!(#bt), quote!(#tb))
+    let key = if canonical.is_empty() {
+        format!("{} : {}", quote!(#bt), quote!(#tb))
+    } else {
+        format!(
+            "for < {} > {} : {}",
+            quote!(#(#canonical),*),
+            quote!(#bt),
+            quote!(#tb)
+        )
+    };
+    let mut free = crate::unify::Names::default();
+    syn::visit::Visit::visit_type(&mut free, &bt);
+    syn::visit::Visit::visit_trait_bound(&mut free, &tb);
+    let mut taken: HashSet<String> = free.lifetimes.iter().chain(avoid).cloned().collect();
+    let bound: Vec<Lifetime> = bound
+        .iter()
+        .map(|b| {
+            if !taken.contains(&b.to_string()) {
+                return b.clone();
+            }
+            let fresh = (1..)
+                .map(|n| format!("{b}{n}"))
+                .find(|c| !taken.contains(c) && !bound.iter().any(|o| o.to_string() == *c))
+                .unwrap();
+            taken.insert(fresh.clone());
+            Lifetime::new(&fresh, b.span())
+        })
+        .collect();
+    let from_canonical = renames(&canonical, &bound);
+    let mut rename = crate::premise_flow::RenameLifetimes(&from_canonical);
+    rename.visit_type_mut(&mut bt);
+    rename.visit_trait_bound_mut(&mut tb);
+    tb.path.leading_colon = leading_colon;
+    let written = if bound.is_empty() {
+        quote!(#bt: #tb)
+    } else {
+        quote!(for<#(#bound),*> #bt: #tb)
+    };
+    SideBound { key, written }
 }
 
-/// `generics`' non-cyclic ("side") predicates as `bounded : bound` strings, optionally
-/// substituted. Used for the registering impl's own facts (`subst = None`) and for what a
-/// reached impl needs (`subst = Some(..)`).
+/// The key of the side bound `bt: tb` of the impl whose self type is `self_ty`, as `side_bound`
+/// spells it.
+fn side_bound_key(bt: &Type, tb: &TraitBound, self_ty: &Type) -> String {
+    side_bound(bt, None, tb, self_ty, None, &HashSet::new()).key
+}
+
+/// `generics`' non-cyclic ("side") trait bounds, optionally substituted, with `Self` read as
+/// `self_ty`. Used for the registering impl's own facts (`subst = None`) and for what a reached
+/// impl needs (`subst = Some(..)`, with the registering impl's lifetimes in `avoid`).
 ///
 /// A relaxed bound (`T: ?Sized`) removes a requirement rather than adding one, so it is skipped
 /// on both sides. Otherwise a reached `impl<T: ?Sized>` would demand `u32 : ?Sized` from the
 /// registering impl, which never states it.
-fn side_predicate_strings(
+fn side_bounds(
     generics: &Generics,
+    self_ty: &Type,
     replacing_table: &Table,
     subst: Option<&Subst>,
-) -> Vec<String> {
+    avoid: &HashSet<String>,
+) -> Vec<SideBound> {
     let g = remove_cyclic_bounds(generics, replacing_table, false);
     let mut out = Vec::new();
-    for (ty, bounds) in g
+    for (ty, binder, bounds) in g
         .type_params()
-        .map(|tp| (parse_quote!(#{&tp.ident}), &tp.bounds))
-        .chain(crate::names::type_predicates(&g).map(|pt| (pt.bounded_ty.clone(), &pt.bounds)))
+        .map(|tp| (parse_quote!(#{&tp.ident}), None, &tp.bounds))
+        .chain(
+            crate::names::type_predicates(&g)
+                .map(|pt| (pt.bounded_ty.clone(), pt.lifetimes.as_ref(), &pt.bounds)),
+        )
     {
-        let bt = subst.map_or_else(|| ty.clone(), |s| crate::unify::substitute(&ty, s));
         for b in bounds {
             if let TypeParamBound::Trait(tb) = b {
                 if !matches!(tb.modifier, TraitBoundModifier::Maybe(_)) {
-                    out.push(format_side_bound(&bt, tb, subst));
+                    out.push(side_bound(&ty, binder, tb, self_ty, subst, avoid));
                 }
             }
         }
     }
     out
+}
+
+/// The keys of `impl_`'s own side bounds, in its own terms.
+fn own_side_keys(impl_: &ItemImpl, replacing_table: &Table) -> HashSet<String> {
+    side_bounds(
+        &impl_.generics,
+        &impl_.self_ty,
+        replacing_table,
+        None,
+        &HashSet::new(),
+    )
+    .into_iter()
+    .map(|b| b.key)
+    .collect()
 }
 
 /// Applies `subst` to each type argument in `targs`, so a reached bound's trait args follow its
@@ -1309,20 +1677,25 @@ fn apply_targs_subst(targs: &[GenericArgument], subst: &Subst) -> Vec<GenericArg
         .collect()
 }
 
-/// Cap on the distinct obligations `reachable_side_bounds_ok` visits. A regular bound system
-/// closes after about one obligation per (impl, bound) shape; the test suite peaks at 23.
-/// Reaching the cap means a growing bound whose obligations never repeat. The walk would run
-/// until its deepening `syn` types overflow the proc-macro stack (SIGSEGV), so abort instead.
+/// Cap on the distinct obligations `reachable_side_bounds` visits. A regular bound system closes
+/// after about one obligation per (impl, bound) shape; the test suite peaks at 23. Reaching the
+/// cap means a growing bound whose obligations never repeat. The walk would run until its
+/// deepening `syn` types overflow the proc-macro stack (SIGSEGV), so abort instead.
 const REACHABLE_OBLIGATIONS_CAP: usize = 1000;
 
+/// What `reachable_side_bounds` found.
+enum Reach {
+    /// Every side bound reached is among the registering impl's own.
+    Stated,
+    /// The walk closed, and the registering impl does not state these, in its own terms.
+    Missing(Vec<TokenStream>),
+    /// The walk could not be finished syntactically: no matching impl, or an impl type parameter
+    /// left unresolved.
+    Unknown,
+}
+
 /// Whether every non-cyclic bound reachable through `target_ty: target_trait`'s cyclic-bound
-/// graph is among `registering_impl`'s own bounds.
-///
-/// Walks the graph breadth-first. At each `(trait, ty)` node it finds every impl of `trait`
-/// whose self type unifies with `ty`, collects its side bounds in `registering_impl`'s terms,
-/// and follows its cyclic bounds. Several matching impls need the union of their bounds.
-/// Returns `false` as soon as something cannot be shown syntactically: an unknown trait, no
-/// matching impl, or an impl type param left unresolved.
+/// graph is among `registering_impl`'s own bounds. See `reachable_side_bounds`.
 fn reachable_side_bounds_ok(
     registering_impl: &ItemImpl,
     target_ty: &Type,
@@ -1330,10 +1703,35 @@ fn reachable_side_bounds_ok(
     target_targs: &[GenericArgument],
     replacing_table: &Table,
 ) -> bool {
-    let own_side: HashSet<String> =
-        side_predicate_strings(&registering_impl.generics, replacing_table, None)
-            .into_iter()
-            .collect();
+    matches!(
+        reachable_side_bounds(
+            registering_impl,
+            target_ty,
+            target_trait,
+            target_targs,
+            replacing_table
+        ),
+        Reach::Stated
+    )
+}
+
+/// The non-cyclic bounds reachable through `target_ty: target_trait`'s cyclic-bound graph that
+/// `registering_impl` does not state.
+///
+/// Walks the graph breadth-first. At each `(trait, ty)` node it finds every impl of `trait`
+/// whose self type unifies with `ty`, collects its side bounds in `registering_impl`'s terms,
+/// and follows its cyclic bounds. Several matching impls need the union of their bounds.
+/// `Reach::Unknown` as soon as something cannot be shown syntactically: no matching impl, or an
+/// impl type param left unresolved.
+fn reachable_side_bounds(
+    registering_impl: &ItemImpl,
+    target_ty: &Type,
+    target_trait: &Ident,
+    target_targs: &[GenericArgument],
+    replacing_table: &Table,
+) -> Reach {
+    let own_side = own_side_keys(registering_impl, replacing_table);
+    let own_lifetimes = crate::unify::Params::of(registering_impl).lifetimes;
 
     let mut visited: HashSet<(Ident, String)> = Default::default();
     let mut queue: std::collections::VecDeque<(Ident, Type, Vec<GenericArgument>)> =
@@ -1343,7 +1741,7 @@ fn reachable_side_bounds_ok(
         target_ty.clone(),
         target_targs.to_vec(),
     ));
-    let mut needed: Vec<String> = Vec::new();
+    let mut needed: Vec<SideBound> = Vec::new();
 
     while let Some((trait_ident, ty, targs)) = queue.pop_front() {
         // The key includes the trait args: obligations that differ only there are distinct.
@@ -1373,7 +1771,7 @@ fn reachable_side_bounds_ok(
             );
         }
         let Some((_, _, impls)) = replacing_table.get(&trait_ident) else {
-            return false;
+            return Reach::Unknown;
         };
         let mut matched_any = false;
         for cand in impls {
@@ -1392,13 +1790,15 @@ fn reachable_side_bounds_ok(
                 .iter()
                 .any(|v| !subst.contains_key(&v.to_string()))
             {
-                return false;
+                return Reach::Unknown;
             }
             matched_any = true;
-            needed.extend(side_predicate_strings(
+            needed.extend(side_bounds(
                 &cand.generics,
+                &cand.self_ty,
                 replacing_table,
                 Some(&subst),
+                &own_lifetimes,
             ));
             for cb in cyclic_where_bounds(cand, replacing_table) {
                 queue.push_back((
@@ -1409,10 +1809,20 @@ fn reachable_side_bounds_ok(
             }
         }
         if !matched_any {
-            return false;
+            return Reach::Unknown;
         }
     }
-    needed.iter().all(|p| own_side.contains(p))
+    let mut reported: HashSet<String> = HashSet::new();
+    let missing: Vec<TokenStream> = needed
+        .into_iter()
+        .filter(|b| !own_side.contains(&b.key) && reported.insert(b.key.clone()))
+        .map(|b| b.written)
+        .collect();
+    if missing.is_empty() {
+        Reach::Stated
+    } else {
+        Reach::Missing(missing)
+    }
 }
 
 /// The elision-normalized re-entry signature shape shared by the alias/re-entry emission
@@ -2632,8 +3042,7 @@ fn ranked_supertrait(path: &Path, trait_: &ItemTrait, replacing_table: &Table) -
 /// frame's rank. That may enter the supertrait's chain one step above its floor, where the floor
 /// looks up the supertrait's re-entry fn. Rule 2 registers a written cyclic bound `X: Base`; the
 /// supertrait is such an edge on `Self`, only implied. So it is registered here like rule 1:
-/// every non-generic method of every supertrait the ranked twin reaches, for `Self`. Rule 1's
-/// conditions apply, and the supertrait's arguments must not name the trait's own params.
+/// every non-generic method of every supertrait the ranked twin reaches, for `Self`.
 fn build_supertrait_registrations(
     trait_: &ItemTrait,
     impl_: &ItemImpl,
@@ -2641,11 +3050,48 @@ fn build_supertrait_registrations(
     decycle: &Path,
 ) -> TokenStream {
     let mut out = TokenStream::new();
+    let rt = quote!(#{name!("ranked_traits")});
+    let self_unsized = impl_self_may_be_unsized(impl_);
+    for sup in supertrait_targets(trait_, impl_, replacing_table) {
+        if !sup.ok {
+            continue;
+        }
+        let (sup_trait, _, _) = &replacing_table[&sup.trait_ident];
+        out.extend(emit_registrations(
+            decycle,
+            &rt,
+            sup_trait,
+            &quote!(Self),
+            self_unsized,
+            &sup.targs,
+            trait_fns(sup_trait)
+                .map(|tf| &tf.sig)
+                .filter(|sig| !method_is_generic(sig)),
+        ));
+    }
+    out
+}
+
+/// A ranked supertrait `impl_`'s frame may call, for `Self`, and whether it may register its
+/// re-entry fn (`ok`).
+struct SuperTarget {
+    trait_ident: Ident,
+    targs: Vec<GenericArgument>,
+    ok: bool,
+}
+
+/// Every ranked supertrait `impl_`'s frame reaches, transitively. Rule 1's conditions decide
+/// `ok`. One whose arguments name the trait's own params is left out: it cannot be named for
+/// `Self`. So is every one of an impl with a bare-param cyclic bound.
+fn supertrait_targets(
+    trait_: &ItemTrait,
+    impl_: &ItemImpl,
+    replacing_table: &Table,
+) -> Vec<SuperTarget> {
+    let mut out = Vec::new();
     if impl_has_bare_param_cyclic_bound(impl_, replacing_table) {
         return out;
     }
-    let rt = quote!(#{name!("ranked_traits")});
-    let self_unsized = impl_self_may_be_unsized(impl_);
     let mut seen: HashSet<Ident> = Default::default();
     let mut queue: Vec<&ItemTrait> = vec![trait_];
     while let Some(sub) = queue.pop() {
@@ -2672,22 +3118,15 @@ fn build_supertrait_registrations(
                     .split_whitespace()
                     .any(|t| sub_params.contains(t))
             });
-            if names_sub_param
-                || !reachable_side_bounds_ok(impl_, &impl_.self_ty, &sup, &targs, replacing_table)
-            {
+            if names_sub_param {
                 continue;
             }
-            out.extend(emit_registrations(
-                decycle,
-                &rt,
-                sup_trait,
-                &quote!(Self),
-                self_unsized,
-                &targs,
-                trait_fns(sup_trait)
-                    .map(|tf| &tf.sig)
-                    .filter(|sig| !method_is_generic(sig)),
-            ));
+            let ok = reachable_side_bounds_ok(impl_, &impl_.self_ty, &sup, &targs, replacing_table);
+            out.push(SuperTarget {
+                trait_ident: sup,
+                targs,
+                ok,
+            });
         }
     }
     out
@@ -2828,6 +3267,17 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                 .collect(),
         }
     });
+
+    // Report each call through which a run past the floor would find no re-entry fn. Without
+    // `support_infinite_cycle` the floor panics by design.
+    if args.support_infinite_cycle {
+        coverage::check(
+            &in_declaration_order(&traits, &replacing_table),
+            &replacing_table,
+            &settled,
+            args.recurse_level,
+        );
+    }
 
     let initial_rank = initial_rank(args.recurse_level);
     // What the floor's methods do; its decoy twin's are `LeafBody::Decoy` either way.
@@ -3155,6 +3605,7 @@ pub fn finalize(args: FinalizeArgs) -> TokenStream {
                     {
                         #{emit_impl_items_delegate(
                             impl_,
+                            trait_,
                             quote!(
                                 <Self as #{name!("shadowing_module")}::#{name!("ranked_traits")}::#{name!("{}Ranked", &trait_.ident)}
                                 #{impl_.trait_.as_ref().unwrap().1.segments.last().unwrap().arguments.insert(*rank_loc, initial_rank.clone())} >
@@ -3395,6 +3846,15 @@ mod tests {
                 impl Ca for A where B: Cb, A: ::core::fmt::Debug {
                     fn ca(&self, n: usize) -> usize {
                         if n == 0 { 0 } else { B.cb(n - 1) + 1 }
+                    }
+                }
+            };
+            // `B`'s frame registers `A`'s re-entry fn, so it states `A`'s side bound too (premise
+            // sharing runs before `finalize`).
+            args.contents[1] = parse_quote! {
+                impl Cb for B where A: Ca, A: ::core::fmt::Debug {
+                    fn cb(&self, n: usize) -> usize {
+                        if n == 0 { 0 } else { A.ca(n - 1) + 1 }
                     }
                 }
             };
@@ -3665,5 +4125,38 @@ mod tests {
         let ranked_ca = super::ranked_trait_name(&ca_trait.ident);
         let expected_path: Path = parse_quote!(#shadowing::#ranked_mod::#ranked_ca);
         assert_eq!(path, expected_path);
+    }
+
+    #[test]
+    fn a_side_bound_is_written_with_its_binder_apart_from_the_registering_impl() {
+        // `Group`'s `for<'x> &'x A: Debug`, reached from `impl<'x> .. for Stmt` with `A = &'x str`.
+        // Written back with the user's `'x` it would capture `Stmt`'s (`for<'x> &'x &'x str`, and
+        // E0496 where `Stmt` states it).
+        let written = |bt: syn::Type, a: syn::Type| {
+            let binder: syn::BoundLifetimes = parse_quote!(for<'x>);
+            let tb: syn::TraitBound = parse_quote!(::core::fmt::Debug);
+            let mut subst = crate::unify::Subst::new();
+            subst.insert("A".to_string(), crate::unify::Value::Type(a));
+            let avoid = ["'x".to_string()].into_iter().collect();
+            let group: syn::Type = parse_quote!(Group);
+            let b = super::side_bound(&bt, Some(&binder), &tb, &group, Some(&subst), &avoid);
+            (squish(&b.key), squish(&b.written.to_string()))
+        };
+        let (key, shown) = written(parse_quote!(&'x A), parse_quote!(&'x str));
+        assert_eq!(shown, "for<'x1>&'x1&'xstr:::core::fmt::Debug");
+        assert_eq!(
+            key,
+            "for<'__decycle_b0>&'__decycle_b0&'xstr:core::fmt::Debug"
+        );
+        // The registering impl's `'x` alone is reason enough.
+        let (_, shown) = written(parse_quote!(&'x A), parse_quote!(u8));
+        assert_eq!(shown, "for<'x1>&'x1u8:::core::fmt::Debug");
+        // A binder that clashes with nothing keeps its name.
+        let binder: syn::BoundLifetimes = parse_quote!(for<'y>);
+        let tb: syn::TraitBound = parse_quote!(Clone);
+        let bt: syn::Type = parse_quote!(&'y u8);
+        let group: syn::Type = parse_quote!(Group);
+        let b = super::side_bound(&bt, Some(&binder), &tb, &group, None, &Default::default());
+        assert_eq!(squish(&b.written.to_string()), "for<'y>&'yu8:Clone");
     }
 }

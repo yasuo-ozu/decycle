@@ -165,8 +165,9 @@ fn main() {
 
 ### Using `use` to mark traits
 
-To use a trait defined outside the module, mark its `use` item with `#[decycle]`. The trait
-itself must also carry `#[decycle]` where it is defined:
+To use a trait defined outside the module, mark its `use` item with `#[decycle]`. With the default
+engine, the trait itself must also carry `#[decycle]` where it is defined (see
+[What to annotate](#what-to-annotate)):
 
 ```rust
 # use decycle::decycle;
@@ -256,6 +257,37 @@ and it will be removed in a later release.
 > A capturing closure cannot be cast to a `fn` pointer. Pass its captures as normal arguments, or
 > use `support_infinite_cycle = false`, which accepts closures. The `wrap_types` engine accepts
 > them too.
+
+## What to annotate
+
+What you write for each part of a cycle, with each engine. The numbers point to the reasons below.
+
+| | `unroll_traits` (the default) | `wrap_types` |
+| --- | --- | --- |
+| The module | `#[decycle]` on the module (or `#[decycle(unroll_traits)]`) | `#[decycle(wrap_types)]` on the module |
+| A trait of the cycle, defined in the module | `#[decycle]` on the trait | `#[decycle]` on the trait |
+| A trait of the cycle, defined outside the module (in this crate or another) | `#[decycle]` on the trait where it is defined, and `#[decycle] use path::Tr;` in the module (1) | `#[decycle] use path::Tr;` in the module. Nothing where the trait is defined (2) |
+| A third-party trait you cannot change (`core::fmt::Display`, say) | A stand-in for it, announced in your crate, and `#[decycle] use` of the stand-in (1) | `#[decycle] use path::Tr;` in the module (2) |
+| A wrapper type from outside the module (`Box`, `Vec`, a type of another module) | Nothing (3) | Nothing. A bound on it (`Box<B>: Tr`) needs it to implement the trait (3) |
+
+Why:
+
+1. `unroll_traits` copies each trait of the cycle into ranked twins (`TrRanked<Rank>`, one per
+   level), so it needs the trait's whole definition. A trait in the module is right there. For one
+   outside, `#[decycle]` where it is defined announces it (it is
+   [`#[announce]`](https://docs.rs/announce) underneath, and needs the `announce` feature), and
+   `#[decycle] use` fetches the definition. Without it, the `use` fails with "cannot find macro
+   `Tr`". A trait you cannot change gets a stand-in: the same trait, declared in your crate with
+   `#[decycle::announce::announce(announce = ::decycle::announce, mock = path::to::Tr)]`. The
+   module's impls still implement the real trait. [announce-std](https://docs.rs/announce-std) has
+   stand-ins for std traits, such as `announce_std::fmt::Display`.
+2. `wrap_types` never copies a trait. It moves your impls onto twin types, with the signatures
+   written in your impls. So `#[decycle] use` only tells it which trait is in the cycle, and the
+   trait needs nothing where it is defined, wherever that is.
+3. A type that is not in the cycle needs nothing. `unroll_traits` peels a bound on a wrapper down
+   to the cycle types inside it (`Vec<B>: Tr` becomes `B: Tr`). `wrap_types` keeps the bound
+   as it is, so the wrapper must implement the trait for what it holds, as
+   `impl<T: Tr> Tr for Box<T>` does. decycle checks this at compile time.
 
 ## How the engines work
 

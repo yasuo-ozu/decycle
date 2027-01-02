@@ -5201,6 +5201,51 @@ mod engine_names {
         fn main() {}
     }
 
+    // The `unroll_traits` engine copies each trait of the cycle, so it needs the trait's
+    // definition: a trait outside the module must be announced where it is defined (with
+    // `#[decycle]` there), and `#[decycle] use` fetches it through the macro that announces it.
+    // This one is not announced, so there is no such macro. The `wrap_types` engine takes the
+    // same module (`tests/annotations.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "cannot find macro `Size` in this scope",
+        error_count = 1
+    )]
+    mod unroll_traits_needs_an_announced_trait {
+        pub trait Size {
+            fn size(&self) -> usize;
+        }
+
+        #[decycle::decycle]
+        mod m {
+            #[decycle]
+            use crate::Size;
+
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<A>>);
+
+            impl Size for A
+            where
+                B: Size,
+            {
+                fn size(&self) -> usize {
+                    self.0.as_ref().map_or(0, |b| b.size()) + 1
+                }
+            }
+
+            impl Size for B
+            where
+                A: Size,
+            {
+                fn size(&self) -> usize {
+                    self.0.as_ref().map_or(0, |a| a.size()) + 1
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // rustc warns where a deprecated module itself is named, as here. A path through it to an item
     // (`decycle::ranked::process_module`) does not warn.
     #[subcrate(

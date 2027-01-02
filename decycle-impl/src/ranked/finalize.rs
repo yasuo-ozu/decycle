@@ -48,8 +48,9 @@ struct TraitReplacer {
     rank_type: Type,
     /// Set by `keep_premise_calls`.
     premises: Option<Premises>,
-    /// Whether the visitor is inside a method body.
-    in_body: bool,
+    /// The qualified paths that reach the public trait where the visitor is (`Routes`), by
+    /// `route_key`. Empty outside the impl's items.
+    routes: HashSet<String>,
 }
 
 /// What `TraitReplacer` needs to tell a qualified path on a premise from one on an edge: the heads
@@ -59,6 +60,63 @@ struct Premises {
     params: HashSet<Ident>,
     /// By trait: the items a body reaches through the public trait on a member (`public_items`).
     public: HashMap<Ident, HashSet<Ident>>,
+    /// By trait: its methods.
+    methods: HashMap<Ident, HashSet<Ident>>,
+    /// Where qualified paths reach the public trait (`Routes`).
+    routes: Routes,
+}
+
+/// Which qualified paths of an impl reach the public trait, by `route_key`: the member and the
+/// trait of each qualified call of a method that names an associated type (`public_items`), on a
+/// cycle member named by its head. Not on `Self`, nor on a member whose impl of the trait has a
+/// bare-param cyclic bound (`impl<T: Tr> Tr for Wrap<T>`): the public impl of such a type needs the
+/// real `T: Tr`, which the ranked copy does not have.
+///
+/// Every qualified path on the same member and trait then goes there too, so that the types around
+/// such a call are the ones it returns: in a body, those of that body (`let r: Result<u32, <Stmt as
+/// Tr<A>>::Error> = <Stmt as Tr<A>>::run(..)`); in an associated type or a signature, those of any
+/// body (`type Error = <Stmt as Tr<A>>::Error;` for a body that returns the call's result). A
+/// qualified path on a member and trait that no qualified call names this way stays ranked, so it
+/// agrees with a method call's result (`let r: .. <Stmt as Tr<A>>::Error = s.run(..)`).
+#[derive(Default)]
+struct Routes {
+    /// By method: the keys its body routes.
+    by_body: HashMap<Ident, HashSet<String>>,
+    /// The keys any body routes.
+    any: HashSet<String>,
+}
+
+/// The key of the qualified path on `ty` to the trait `trait_ident` in `Routes`.
+fn route_key(ty: &Type, trait_ident: &Ident) -> String {
+    format!("{}|{}", quote!(#ty), trait_ident)
+}
+
+/// The trait segment and the item segment of a qualified path, with `self::` skipped:
+/// `<Stmt as self::Tr<A>>::run` gives `Tr<A>` and `run`.
+fn qself_trait_and_item<'p>(
+    qs: &QSelf,
+    path: &'p Path,
+) -> Option<(&'p PathSegment, &'p PathSegment)> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
+    let offset = if qs.position > 1 {
+        self_offset(path)
+    } else {
+        0
+    };
+    if qs.position <= offset || qs.position >= path.segments.len() {
+        return None;
+    }
+    Some((&path.segments[offset], &path.segments[qs.position]))
+}
+
+/// Whether `item` is a method of `trait_ident` (not an associated type).
+fn trait_fns_named(premises: &Premises, trait_ident: &Ident, item: &Ident) -> bool {
+    premises
+        .methods
+        .get(trait_ident)
+        .is_some_and(|m| m.contains(item))
 }
 
 /// The items of `trait_` that a body reaches through the public trait when it names them on a
@@ -137,7 +195,7 @@ impl TraitReplacer {
             table,
             rank_type,
             premises: None,
-            in_body: false,
+            routes: HashSet::new(),
         }
     }
 
@@ -147,11 +205,11 @@ impl TraitReplacer {
     /// `ranked_target`, the test that tells the bounds apart. Its ranked twin has no impl for a
     /// type outside the cycle (E0277).
     ///
-    /// In a method body, a qualified path to an associated type on a cycle member, or to a method
-    /// whose signature names one (`public_items`), is left on the original trait too:
+    /// A qualified call on a cycle member of a method whose signature names an associated type
+    /// (`public_items`) is left on the original trait too, with the paths around it (`Routes`):
     /// `<Stmt<S> as Tr<A>>::run(a, d)?` then sees `Stmt`'s own `Error`. The member must be named by
-    /// its head or be `Self`. A type parameter has only its rank-lowered bound in the impl, and a
-    /// wrapper no head names may have no public impl that the impl can prove.
+    /// its head. A type parameter has only its rank-lowered bound in the impl, and a wrapper no head
+    /// names may have no public impl that the impl can prove.
     ///
     /// A type parameter of any item inside `impl_` counts as the impl's, so a method's `T` in
     /// `<T as Tr>::run` stays ranked, as its bound `T: Tr` is.
@@ -165,34 +223,100 @@ impl TraitReplacer {
         }
         let mut params = Params(HashSet::new());
         syn::visit::Visit::visit_item_impl(&mut params, impl_);
-        self.premises = Some(Premises {
+        let mut premises = Premises {
             heads: cycle_self_heads(table),
             params: params.0,
             public: table
                 .iter()
                 .map(|(ident, (trait_, _, _))| (ident.clone(), public_items(trait_)))
                 .collect(),
-        });
+            methods: table
+                .iter()
+                .map(|(ident, (trait_, _, _))| {
+                    (
+                        ident.clone(),
+                        trait_fns(trait_).map(|f| f.sig.ident.clone()).collect(),
+                    )
+                })
+                .collect(),
+            routes: Routes::default(),
+        };
+        // The heads of the members whose impl of a trait has a bare-param cyclic bound.
+        let bare: HashSet<String> = table
+            .iter()
+            .flat_map(|(trait_ident, (_, _, impls))| {
+                impls
+                    .iter()
+                    .filter(|im| impl_has_bare_param_cyclic_bound(im, table))
+                    .filter_map(move |im| {
+                        type_head_ident(&im.self_ty).map(|h| format!("{h}|{trait_ident}"))
+                    })
+            })
+            .collect();
+        struct Calls<'a> {
+            premises: &'a Premises,
+            bare: &'a HashSet<String>,
+            found: HashSet<String>,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
+            fn visit_expr_path(&mut self, ep: &'ast ExprPath) {
+                if let Some(qs) = &ep.qself {
+                    if let Some((trait_seg, item)) = qself_trait_and_item(qs, &ep.path) {
+                        let p = self.premises;
+                        let names_assoc = p
+                            .public
+                            .get(&trait_seg.ident)
+                            .is_some_and(|items| items.contains(&item.ident))
+                            && trait_fns_named(p, &trait_seg.ident, &item.ident);
+                        let member = ranked_target(&qs.ty, &p.heads, &p.params)
+                            == Some(Target::Member)
+                            && !type_head_ident(&qs.ty).is_some_and(|h| {
+                                self.bare.contains(&format!("{h}|{}", trait_seg.ident))
+                            });
+                        if names_assoc && member {
+                            self.found.insert(route_key(&qs.ty, &trait_seg.ident));
+                        }
+                    }
+                }
+                syn::visit::visit_expr_path(self, ep);
+            }
+        }
+        let mut routes = Routes::default();
+        for item in &impl_.items {
+            if let ImplItem::Fn(f) = item {
+                let mut calls = Calls {
+                    premises: &premises,
+                    bare: &bare,
+                    found: HashSet::new(),
+                };
+                syn::visit::Visit::visit_block(&mut calls, &f.block);
+                routes.any.extend(calls.found.iter().cloned());
+                routes.by_body.insert(f.sig.ident.clone(), calls.found);
+            }
+        }
+        premises.routes = routes;
+        self.premises = Some(premises);
         self
     }
 
-    /// Whether the qualified path `<ty as trait_ident<..>>::item`, in a method body, reaches the
-    /// public trait (see `keep_premise_calls`).
+    /// Whether the qualified path `<ty as trait_ident<..>>::item`, where the visitor is, reaches
+    /// the public trait (see `keep_premise_calls` and `Routes`).
     fn reaches_public(&self, ty: &Type, trait_ident: &Ident, item: Option<&PathSegment>) -> bool {
-        let Some(premises) = self.premises.as_ref().filter(|_| self.in_body) else {
-            return false;
-        };
-        let Some(item) = item else {
+        let (Some(premises), Some(item)) = (self.premises.as_ref(), item) else {
             return false;
         };
         premises
             .public
             .get(trait_ident)
             .is_some_and(|items| items.contains(&item.ident))
-            && matches!(
-                ranked_target(ty, &premises.heads, &premises.params),
-                Some(Target::Member | Target::SelfType)
-            )
+            && self.routes.contains(&route_key(ty, trait_ident))
+    }
+
+    /// Visit `node` with the routes `keys` (see `Routes`).
+    fn with_routes(&mut self, keys: Option<HashSet<String>>, visit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.routes, keys.unwrap_or_default());
+        visit(self);
+        self.routes = outer;
     }
 
     /// Whether `ty`, the self type of a qualified path, is a premise target (see
@@ -357,17 +481,28 @@ impl syn::visit_mut::VisitMut for TraitReplacer {
         }
     }
 
-    /// Visits the body with `in_body` set, and the rest of the method without it. A signature must
-    /// match the ranked trait's, so it stays ranked.
+    /// Visits the body with the routes of that body, and the signature with those of any body: a
+    /// signature that names a routed associated type must agree with the impl's definition of it.
     fn visit_impl_item_fn_mut(&mut self, f: &mut ImplItemFn) {
         for attr in &mut f.attrs {
             self.visit_attribute_mut(attr);
         }
         self.visit_visibility_mut(&mut f.vis);
-        self.visit_signature_mut(&mut f.sig);
-        let outer = std::mem::replace(&mut self.in_body, true);
-        self.visit_block_mut(&mut f.block);
-        self.in_body = outer;
+        let routes = self.premises.as_ref().map(|p| &p.routes);
+        let (any, body) = (
+            routes.map(|r| r.any.clone()),
+            routes.and_then(|r| r.by_body.get(&f.sig.ident).cloned()),
+        );
+        self.with_routes(any, |this| this.visit_signature_mut(&mut f.sig));
+        self.with_routes(body, |this| this.visit_block_mut(&mut f.block));
+    }
+
+    /// An associated type's definition sees the routes of any body (see `Routes`).
+    fn visit_impl_item_type_mut(&mut self, t: &mut ImplItemType) {
+        let any = self.premises.as_ref().map(|p| p.routes.any.clone());
+        self.with_routes(any, |this| {
+            syn::visit_mut::visit_impl_item_type_mut(this, t)
+        });
     }
 
     /// Leaves an input-position `impl Trait` untouched. It becomes a method generic that

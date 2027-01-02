@@ -24,6 +24,23 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   add the premise the error names, or set `support_infinite_cycle = false` if its calls stay above
   the floor (`tests/module_path_opt_out.rs` does this for `past_the_floor`).
 
+- **Ranked: a qualified call of another member's method that names an associated type goes to the
+  public trait** (see **Fixed**). Its result is the member's own type then, no longer the ranked
+  twin's opaque one. So:
+  - a conversion that rustc inferred from the trait's bound on the opaque type may need its target
+    named: `<Stmt<S> as Tr<A>>::run(a, d).map_err(Into::into)?` becomes `.map_err(String::from)?`
+    (`E0283`: the member's own `String` has many `Into` targets). The structural engine has always
+    worked this way;
+  - in a body that makes such a call, a qualified path on the same member and trait names the public
+    trait's type. If the body also annotates a method call's result with it
+    (`let r: Result<u32, <Stmt as Tr<A>>::Error> = s.run(a, d)`, where `s.run` stays ranked), the
+    two differ (`E0308`). Annotate the qualified call instead, or call the method by its qualified
+    path;
+  - in an impl whose bodies make such a call, the associated types and signatures name the public
+    trait's type too. A body of the same impl that returns a method call's result as `Self::Error`
+    (`s.run(a, d)` with `type Error = <Stmt as Tr<A>>::Error`) then fails with `E0308`. Call the
+    method by its qualified path there.
+
 ### Fixed
 
 - **Ranked: a `for<..>` premise reaches the impls of a cycle that name their parameters
@@ -186,17 +203,20 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   `Stmt`'s. The body's `<Stmt<S> as Tr<A>>::run(a, d - 1)?` failed with `E0277` ("`?` couldn't
   convert the error"). The call went to the ranked twin, where `Stmt`'s `Error` is opaque: rustc
   knows only the trait's bound on it. Calling through the trait's path
-  (`<Stmt<S> as crate::Tr<A>>::run`) was the workaround. Now, in a body, a qualified path on a
-  member or `Self` goes to the public trait when it names an associated type
-  (`<Stmt<S> as Tr<A>>::Error`) or a method whose signature names one, also across traits. There
-  the type is the member's own. Such a call enters the cycle again from the top, so it never
-  reaches the floor. Any other call still goes down the rank chain. As on the structural engine, a
-  conversion that rustc inferred from the trait's bound on the opaque type (`.map_err(Into::into)?`)
-  may now need its target named (`.map_err(String::from)?`), since the member's own `String` has
-  many `Into` targets (`E0283`). A method call
-  (`Stmt(..).run(a, d)`) and a call through the type (`Stmt::<S>::run(a, d)`) also still go to the
-  ranked twin: decycle cannot tell from the syntax which trait they call. Write the qualified path
-  there.
+  (`<Stmt<S> as crate::Tr<A>>::run`) was the workaround. Now a qualified call on a member, of a
+  method whose signature names an associated type, goes to the public trait, also across traits.
+  There the type is the member's own. Such a call enters the cycle again from the top, so it never
+  reaches the floor. The qualified paths around it on the same member and trait go there too, so
+  that they name the type it returns: in its body
+  (`let r: Result<Stmt<S>, <Stmt<S> as Tr<A>>::Error> = <Stmt<S> as Tr<A>>::run(..)`), and in the
+  impl's associated types and signatures (`type Error = <Stmt as Tr<A>>::Error;` for a body that
+  returns the call's result). Everything else stays on the ranked twin, as before: a call that names
+  no associated type, a qualified path on a member that no such call names, and a call on `Self` or
+  on a member whose impl bounds a bare parameter (`impl<T: Tr<A>> Tr<A> for Wrap<T>`), whose public
+  impl the ranked copy cannot prove. A method call (`Stmt(..).run(a, d)`) and a call through the
+  type (`Stmt::<S>::run(a, d)`) also stay on the ranked twin: decycle cannot tell from the syntax
+  which trait they call. Write the qualified path there, or the trait's path for a call on `Self`
+  (`<Self as crate::Tr<A>>::run`). See **Changed** for what this changes.
 - **A bound on a cycle member's associated type is a decycle error, on both engines.** Take
   `trait Tr<A> { type Error; .. }` and
   `impl<A, S> Tr<A> for Expr<S> where Stmt<S>: Tr<A>, <Stmt<S> as Tr<A>>::Error: Into<String>`, on

@@ -162,8 +162,10 @@ fn a_member_associated_type_named_in_the_body_is_the_members_own() {
     fresh(|| assert!(<named_type_ranked_l1::Stmt<()> as Tr<char>>::run(&'x', 41).is_ok()));
 }
 
-// A call on `Self` by a qualified path: through the rank-lowered `Self` bound its error was opaque
-// too.
+// A call on `Self` by a qualified path stays on the ranked twin, through the rank-lowered `Self`
+// bound, where its error is opaque: decycle does not send a call on `Self` to the public trait,
+// since the ranked copy of a wrapper's impl (`impl<A, T: Tr<A>> Tr<A> for Wrap<T>`) cannot prove it
+// there. Named by the trait's path, the call reaches the public trait, and its error is its own.
 macro_rules! self_call {
     ($name:ident [$($args:tt)*]) => {
         #[decycle($($args)*)]
@@ -186,7 +188,7 @@ macro_rules! self_call {
                         <Leaf as crate::Tr<A>>::run(a, 0)?;
                         return Ok(Expr(PhantomData));
                     }
-                    <Self as Tr<A>>::run(a, depth - 1)?;
+                    <Self as crate::Tr<A>>::run(a, depth - 1)?;
                     Ok(Expr(PhantomData))
                 }
             }
@@ -328,4 +330,202 @@ fn a_method_naming_an_associated_type_reaches_the_public_trait() {
 fn a_method_naming_no_associated_type_stays_ranked() {
     use fixed_depth::Walk;
     fixed_depth::A.size(40);
+}
+
+// ---- the types around a routed call, and calls that stay ranked ------------------------------
+
+/// A trait whose methods take `self`, with an error of each impl's own.
+#[decycle]
+pub trait Run<A> {
+    type Error;
+    fn run(&self, a: &A, d: u32) -> Result<u32, Self::Error>;
+}
+
+// `Expr` forwards `Stmt`'s error as its own (`type Error = <Stmt as Run<A>>::Error`) and returns the
+// qualified call's result unchanged. The call goes to the public trait, and so does the definition,
+// so they agree. With the definition left ranked, the types differed (`E0308`).
+macro_rules! forwarded_error {
+    ($name:ident [$($args:tt)*]) => {
+        #[decycle($($args)*)]
+        pub mod $name {
+            #[decycle]
+            use super::Run;
+            pub struct Expr;
+            pub struct Stmt;
+            impl<A> Run<A> for Expr
+            where
+                Stmt: Run<A>,
+            {
+                type Error = <Stmt as Run<A>>::Error;
+                fn run(&self, a: &A, d: u32) -> Result<u32, Self::Error> {
+                    <Stmt as Run<A>>::run(&Stmt, a, d)
+                }
+            }
+            impl<A> Run<A> for Stmt
+            where
+                Expr: Run<A>,
+            {
+                type Error = String;
+                fn run(&self, a: &A, d: u32) -> Result<u32, String> {
+                    if d == 0 {
+                        return Err(String::from("bottom"));
+                    }
+                    Ok(1 + <Expr as Run<A>>::run(&Expr, a, d - 1).map_err(|_| String::new())?)
+                }
+            }
+        }
+    };
+}
+forwarded_error!(forwarded_error_ranked[]);
+forwarded_error!(forwarded_error_ranked_l1[recurse_level = 1]);
+forwarded_error!(forwarded_error_ranked_l2[recurse_level = 2]);
+forwarded_error!(forwarded_error_fixed[support_infinite_cycle = false]);
+
+#[test]
+fn a_forwarded_error_is_the_routed_calls() {
+    fresh(|| {
+        assert!(<forwarded_error_ranked::Expr as Run<u8>>::run(
+            &forwarded_error_ranked::Expr,
+            &1,
+            40
+        )
+        .is_err())
+    });
+    fresh(|| {
+        assert!(<forwarded_error_ranked_l1::Expr as Run<u8>>::run(
+            &forwarded_error_ranked_l1::Expr,
+            &1,
+            40
+        )
+        .is_err())
+    });
+    fresh(|| {
+        assert!(<forwarded_error_ranked_l2::Expr as Run<u8>>::run(
+            &forwarded_error_ranked_l2::Expr,
+            &1,
+            40
+        )
+        .is_err())
+    });
+    assert!(
+        <forwarded_error_fixed::Expr as Run<u8>>::run(&forwarded_error_fixed::Expr, &1, 3).is_err()
+    );
+}
+
+// A body annotates a method call's result with the other member's error. The method call stays
+// ranked, and no qualified call in the body routes `Stmt`, so the annotation stays ranked too.
+// Sent to the public trait, it differed from the call's type (`E0308`).
+macro_rules! annotated_method_call {
+    ($name:ident [$($args:tt)*]) => {
+        #[decycle($($args)*)]
+        pub mod $name {
+            #[decycle]
+            use super::Run;
+            pub struct Expr(pub Option<Box<Stmt>>);
+            pub struct Stmt(pub Option<Box<Expr>>);
+            impl<A> Run<A> for Expr
+            where
+                Stmt: Run<A>,
+            {
+                type Error = ();
+                fn run(&self, a: &A, d: u32) -> Result<u32, ()> {
+                    match &self.0 {
+                        None => Ok(0),
+                        Some(s) => {
+                            let r: Result<u32, <Stmt as Run<A>>::Error> = s.run(a, d + 1);
+                            r.map(|n| n + 1).map_err(|_| ())
+                        }
+                    }
+                }
+            }
+            impl<A> Run<A> for Stmt
+            where
+                Expr: Run<A>,
+            {
+                type Error = u8;
+                fn run(&self, a: &A, d: u32) -> Result<u32, u8> {
+                    match &self.0 {
+                        None => Ok(0),
+                        Some(e) => e.run(a, d + 1).map(|n| n + 1).map_err(|_| 0u8),
+                    }
+                }
+            }
+        }
+    };
+}
+annotated_method_call!(annotated_ranked[]);
+annotated_method_call!(annotated_ranked_l1[recurse_level = 1]);
+
+#[test]
+fn an_annotated_method_call_stays_ranked() {
+    macro_rules! deep {
+        ($m:ident) => {
+            fresh(|| {
+                use $m::*;
+                let mut e = Expr(None);
+                for _ in 0..30 {
+                    e = Expr(Some(Box::new(Stmt(Some(Box::new(e))))));
+                }
+                assert_eq!(<Expr as Run<u8>>::run(&e, &1, 0), Ok(60));
+            });
+        };
+    }
+    deep!(annotated_ranked);
+    deep!(annotated_ranked_l1);
+}
+
+// `<Self as Run<A>>::run` inside a wrapper's impl, which bounds a bare parameter. The call stays on
+// the ranked twin, through the rank-lowered `Self` bound. On the public trait it needed the real
+// `T: Run<A>`, which the ranked copy does not have (`E0277`).
+macro_rules! self_in_wrapper {
+    ($name:ident [$($args:tt)*]) => {
+        #[decycle($($args)*)]
+        pub mod $name {
+            #[decycle]
+            use super::Run;
+            pub struct Wrap<T>(pub T);
+            impl<A, T: Run<A>> Run<A> for Wrap<T> {
+                type Error = ();
+                fn run(&self, a: &A, d: u32) -> Result<u32, ()> {
+                    if d % 2 == 1 {
+                        return <Self as Run<A>>::run(self, a, d - 1).map_err(|_| ());
+                    }
+                    Ok(1 + self.0.run(a, d).map_err(|_| ())?)
+                }
+            }
+            pub struct Node(pub Option<Box<Wrap<Node>>>);
+            impl<A> Run<A> for Node
+            where
+                Wrap<Node>: Run<A>,
+            {
+                type Error = ();
+                fn run(&self, a: &A, d: u32) -> Result<u32, ()> {
+                    match &self.0 {
+                        Some(w) => w.run(a, d + 1).map_err(|_| ()),
+                        None => Ok(0),
+                    }
+                }
+            }
+        }
+    };
+}
+self_in_wrapper!(self_in_wrapper_ranked[]);
+self_in_wrapper!(self_in_wrapper_ranked_l1[recurse_level = 1]);
+
+#[test]
+fn a_call_on_self_in_a_wrapper_stays_ranked() {
+    macro_rules! deep {
+        ($m:ident) => {
+            fresh(|| {
+                use $m::*;
+                let mut x = Node(None);
+                for _ in 0..40 {
+                    x = Node(Some(Box::new(Wrap(x))));
+                }
+                assert_eq!(<Node as Run<u8>>::run(&x, &0, 0), Ok(40));
+            });
+        };
+    }
+    deep!(self_in_wrapper_ranked);
+    deep!(self_in_wrapper_ranked_l1);
 }

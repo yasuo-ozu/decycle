@@ -202,7 +202,7 @@ mod cycle {
 | Non-`#[decycle]` **supertrait** on the trait | **✓** | ✗ |
 | `#[decycle]` **supertrait** (another trait of the module, `trait Eval: Base`) | **✓** | only when the supertrait is cyclic on the same types |
 | Third-party trait *in* the cycle | only when `#[decycle]`-annotated at its definition | **✓**  |
-| Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | through a qualified path (`<Stmt as Tr>::run(..)`, `<Stmt as Tr>::Error`); a method call or a call through the type (`Stmt::run(..)`) sees an opaque projection | **✓** |
+| Another member's **associated type** in a body (`<Stmt as Tr>::Error` is `Stmt`'s own) | through a qualified call (`<Stmt as Tr>::run(..)`) and the qualified paths around it; a method call, a call through the type (`Stmt::run(..)`) or on `Self` sees an opaque projection | **✓** |
 
 > **Note on closures (ranked engine, unbounded mode only).** With `support_infinite_cycle = true`
 > (the default), a cyclic method whose generic argument is a closure or an `async` block panics on
@@ -431,23 +431,32 @@ bound fails with `E0283` ("type annotations needed", on `…BaseRanked…<_>`). 
 **Calls on a type outside the cycle.** Only the cycle members implement the ranked twin. A qualified
 call names its type, so `<Leaf as Eval>::eval(&leaf)`, with the premise `Leaf: Eval`, goes to the
 public trait, as the premise does. A member, bare or `self::` (`<self::B as Eval>`), stays on the
-ranked twin. A call that names no type (`Eval::eval(&leaf)`) and a method call (`leaf.eval()`) go to
-the ranked twin, and fail with `E0277` and `E0599`. Name the type, or the trait by its path
-(`crate::m::Eval::eval(&leaf)`).
+ranked twin, except as the next paragraph says. A call that names no type (`Eval::eval(&leaf)`) and
+a method call (`leaf.eval()`) go to the ranked twin, and fail with `E0277` and `E0599`. Name the
+type, or the trait by its path (`crate::m::Eval::eval(&leaf)`).
 
 **Associated types of other members.** Through the ranked twin, another member's associated type is
-opaque in a body: at a generic rank, rustc knows only the trait's bounds on it. So in a body, a
-qualified path on a member or `Self` goes to the public trait when it names an associated type
-(`<Stmt<S> as Tr<A>>::Error`) or a method whose signature names one
-(`fn run(a: &A) -> Result<Self, Self::Error>`). There the type is the member's own, so
-`<Stmt<S> as Tr<A>>::run(a)?` can convert `Stmt`'s error. As on the structural engine, a conversion
-that rustc would infer from the trait's bound on the opaque type (`.map_err(Into::into)?`) may then
-need its target named (`.map_err(String::from)?`). Such a call enters the cycle again from the top,
-so it never reaches the floor. A method call (`stmt.run(..)`) and a call through the type
-(`Stmt::<S>::run(a)`) still go to the ranked twin: decycle cannot tell from the syntax which trait
-they call, and an inherent method of the same name would come first. Write the qualified path there.
-A binding on the bound (`Stmt<S>: Tr<A, Error = String>`) works too, but on a two-member cycle with
-a binding on both bounds, a method call overflows (`E0275`) on stable.
+opaque in a body: at a generic rank, rustc knows only the trait's bounds on it. So a qualified call
+on a member of a method whose signature names an associated type (`<Stmt<S> as Tr<A>>::run(a)` with
+`fn run(a: &A) -> Result<Self, Self::Error>`) goes to the public trait. There the type is the
+member's own, so `<Stmt<S> as Tr<A>>::run(a)?` can convert `Stmt`'s error. Such a call enters the
+cycle again from the top, so it never reaches the floor. The qualified paths on the same member and
+trait go there too, so that they name the type the call returns: those in the same body
+(`let r: Result<Stmt<S>, <Stmt<S> as Tr<A>>::Error> = <Stmt<S> as Tr<A>>::run(a)`), and those in the
+impl's associated types and signatures (`type Error = <Stmt<S> as Tr<A>>::Error;`). Everything else
+stays on the ranked twin: a call that names no associated type; a qualified path on a member that no
+such call names, so that it agrees with a method call's result
+(`let r: .. <Stmt<S> as Tr<A>>::Error = stmt.run(a)`); a call on `Self`, and on a member whose impl
+bounds a bare parameter (`impl<A, T: Tr<A>> Tr<A> for Wrap<T>`), since the ranked copy cannot prove
+their public impl (for `Self`, name the trait by its path: `<Self as crate::m::Tr<A>>::run(a)`). A
+method call (`stmt.run(..)`) and a call through the type (`Stmt::<S>::run(a)`) stay on the ranked
+twin too: decycle cannot tell from the syntax which trait they call, and an inherent method of the
+same name would come first. So do not mix the two on one member in a body whose types must agree
+(`CHANGELOG.md` lists the shapes). As on the structural engine, a conversion that rustc would infer
+from the trait's bound on the opaque type (`.map_err(Into::into)?`) may need its target named
+(`.map_err(String::from)?`) after a call that goes to the public trait. A binding on the bound
+(`Stmt<S>: Tr<A, Error = String>`) works too, but on a two-member cycle with a binding on both
+bounds, a method call overflows (`E0275`) on stable.
 
 **Bounds on wrapper types.** A bound on a wrapper, such as `(B, crate::other::Leaf): Loop`, becomes
 a bound on the bare cycle members inside it (`B: Loop`). The other parts get no bound, so a body

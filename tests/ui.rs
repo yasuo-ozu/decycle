@@ -5694,4 +5694,156 @@ mod pass {
             assert_eq!(m::B.eval(7u32, 2), 8);
         }
     }
+
+    // A bound on the associated type of another impl of a member than the one on the cycle: only
+    // `Stmt`'s impl of `Tr<u8>` leads back to `Expr`, and `<Stmt as Tr<u16>>::Error` is its impl of
+    // `Tr<u16>`'s, which has no bounds. rustc normalizes it through that impl, so it is left as
+    // written, on both engines' check (run on the structural engine here). The same for another
+    // instantiation of the member (`Stmt<u16>`), and for this impl's own self type at other trait
+    // arguments (`<Expr as Tr<u16>>::Error` in `impl Tr<u8> for Expr`). The check used to read the
+    // impls of one self type and trait as one, and rejected all three.
+    mod member_projection_other_impl {
+        pub trait Tr<A> {
+            type Error;
+            fn run(&self, a: &A, d: u32) -> u32;
+        }
+
+        #[decycle::decycle(structural)]
+        pub mod other_args {
+            #[decycle]
+            use super::Tr;
+            pub struct Expr;
+            pub struct Stmt;
+            impl Tr<u8> for Expr
+            where
+                Stmt: Tr<u8>,
+                <Stmt as Tr<u16>>::Error: ::core::fmt::Debug,
+            {
+                type Error = ();
+                fn run(&self, a: &u8, d: u32) -> u32 {
+                    if d == 0 {
+                        0
+                    } else {
+                        1 + <Stmt as Tr<u8>>::run(&Stmt, a, d - 1)
+                    }
+                }
+            }
+            impl Tr<u8> for Stmt
+            where
+                Expr: Tr<u8>,
+            {
+                type Error = ();
+                fn run(&self, a: &u8, d: u32) -> u32 {
+                    if d == 0 {
+                        0
+                    } else {
+                        1 + <Expr as Tr<u8>>::run(&Expr, a, d - 1)
+                    }
+                }
+            }
+            impl Tr<u16> for Stmt {
+                type Error = String;
+                fn run(&self, _: &u16, _: u32) -> u32 {
+                    7
+                }
+            }
+        }
+
+        #[decycle::decycle(structural)]
+        pub mod other_self {
+            #[decycle]
+            use super::Tr;
+            pub struct Expr;
+            pub struct Stmt<T>(pub T);
+            impl Tr<u8> for Expr
+            where
+                Stmt<u8>: Tr<u8>,
+                <Stmt<u16> as Tr<u8>>::Error: ::core::fmt::Debug,
+            {
+                type Error = ();
+                fn run(&self, a: &u8, d: u32) -> u32 {
+                    if d == 0 {
+                        0
+                    } else {
+                        1 + <Stmt<u8> as Tr<u8>>::run(&Stmt(0), a, d - 1)
+                    }
+                }
+            }
+            impl Tr<u8> for Stmt<u8>
+            where
+                Expr: Tr<u8>,
+            {
+                type Error = ();
+                fn run(&self, a: &u8, d: u32) -> u32 {
+                    if d == 0 {
+                        0
+                    } else {
+                        1 + <Expr as Tr<u8>>::run(&Expr, a, d - 1)
+                    }
+                }
+            }
+            impl Tr<u8> for Stmt<u16> {
+                type Error = String;
+                fn run(&self, _: &u8, _: u32) -> u32 {
+                    7
+                }
+            }
+        }
+
+        #[decycle::decycle(structural)]
+        pub mod self_other_args {
+            #[decycle]
+            use super::Tr;
+            pub struct Expr;
+            pub struct Stmt;
+            impl Tr<u8> for Expr
+            where
+                Stmt: Tr<u8>,
+                <Expr as Tr<u16>>::Error: ::core::fmt::Debug,
+            {
+                type Error = ();
+                fn run(&self, a: &u8, d: u32) -> u32 {
+                    if d == 0 {
+                        0
+                    } else {
+                        1 + <Stmt as Tr<u8>>::run(&Stmt, a, d - 1)
+                    }
+                }
+            }
+            impl Tr<u8> for Stmt
+            where
+                Expr: Tr<u8>,
+            {
+                type Error = ();
+                fn run(&self, a: &u8, d: u32) -> u32 {
+                    if d == 0 {
+                        0
+                    } else {
+                        1 + <Expr as Tr<u8>>::run(&Expr, a, d - 1)
+                    }
+                }
+            }
+            impl Tr<u16> for Expr {
+                type Error = String;
+                fn run(&self, _: &u16, _: u32) -> u32 {
+                    7
+                }
+            }
+        }
+
+        #[test]
+        fn runs() {
+            assert_eq!(
+                <other_args::Expr as Tr<u8>>::run(&other_args::Expr, &1, 30),
+                30
+            );
+            assert_eq!(
+                <other_self::Expr as Tr<u8>>::run(&other_self::Expr, &1, 30),
+                30
+            );
+            let e = self_other_args::Expr;
+            assert_eq!(<self_other_args::Expr as Tr<u8>>::run(&e, &1, 30), 30);
+            assert_eq!(<self_other_args::Expr as Tr<u16>>::run(&e, &1, 30), 7);
+        }
+    }
 }

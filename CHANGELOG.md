@@ -234,7 +234,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   This holds for the trait named by its path (`<Stmt<S> as crate::Tr<A>>::Error`), for the
   projection in a bound's argument (`String: From<<Stmt<S> as Tr<A>>::Error>`), and for a bound on
   the impl's own associated type (`Self::Error: Into<String>`), which fails without decycle too.
-  After the errors, the module is emitted without its cyclic bounds, so no `E0275` follows them.
+  A projection is read against each impl of the module whose header may be its (the header and
+  `<M as Tr<..>>` match, one as an instance of the other), so a bound on `<Stmt as Tr<u16>>::Error`
+  beside an `impl Tr<u16> for Stmt` that does not lead back is left as written, though
+  `impl Tr<u8> for Stmt` does. After the errors, the module is emitted without its cyclic bounds,
+  so no `E0275` follows them.
 - **A type passed as a `macro_rules!` fragment is read as the same tokens written out.** A `$t:ty`
   fragment reaches the module as an invisible group around the type, and the engines read the group
   as a type with no head. On the ranked engine, with `$t` = `Pair<Item, Sep>` and

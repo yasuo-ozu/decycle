@@ -697,7 +697,8 @@ related bounds into one flat set, which removes the loop at the type level.
 
   A bound on the impl's own associated type (`Self::Error: Into<String>`) is an error too. A bound
   on a projection of a type parameter (`T::Out: Clone`), or of a type whose impl does not lead back,
-  is left as written.
+  is left as written. The projection is read against each impl of the module that may be its
+  (`<Stmt as Tr<u16>>::Error` against `impl Tr<u16> for Stmt`, not against `impl Tr<u8> for Stmt`).
 - **Trait** (outside a module):
   - `#[decycle::decycle(decycle = path)]` announces the trait with
     [`#[announce]`](https://docs.rs/announce)

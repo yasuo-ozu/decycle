@@ -24,9 +24,13 @@
 //! that names one of these in its type, or in a type argument of one of its bounds:
 //!
 //! 1. `<M as Tr<..>>::X`, where `M` is `Self` or a type the module implements a routed trait for,
-//!    named bare, `Tr` is a routed trait by its last segment (so `crate::Tr` counts too), and `M`'s
-//!    impl of `Tr` reaches this impl along the routed bounds, or is this impl. A bound on a wrapper
-//!    that the module implements reaches only what that impl demands of its parts;
+//!    named bare, `Tr` is a routed trait by its last segment (so `crate::Tr` counts too), and an
+//!    impl of the module that may be `M`'s impl of `Tr<..>` (its header and `<M as Tr<..>>` match,
+//!    one as an instance of the other) reaches this impl along the routed bounds, or is this impl.
+//!    An impl reaches the impls whose headers match its bounds that way; a bound on a wrapper that
+//!    the module implements reaches only what that impl demands of its parts. So
+//!    `<Stmt as Tr<u16>>::Error` beside `impl Tr<u16> for Stmt`, which has no bounds, is left as
+//!    written, though `impl Tr<u8> for Stmt` leads back;
 //! 2. `Self::X`, where this impl defines `type X`.
 //!
 //! An associated-type binding (`Stmt<S>: Tr<A, Error = ..>`) is not read: that is one way to write
@@ -61,8 +65,12 @@ pub(crate) struct Check {
     participants: HashSet<Ident>,
 }
 
-/// A node of the graph: the head of an impl's self type, and its trait.
-type Node = (String, String);
+/// A node of the graph: an impl, by its position among the impls the check reads, with the head of
+/// its self type and its trait for the error.
+type Node = usize;
+
+/// The head of an impl's self type, and its trait.
+type Names = (String, String);
 
 /// Find every bound of `module` that this module rejects. It reads the module as written, markers
 /// included, so both engines call it before they take the markers.
@@ -76,7 +84,7 @@ pub(crate) fn check(module: &ItemMod, decycle: &Path) -> Check {
         };
     };
     let participants = analysis::participants(items, &routed);
-    let impls: Vec<(usize, &ItemImpl, Node)> = items
+    let impls: Vec<(usize, &ItemImpl, Names)> = items
         .iter()
         .enumerate()
         .filter_map(|(k, item)| match item {
@@ -95,7 +103,7 @@ pub(crate) fn check(module: &ItemMod, decycle: &Path) -> Check {
     let graph = Graph::of(&impls, &module_impls, &routed, &participants);
     let mut rejected = Vec::new();
     let mut at = HashSet::new();
-    for (k, im, node) in &impls {
+    for (node, (k, im, _)) in impls.iter().enumerate() {
         let cx = Cx {
             im,
             node,
@@ -213,8 +221,8 @@ impl Check {
     }
 }
 
-/// The node of `im`: its self type's head and its routed trait, both by bare name.
-fn node_of(im: &ItemImpl, routed: &HashSet<Ident>) -> Option<Node> {
+/// The names of `im`'s node: its self type's head and its routed trait, both by bare name.
+fn node_of(im: &ItemImpl, routed: &HashSet<Ident>) -> Option<Names> {
     let trait_ = im
         .trait_
         .as_ref()
@@ -236,23 +244,22 @@ fn is_param(ty: &Type, params: &HashSet<Ident>) -> bool {
 
 /// The impls of routed traits, and which reach which along their routed bounds.
 struct Graph {
-    nodes: HashSet<Node>,
     edges: HashMap<Node, Vec<Node>>,
 }
 
 impl Graph {
-    /// The edges go from each impl to the impls its routed bounds name, read as the structural
-    /// engine reads them: a bound on a member reaches every member its type names, and a bound on
-    /// a wrapper the module implements reaches what that impl demands of its parts.
+    /// The edges go from each impl to the impls its routed bounds may select, read as the
+    /// structural engine reads them: a bound on a member reaches each member its type names, and a
+    /// bound on a wrapper the module implements reaches what that impl demands of its parts. A
+    /// bound on a member selects the impls whose header matches it (`may_select`).
     fn of(
-        impls: &[(usize, &ItemImpl, Node)],
+        impls: &[(usize, &ItemImpl, Names)],
         module_impls: &[&ItemImpl],
         routed: &HashSet<Ident>,
         participants: &HashSet<Ident>,
     ) -> Self {
-        let nodes: HashSet<Node> = impls.iter().map(|(_, _, n)| n.clone()).collect();
         let mut edges: HashMap<Node, Vec<Node>> = HashMap::new();
-        for (_, im, from) in impls {
+        for (from, (_, im, _)) in impls.iter().enumerate() {
             let cx = Reach {
                 im,
                 module_impls,
@@ -260,35 +267,43 @@ impl Graph {
                 participants,
                 params: type_param_idents(&im.generics),
             };
-            let mut to = Vec::new();
+            let mut reached = Vec::new();
             for pt in crate::names::type_predicates(&im.generics) {
                 let mut pt = pt.clone();
                 pt.bounded_ty = crate::structural::subst_self(&pt.bounded_ty, &im.self_ty);
-                cx.reach(&pt, 0, &mut to);
+                cx.reach(&pt, 0, &mut reached);
             }
-            to.retain(|n| nodes.contains(n));
-            edges.entry(from.clone()).or_default().extend(to);
+            let to = edges.entry(from).or_default();
+            for (member, trait_path) in &reached {
+                to.extend(
+                    impls
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, j, _))| may_select(j, member, trait_path, im))
+                        .map(|(n, _)| n),
+                );
+            }
         }
-        Graph { nodes, edges }
+        Graph { edges }
     }
 
     /// A shortest path from `from` to `to`, both included, if `to` is reachable.
-    fn path(&self, from: &Node, to: &Node) -> Option<Vec<Node>> {
-        let mut parent: HashMap<&Node, &Node> = HashMap::new();
+    fn path(&self, from: Node, to: Node) -> Option<Vec<Node>> {
+        let mut parent: HashMap<Node, Node> = HashMap::new();
         let mut queue = VecDeque::from([from]);
         let mut seen = HashSet::from([from]);
         while let Some(n) = queue.pop_front() {
             if n == to {
-                let mut out = vec![n.clone()];
+                let mut out = vec![n];
                 let mut at = n;
-                while let Some(p) = parent.get(at) {
-                    out.push((*p).clone());
-                    at = p;
+                while let Some(p) = parent.get(&at) {
+                    out.push(*p);
+                    at = *p;
                 }
                 out.reverse();
                 return Some(out);
             }
-            for next in self.edges.get(n).into_iter().flatten() {
+            for &next in self.edges.get(&n).into_iter().flatten() {
                 if seen.insert(next) {
                     parent.insert(next, n);
                     queue.push_back(next);
@@ -313,22 +328,27 @@ struct Reach<'a> {
 }
 
 impl Reach<'_> {
-    /// Add to `out` the nodes that the predicate `pt` of `self.im`, `Self` resolved, reaches.
-    fn reach(&self, pt: &syn::PredicateType, depth: usize, out: &mut Vec<Node>) {
+    /// Add to `out` the member types, each with its bound's trait, that the predicate `pt` of
+    /// `self.im`, `Self` resolved, reaches.
+    fn reach(&self, pt: &syn::PredicateType, depth: usize, out: &mut Vec<(Type, Path)>) {
         let ty = strip_parens(&pt.bounded_ty);
         if is_param(ty, &self.params) {
             return;
         }
-        let members = analysis::nested_participants(ty, self.participants);
+        let members: Vec<Type> =
+            crate::names::bare_named_in(ty, &|i| self.participants.contains(i))
+                .into_iter()
+                .map(|tp| Type::Path(tp.clone()))
+                .collect();
         let head = crate::names::local_type_head_ident(ty);
         let member_head = head.is_some_and(|h| self.participants.contains(&h));
         for b in &pt.bounds {
             let TypeParamBound::Trait(tb) = b else {
                 continue;
             };
-            let Some(trait_) = bare_ident(&tb.path).filter(|t| self.routed.contains(*t)) else {
+            if !bare_ident(&tb.path).is_some_and(|t| self.routed.contains(t)) {
                 continue;
-            };
+            }
             if !member_head && depth < WRAPPER_DEPTH {
                 let demands =
                     crate::premise_flow::wrapper_demands(self.im, pt, tb, self.module_impls);
@@ -339,9 +359,34 @@ impl Reach<'_> {
                     continue;
                 }
             }
-            out.extend(members.iter().map(|m| (m.to_string(), trait_.to_string())));
+            out.extend(members.iter().map(|m| (m.clone(), tb.path.clone())));
         }
     }
+}
+
+/// Whether the impl `j` may be the one that proves `member: trait_path`, a bound of `receiver`: the
+/// trait by its bare name, and the header and the bound match, either one as an instance of the
+/// other (`impl Tr<u8> for Stmt<u8>` and `Stmt<S>: Tr<A>`, or `impl<T> Tr<T> for Stmt<T>` and
+/// `Stmt<u8>: Tr<u8>`). When neither matches, no edge is drawn; rustc then reports any loop it
+/// meets itself.
+fn may_select(j: &ItemImpl, member: &Type, trait_path: &Path, receiver: &ItemImpl) -> bool {
+    use crate::unify::{Matcher, Params, Reading};
+    let Some((_, j_trait, _)) = &j.trait_ else {
+        return false;
+    };
+    let (Some(js), Some(bs)) = (j_trait.segments.last(), trait_path.segments.last()) else {
+        return false;
+    };
+    if js.ident != bs.ident {
+        return false;
+    }
+    let (jp, rp) = (Params::of(j), Params::of(receiver));
+    let mut forward = Matcher::new(&jp, &rp, Reading::Premises);
+    if forward.ty(&j.self_ty, member) && forward.args(&js.arguments, &bs.arguments) {
+        return true;
+    }
+    let mut backward = Matcher::new(&rp, &jp, Reading::Premises);
+    backward.ty(member, &j.self_ty) && backward.args(&bs.arguments, &js.arguments)
 }
 
 /// The projections a predicate names: qualified ones (`<M as Tr>::X`) and `Self::X`, outermost
@@ -377,12 +422,12 @@ impl<'ast> Visit<'ast> for Found {
 /// What `check` reads one impl against.
 struct Cx<'a> {
     im: &'a ItemImpl,
-    node: &'a Node,
+    node: Node,
     routed: &'a HashSet<Ident>,
     participants: &'a HashSet<Ident>,
     params: HashSet<Ident>,
     graph: &'a Graph,
-    impls: &'a [(usize, &'a ItemImpl, Node)],
+    impls: &'a [(usize, &'a ItemImpl, Names)],
 }
 
 impl Cx<'_> {
@@ -395,12 +440,19 @@ impl Cx<'_> {
         trait_side: &dyn Fn(&TypePath) -> Option<String>,
     ) -> Option<Rejected> {
         found.projections.iter().find_map(|tp| {
-            let (node, trait_seg, item) = self.projection_node(tp)?;
+            let (nodes, trait_seg, item) = self.projection_nodes(tp)?;
+            // The impls that may be the projection's: this impl itself, or one that leads back.
+            let (node, path) = nodes.iter().find_map(|&n| {
+                if n == self.node {
+                    return Some((n, None));
+                }
+                self.graph.path(n, self.node).map(|p| (n, Some(p)))
+            })?;
             let shown_proj = shown(&quote!(#tp));
             let assoc = item.to_string();
             let bound = trait_side(tp).unwrap_or_else(|| "..".to_string());
             let on_trait = format!("`type {assoc}: {bound};`");
-            if &node == self.node {
+            let Some(path) = path else {
                 let given = self.im.items.iter().find_map(|it| match it {
                     ImplItem::Type(t) if t.ident == item => Some(shown(&quote!(#{&t.ty}))),
                     _ => None,
@@ -416,12 +468,12 @@ impl Cx<'_> {
                     ),
                     help: format!("{instead}bound the associated type on the trait ({on_trait})"),
                 });
-            }
-            let path = self.graph.path(&node, self.node)?;
-            let mut heads: Vec<&str> = vec![self.node.0.as_str()];
-            for (head, _) in &path {
-                if heads.last() != Some(&head.as_str()) {
-                    heads.push(head);
+            };
+            let head_of = |n: Node| self.impls[n].2 .0.as_str();
+            let mut heads: Vec<&str> = vec![head_of(self.node)];
+            for &n in &path {
+                if heads.last() != Some(&head_of(n)) {
+                    heads.push(head_of(n));
                 }
             }
             let chain = heads
@@ -432,7 +484,7 @@ impl Cx<'_> {
             let member = tp.qself.as_ref().map(|q| strip_parens(&q.ty))?;
             let member = shown(&quote!(#member));
             let trait_name = &trait_seg.ident;
-            let given = self.given(&node, &item).unwrap_or_else(|| "..".to_string());
+            let given = self.given(node, &item).unwrap_or_else(|| "..".to_string());
             let binding = match &trait_seg.arguments {
                 PathArguments::AngleBracketed(a) if !a.args.is_empty() => {
                     let args = &a.args;
@@ -446,7 +498,7 @@ impl Cx<'_> {
                     "decycle: this bound names `{shown_proj}`, an associated type of `{}`, whose \
                      impl of `{trait_name}` leads back to this impl ({chain}): rustc cannot prove \
                      such a bound (E0275)",
-                    node.0.trim_start_matches("r#")
+                    head_of(node).trim_start_matches("r#")
                 ),
                 help: format!(
                     "bound the associated type on the trait ({on_trait}), or give its type in the \
@@ -456,14 +508,10 @@ impl Cx<'_> {
         })
     }
 
-    /// The type that the one impl of `node` gives `item`, when it names none of that impl's
-    /// parameters, nor `Self`: then it is the same type in the impl naming it.
-    fn given(&self, node: &Node, item: &Ident) -> Option<String> {
-        let mut of_node = self.impls.iter().filter(|(_, _, n)| n == node);
-        let (_, im, _) = of_node.next()?;
-        if of_node.next().is_some() {
-            return None;
-        }
+    /// The type that the impl `node` gives `item`, when it names none of that impl's parameters,
+    /// nor `Self`: then it is the same type in the impl naming it.
+    fn given(&self, node: Node, item: &Ident) -> Option<String> {
+        let (_, im, _) = &self.impls[node];
         let ty = im.items.iter().find_map(|it| match it {
             ImplItem::Type(t) if t.ident == *item => Some(&t.ty),
             _ => None,
@@ -474,9 +522,9 @@ impl Cx<'_> {
             .then(|| shown(&quote!(#ty)))
     }
 
-    /// The node whose associated type `tp` names, with the trait's segment and the associated
-    /// type's ident, when `tp` is a projection the check reads.
-    fn projection_node(&self, tp: &TypePath) -> Option<(Node, syn::PathSegment, Ident)> {
+    /// The impls that may give the associated type `tp` names (`may_select`), with the trait's
+    /// segment and the associated type's ident, when `tp` is a projection the check reads.
+    fn projection_nodes(&self, tp: &TypePath) -> Option<(Vec<Node>, syn::PathSegment, Ident)> {
         let Some(q) = &tp.qself else {
             // `Self::X`, for an `X` this impl defines.
             let item = &tp.path.segments.get(1)?.ident;
@@ -486,7 +534,7 @@ impl Cx<'_> {
                 .iter()
                 .any(|it| matches!(it, ImplItem::Type(t) if t.ident == *item));
             let trait_seg = self.im.trait_.as_ref()?.1.segments.last()?;
-            return defines.then(|| (self.node.clone(), trait_seg.clone(), item.clone()));
+            return defines.then(|| (vec![self.node], trait_seg.clone(), item.clone()));
         };
         let trait_seg = tp.path.segments.iter().nth(q.position.checked_sub(1)?)?;
         let item = &tp.path.segments.get(q.position)?.ident;
@@ -494,19 +542,23 @@ impl Cx<'_> {
             return None;
         }
         let ty = strip_parens(&q.ty);
-        let head = if is_self(ty) {
-            self.node.0.clone()
+        let member = if is_self(ty) {
+            (*self.im.self_ty).clone()
         } else {
             let head = crate::names::local_type_head_ident(ty)?;
             if self.params.contains(&head) || !self.participants.contains(&head) {
                 return None;
             }
-            head.to_string()
+            ty.clone()
         };
-        let node = (head, trait_seg.ident.to_string());
-        self.graph
-            .nodes
-            .contains(&node)
-            .then(|| (node, trait_seg.clone(), item.clone()))
+        let trait_path = Path::from(trait_seg.clone());
+        let nodes: Vec<Node> = self
+            .impls
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, j, _))| may_select(j, &member, &trait_path, self.im))
+            .map(|(n, _)| n)
+            .collect();
+        (!nodes.is_empty()).then(|| (nodes, trait_seg.clone(), item.clone()))
     }
 }

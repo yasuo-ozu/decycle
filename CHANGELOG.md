@@ -250,7 +250,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   a call that only that bound pins failed with `E0282`. On both engines, an impl whose self type was
   a fragment was not taken over (`E0275`). Now both engines take the invisible groups and
   parentheses off each type in an impl's header first. A group around `dyn ..` or `impl ..` stays,
-  and the ranked engine's test of a bound sees through it.
+  and the ranked engine's test of a bound sees through it. Behind `&` or a raw pointer, anywhere in
+  the impl, it becomes parentheses: rustc did not read the group as delimiting the `+` of
+  `&'static $t` with `$t` = `dyn Fn(u8) -> u8 + Send + Sync` in the impl the engines emit, and both
+  failed with "ambiguous `+` in a type".
 
 ## [0.9.2] — 2027-01-02
 

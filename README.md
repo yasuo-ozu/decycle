@@ -663,7 +663,8 @@ related bounds into one flat set, which removes the loop at the type level.
     imports as well (`use crate::p1::B;` with `where crate::p1::B: Eval`). For bounds on wrapper
     types, see *Bounds on wrapper types* above.
   - A type that reaches the module through a `macro_rules!` fragment (`$t:ty`) is read as the same
-    tokens written out, in an impl's self type, trait and bounds.
+    tokens written out, in an impl's self type, trait and bounds. A `dyn A + B` fragment behind `&`
+    (`&'static $t`) is emitted as `&'static (dyn A + B)`.
   - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
     that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
     `C`'s impl leads back to the impl with the bound through impls without generics:

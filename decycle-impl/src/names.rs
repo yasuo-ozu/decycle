@@ -173,8 +173,36 @@ pub(crate) fn strip_parens(ty: &Type) -> &Type {
 ///
 /// A group or parentheses around `dyn ..` or `impl ..` stay: there they may delimit a `+`
 /// (`&(dyn A + Send)`). `strip_parens` sees through those where a pass reads the type.
+///
+/// Anywhere in the impl, body included, such a group behind `&` or a raw pointer becomes
+/// parentheses. The engines emit the impl again, and rustc does not read an invisible group in a
+/// proc macro's output as delimiting anything: from `&'static $t` with `$t = dyn Fn(u8) + Send`, it
+/// would read `&'static dyn Fn(u8) + Send`, an ambiguous `+`.
 pub(crate) fn ungroup_impl_header(im: &mut syn::ItemImpl) {
     struct Ungroup;
+    struct ParenDyn;
+    /// `ty`, a group around `dyn ..` or `impl ..`, as parentheses.
+    fn parenthesized(ty: &mut Type) {
+        if let Type::Group(g) = ty {
+            if matches!(*g.elem, Type::TraitObject(_) | Type::ImplTrait(_)) {
+                let elem = std::mem::replace(&mut *g.elem, Type::Verbatim(Default::default()));
+                *ty = Type::Paren(syn::TypeParen {
+                    paren_token: Default::default(),
+                    elem: Box::new(elem),
+                });
+            }
+        }
+    }
+    impl syn::visit_mut::VisitMut for ParenDyn {
+        fn visit_type_reference_mut(&mut self, r: &mut syn::TypeReference) {
+            syn::visit_mut::visit_type_reference_mut(self, r);
+            parenthesized(&mut r.elem);
+        }
+        fn visit_type_ptr_mut(&mut self, p: &mut syn::TypePtr) {
+            syn::visit_mut::visit_type_ptr_mut(self, p);
+            parenthesized(&mut p.elem);
+        }
+    }
     impl syn::visit_mut::VisitMut for Ungroup {
         fn visit_type_mut(&mut self, ty: &mut Type) {
             loop {
@@ -200,6 +228,7 @@ pub(crate) fn ungroup_impl_header(im: &mut syn::ItemImpl) {
         Ungroup.visit_path_mut(path);
     }
     Ungroup.visit_generics_mut(&mut im.generics);
+    ParenDyn.visit_item_impl_mut(im);
 }
 
 /// `tokens` as a user would write them (`<Stmt<S> as Tr<A>>::Error: Into<String>`), without the

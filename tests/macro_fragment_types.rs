@@ -184,3 +184,70 @@ fn a_member_bound_and_a_self_type_read_as_written_out() {
     }
     check!(member_ranked, member_ranked_l1, member_structural);
 }
+
+// ---- a `dyn A + B` fragment behind `&` --------------------------------------------------------
+
+pub trait Leafy {
+    fn leafy(&self) -> u32;
+}
+
+impl Leafy for &'static (dyn Fn(u8) -> u8 + Send + Sync) {
+    fn leafy(&self) -> u32 {
+        (self)(1) as u32
+    }
+}
+
+#[decycle::decycle]
+pub trait Pick<F> {
+    fn pick(&self, f: &F, d: u32) -> u32;
+}
+
+// `$t = dyn Fn(u8) -> u8 + Send + Sync` behind `&'static`, in a premise, in the trait's arguments
+// and in a signature. The engines emit the impl again, where rustc did not read the fragment's
+// invisible group as delimiting the `+` (`ambiguous `+` in a type`). It is emitted as
+// `&'static (dyn ..)`.
+macro_rules! dyn_behind_ref {
+    ($name:ident [$($args:tt)*] $t:ty) => {
+        #[decycle::decycle($($args)*)]
+        pub mod $name {
+            #[decycle]
+            use super::Pick;
+            use super::Leafy;
+            pub struct A;
+            pub struct B;
+            impl Pick<&'static $t> for A
+            where
+                B: Pick<&'static $t>,
+                &'static $t: Leafy,
+            {
+                fn pick(&self, f: &&'static $t, d: u32) -> u32 {
+                    if d == 0 { f.leafy() } else { B.pick(f, d - 1) }
+                }
+            }
+            impl Pick<&'static $t> for B
+            where
+                A: Pick<&'static $t>,
+            {
+                fn pick(&self, f: &&'static $t, d: u32) -> u32 {
+                    let g: &'static $t = *f;
+                    if d == 0 { 0 } else { A.pick(&g, d - 1) }
+                }
+            }
+        }
+    };
+}
+dyn_behind_ref!(dyn_ref_ranked [] dyn Fn(u8) -> u8 + Send + Sync);
+dyn_behind_ref!(dyn_ref_ranked_l1 [recurse_level = 1] dyn Fn(u8) -> u8 + Send + Sync);
+dyn_behind_ref!(dyn_ref_structural [structural] dyn Fn(u8) -> u8 + Send + Sync);
+
+#[test]
+fn a_dyn_fragment_behind_a_reference_keeps_its_bounds_together() {
+    static F: fn(u8) -> u8 = |x| x + 10;
+    fn f() -> &'static (dyn Fn(u8) -> u8 + Send + Sync) {
+        &F
+    }
+    use Pick as _;
+    fresh(|| assert_eq!(dyn_ref_ranked::A.pick(&f(), 40), 11));
+    fresh(|| assert_eq!(dyn_ref_ranked_l1::A.pick(&f(), 40), 11));
+    assert_eq!(dyn_ref_structural::A.pick(&f(), 40), 11);
+}

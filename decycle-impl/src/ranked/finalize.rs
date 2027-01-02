@@ -1398,7 +1398,7 @@ fn bound_target_floor_is_unsized(
         return is_syntactically_unsized(target);
     };
     let mut decision: Option<bool> = None;
-    for cand in impls {
+    for cand in impls.iter().filter(|cand| head_may_match(cand, target)) {
         let pattern_vars = crate::names::type_param_idents(&cand.generics);
         let cand_targs = impl_trait_args(cand);
         if crate::unify::unify_obligation(&pattern_vars, &cand.self_ty, &cand_targs, target, targs)
@@ -1796,16 +1796,178 @@ fn reachable_side_bounds_ok(
     target_targs: &[GenericArgument],
     replacing_table: &Table,
 ) -> bool {
-    matches!(
-        reachable_side_bounds(
-            registering_impl,
-            target_ty,
-            target_trait,
-            target_targs,
-            replacing_table
-        ),
-        Reach::Stated
+    let cached = WALKS.with(|walks| {
+        let walks = walks.borrow();
+        let walks = walks.as_ref()?;
+        let key = walk_key(target_trait, target_ty, target_targs);
+        walks.get(&key).cloned()
+    });
+    let needed = match cached {
+        Some(needed) => needed,
+        None => {
+            let needed = reachable_side_bound_keys(
+                registering_impl,
+                target_ty,
+                target_trait,
+                target_targs,
+                replacing_table,
+            )
+            .map(std::rc::Rc::new);
+            WALKS.with(|walks| {
+                if let Some(walks) = walks.borrow_mut().as_mut() {
+                    walks.insert(
+                        walk_key(target_trait, target_ty, target_targs),
+                        needed.clone(),
+                    );
+                }
+            });
+            needed
+        }
+    };
+    let Some(needed) = needed else {
+        return false;
+    };
+    if needed.is_empty() {
+        return true;
+    }
+    let own = own_side_keys(registering_impl, replacing_table);
+    needed.iter().all(|k| own.contains(k))
+}
+
+/// Whether the header of `cand` may match an obligation on `ty`, by the last segment of the two
+/// paths alone. A quick test before the real match (`unify::unify_obligation`), which compares a
+/// path segment by segment: one whose last idents differ cannot match, unless the header's is a
+/// bare type parameter.
+fn head_may_match(cand: &ItemImpl, ty: &Type) -> bool {
+    let last = |t: &Type| match t {
+        Type::Path(TypePath { qself: None, path }) => path.segments.last().map(|s| s.ident.clone()),
+        _ => None,
+    };
+    match (last(&cand.self_ty), last(ty)) {
+        (Some(c), Some(t)) if c != t => {
+            matches!(&*cand.self_ty, Type::Path(TypePath { qself: None, path })
+                if path.segments.len() == 1
+                    && cand.generics.type_params().any(|tp| tp.ident == c))
+        }
+        _ => true,
+    }
+}
+
+/// The key of a walk of `reachable_side_bounds` in `WALKS`: what it depends on besides the table.
+fn walk_key(target_trait: &Ident, target_ty: &Type, target_targs: &[GenericArgument]) -> String {
+    format!(
+        "{}|{}|{}",
+        target_trait,
+        quote!(#target_ty),
+        quote!(#(#target_targs),*)
     )
+}
+
+/// By `walk_key`: the keys of the side bounds a walk of `reachable_side_bounds` needs, or `None`
+/// when it cannot be finished.
+type Walks = HashMap<String, Option<std::rc::Rc<Vec<String>>>>;
+
+thread_local! {
+    /// The walks so far, while `WalkCache` is held. A walk depends on the table and on its target
+    /// only, not on the registering impl: that impl's own bounds are compared after.
+    static WALKS: std::cell::RefCell<Option<Walks>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Memoizes `reachable_side_bounds_ok`'s walks while it is held. Only where the table does not
+/// change.
+struct WalkCache;
+
+impl WalkCache {
+    fn hold() -> Self {
+        WALKS.with(|walks| *walks.borrow_mut() = Some(HashMap::new()));
+        WalkCache
+    }
+}
+
+impl Drop for WalkCache {
+    fn drop(&mut self) {
+        WALKS.with(|walks| *walks.borrow_mut() = None);
+    }
+}
+
+/// The keys of every side bound the walk of `reachable_side_bounds` from `target_ty: target_trait`
+/// needs, in the terms of the target, or `None` when that walk finds `Reach::Unknown`.
+fn reachable_side_bound_keys(
+    registering_impl: &ItemImpl,
+    target_ty: &Type,
+    target_trait: &Ident,
+    target_targs: &[GenericArgument],
+    replacing_table: &Table,
+) -> Option<Vec<String>> {
+    let mut visited: HashSet<String> = Default::default();
+    let mut queue: std::collections::VecDeque<(Ident, Type, Vec<GenericArgument>)> =
+        Default::default();
+    queue.push_back((
+        target_trait.clone(),
+        target_ty.clone(),
+        target_targs.to_vec(),
+    ));
+    let mut needed: Vec<String> = Vec::new();
+    let mut have: HashSet<String> = HashSet::new();
+    while let Some((trait_ident, ty, targs)) = queue.pop_front() {
+        if !visited.insert(walk_key(&trait_ident, &ty, &targs)) {
+            continue;
+        }
+        if visited.len() > REACHABLE_OBLIGATIONS_CAP {
+            // The full walk reports it.
+            reachable_side_bounds(
+                registering_impl,
+                target_ty,
+                target_trait,
+                target_targs,
+                replacing_table,
+            );
+            return None;
+        }
+        let (_, _, impls) = replacing_table.get(&trait_ident)?;
+        let mut matched_any = false;
+        for cand in impls.iter().filter(|cand| head_may_match(cand, &ty)) {
+            let pattern_vars = crate::names::type_param_idents(&cand.generics);
+            let Some(subst) = crate::unify::unify_obligation(
+                &pattern_vars,
+                &cand.self_ty,
+                &impl_trait_args(cand),
+                &ty,
+                &targs,
+            ) else {
+                continue;
+            };
+            if pattern_vars
+                .iter()
+                .any(|v| !subst.contains_key(&v.to_string()))
+            {
+                return None;
+            }
+            matched_any = true;
+            for b in side_bounds(
+                &cand.generics,
+                &cand.self_ty,
+                replacing_table,
+                Some(&subst),
+                &HashSet::new(),
+            ) {
+                if have.insert(b.key.clone()) {
+                    needed.push(b.key);
+                }
+            }
+            for cb in cyclic_where_bounds(cand, replacing_table) {
+                queue.push_back((
+                    cb.trait_ident,
+                    crate::unify::substitute(&cb.target, &subst),
+                    apply_targs_subst(&cb.targs, &subst),
+                ));
+            }
+        }
+        if !matched_any {
+            return None;
+        }
+    }
+    Some(needed)
 }
 
 /// The non-cyclic bounds reachable through `target_ty: target_trait`'s cyclic-bound graph that
@@ -1867,7 +2029,7 @@ fn reachable_side_bounds(
             return Reach::Unknown(None);
         };
         let mut matched_any = false;
-        for cand in impls {
+        for cand in impls.iter().filter(|cand| head_may_match(cand, &ty)) {
             let pattern_vars = crate::names::type_param_idents(&cand.generics);
             let cand_targs = impl_trait_args(cand);
             let Some(subst) = crate::unify::unify_obligation(

@@ -515,6 +515,9 @@ impl<'a> Planner<'a> {
         let mut children = Vec::new();
         let mut matched = Vec::new();
         for (ci, cand) in impls.iter().enumerate() {
+            if !super::head_may_match(cand, ty) {
+                continue;
+            }
             let vars = crate::names::type_param_idents(&cand.generics);
             let cand_targs = impl_trait_args(cand);
             let Some(subst) =

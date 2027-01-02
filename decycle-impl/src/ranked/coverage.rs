@@ -88,6 +88,8 @@ pub(super) fn analyze(
     settled: &wrapper::Settled,
     recurse_level: usize,
 ) -> Coverage {
+    // The table does not change here, so the registration check's walks can be kept.
+    let _walks = WalkCache::hold();
     let heads = cycle_self_heads(table);
     let mut nodes: Vec<Node> = in_order
         .iter()
@@ -167,11 +169,21 @@ pub(super) fn analyze(
         else {
             continue;
         };
+        // The lowest level above `recurse_level` from which every level up to `HINT_LEVELS` further
+        // is covered. Each level is searched once, `recurse_level + HINT_LEVELS` first: every
+        // window holds it.
         let hint_for = |nodes: &[Node]| {
-            (recurse_level + 1..=recurse_level + HINT_LEVELS).find(|&level| {
-                (level..=level + HINT_LEVELS)
-                    .all(|l| matches!(search(nodes, &callers, &entries, y, c, l), Verdict::Covered))
-            })
+            let mut covered: Vec<Option<bool>> = vec![None; 2 * HINT_LEVELS];
+            let mut at = |l: usize| {
+                *covered[l - recurse_level - 1].get_or_insert_with(|| {
+                    matches!(search(nodes, &callers, &entries, y, c, l), Verdict::Covered)
+                })
+            };
+            if !at(recurse_level + HINT_LEVELS) {
+                return None;
+            }
+            (recurse_level + 1..=recurse_level + HINT_LEVELS)
+                .find(|&level| (level..=level + HINT_LEVELS).all(&mut at))
         };
         if let Some((wy, wa)) = witness.as_ref().and_then(|w| w.wrapper) {
             if !reported.insert((wy, usize::MAX - nodes[wy].calls[wa].origin)) {
@@ -531,7 +543,7 @@ fn chain(
             }
         }
         for (ix, cand) in impls.iter().enumerate() {
-            if !impl_has_bare_param_cyclic_bound(cand, table) {
+            if !head_may_match(cand, &ty) || !impl_has_bare_param_cyclic_bound(cand, table) {
                 continue;
             }
             let vars = crate::names::type_param_idents(&cand.generics);
@@ -676,7 +688,7 @@ fn reachable_obligations(node: &Node, table: &Table) -> Vec<(Ident, Type, Vec<Ge
         };
         let mut next = Vec::new();
         let mut wrapper = false;
-        for cand in impls {
+        for cand in impls.iter().filter(|cand| head_may_match(cand, &ty)) {
             let vars = crate::names::type_param_idents(&cand.generics);
             let Some(subst) = crate::unify::unify_obligation(
                 &vars,

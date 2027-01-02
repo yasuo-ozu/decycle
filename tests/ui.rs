@@ -4313,6 +4313,50 @@ mod flatten_bounds {
         fn main() {}
     }
 
+    // The engine reads each trait of a `#[decycle] use` from its announcement, for its rules, and
+    // `#[decycle] use` fetches it through the macro that announces it. This trait is not
+    // announced, so there is no such macro. The `wrap_types` engine takes the same module
+    // (`tests/annotations.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "cannot find macro `Size` in this scope",
+        error_count = 1
+    )]
+    mod flatten_bounds_needs_an_announced_trait {
+        pub trait Size {
+            fn size(&self) -> usize;
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            use crate::Size;
+
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<A>>);
+
+            impl Size for A
+            where
+                B: Size,
+            {
+                fn size(&self) -> usize {
+                    self.0.as_ref().map_or(0, |b| b.size()) + 1
+                }
+            }
+
+            impl Size for B
+            where
+                A: Size,
+            {
+                fn size(&self) -> usize {
+                    self.0.as_ref().map_or(0, |a| a.size()) + 1
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // Without a rule for `Vec`, `Vec<S>: Count` is a leaf: it stays as written, and decycle does
     // not peel it to `S: Count`. rustc then proves it with the impl for `Vec<T>`, which leads back
     // to `S: Count`: the cycle is not broken.

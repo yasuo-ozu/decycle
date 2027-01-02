@@ -168,8 +168,8 @@ fn main() {
 ### Using `use` to mark traits
 
 To use a trait defined outside the module, mark its `use` item with `#[decycle]`. With the default
-engine, the trait itself must also carry `#[decycle]` where it is defined (see
-[What to annotate](#what-to-annotate)):
+engine (and with `flatten_bounds`), the trait itself must also carry `#[decycle]` where it is
+defined (see [What to annotate](#what-to-annotate)):
 
 ```rust
 # use decycle::decycle;
@@ -264,13 +264,13 @@ and it will be removed in a later release.
 
 What you write for each part of a cycle, with each engine. The numbers point to the reasons below.
 
-| | `unroll_traits` (the default) | `wrap_types` |
-| --- | --- | --- |
-| The module | `#[decycle]` on the module (or `#[decycle(unroll_traits)]`) | `#[decycle(wrap_types)]` on the module |
-| A trait of the cycle, defined in the module | `#[decycle]` on the trait | `#[decycle]` on the trait |
-| A trait of the cycle, defined outside the module (in this crate or another) | `#[decycle]` on the trait where it is defined, and `#[decycle] use path::Tr;` in the module (1) | `#[decycle] use path::Tr;` in the module. Nothing where the trait is defined (2) |
-| A third-party trait you cannot change (`core::fmt::Display`, say) | A stand-in for it, announced in your crate, and `#[decycle] use` of the stand-in (1) | `#[decycle] use path::Tr;` in the module (2) |
-| A wrapper type from outside the module (`Box`, `Vec`, a type of another module) | Nothing (3) | Nothing. A bound on it (`Box<B>: Tr`) needs it to implement the trait (3) |
+| | `unroll_traits` (the default) | `wrap_types` | `flatten_bounds` |
+| --- | --- | --- | --- |
+| The module | `#[decycle]` on the module (or `#[decycle(unroll_traits)]`) | `#[decycle(wrap_types)]` on the module | `#[decycle(flatten_bounds)]` on the module |
+| A trait of the cycle, defined in the module | `#[decycle]` on the trait | `#[decycle]` on the trait | `#[decycle]` on the trait |
+| A trait of the cycle, defined outside the module (in this crate or another) | `#[decycle]` on the trait where it is defined, and `#[decycle] use path::Tr;` in the module (1) | `#[decycle] use path::Tr;` in the module. Nothing where the trait is defined (2) | `#[decycle]` on the trait where it is defined (or `#[announce]` with its rules), and `#[decycle] use path::Tr;` in the module (4) |
+| A third-party trait you cannot change (`core::fmt::Display`, say) | A stand-in for it, announced in your crate, and `#[decycle] use` of the stand-in (1) | `#[decycle] use path::Tr;` in the module (2) | A stand-in for it, announced in your crate (with the trait's rules, if it needs any), and `#[decycle] use` of the stand-in (4) |
+| A wrapper type from outside the module (`Box`, `Vec`, a type of another module) | Nothing (3) | Nothing. A bound on it (`Box<B>: Tr`) needs it to implement the trait (3) | A rule for it on the trait (`(Vec<$t:ty>) => { $t: Tr }`), or its impl of the trait in the module. For a type of another `#[decycle(flatten_bounds)]` module: `#[announce]` on the type there, and `#[decycle] use path::Type;` in the module (5) |
 
 Why:
 
@@ -286,10 +286,23 @@ Why:
 2. `wrap_types` never copies a trait. It moves your impls onto twin types, with the signatures
    written in your impls. So `#[decycle] use` only tells it which trait is in the cycle, and the
    trait needs nothing where it is defined, wherever that is.
-3. A type that is not in the cycle needs nothing. `unroll_traits` peels a bound on a wrapper down
-   to the cycle types inside it (`Vec<B>: Tr` becomes `B: Tr`). `wrap_types` keeps the bound
-   as it is, so the wrapper must implement the trait for what it holds, as
-   `impl<T: Tr> Tr for Box<T>` does. decycle checks this at compile time.
+3. With `unroll_traits` and `wrap_types`, a type that is not in the cycle needs nothing.
+   `unroll_traits` peels a bound on a wrapper down to the cycle types inside it (`Vec<B>: Tr`
+   becomes `B: Tr`). `wrap_types` keeps the bound as it is, so the wrapper must implement the
+   trait for what it holds, as `impl<T: Tr> Tr for Box<T>` does. decycle checks this at compile
+   time.
+4. `flatten_bounds` never copies a trait, and leaves your methods as written: it only rewrites
+   `where` clauses. But it reads the [rules](#rules) of each trait from the trait's announcement,
+   so `#[decycle] use` fetches it, as with `unroll_traits`. Without an announcement, the `use`
+   fails with "cannot find macro `Tr`". `#[decycle]` on the trait announces it with no rules. For
+   rules, write `#[announce]` with `meta = decycle::rules(..)` instead. A stand-in can carry the
+   rules of the real trait in the same way.
+5. `flatten_bounds` follows a bound only through an impl of the module, a rule of its trait, or an
+   impl of an announced type. It does not look at impls outside the module, such as
+   `impl<T: Tr> Tr for Vec<T>`: a rule says what such an impl needs. A type of another
+   `#[decycle(flatten_bounds)]` module carries its impls in its announcement. A bound that none of
+   these matches is left as written. rustc then proves it, and reports `E0275` if it closes a
+   cycle. As with `wrap_types`, the wrapper must still implement the trait.
 
 ## How the engines work
 

@@ -77,6 +77,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   of (`E0277` on `Leaf: TrRanked…`). Now a qualified path whose type is not a cycle member, by the
   test above, is left on the public trait, as the premise `Leaf: Tr<A>` is. So is an associated
   type (`<Leaf as Tr<A>>::Error`), and a member named by its path (`<crate::m::B as Tr<A>>::run`).
+  A member spelled `self::B` is the member, as `B` is, so `<self::B as Tr<A>>::run` stays on the
+  ranked twin and keeps the depth limit of `support_infinite_cycle = false`.
   A call that names no type (`Tr::<A>::run(a, 0)`) and a method call still go to the ranked twin:
   decycle cannot tell from the syntax whether they are calls on a member. Name the type there, or
   the trait by its path.

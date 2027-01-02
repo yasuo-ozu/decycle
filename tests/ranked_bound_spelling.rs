@@ -408,3 +408,135 @@ fn qualified_call_on_a_member_by_its_path() {
         assert_eq!(member_path_l1::A.f(201), 201);
     });
 }
+
+// ---- a qualified call on a member spelled `self::` -------------------------------------------
+
+/// A premise outside the cycle, with a projection.
+pub trait Kind {
+    type Out;
+}
+
+impl Kind for u8 {
+    type Out = u8;
+}
+
+// `self::Term` is the member `Term`, so `<self::Term as Size<U>>::size` is a call along the edge
+// `Term: Size<U>`, on the ranked twin. It used to be read as a premise, because the path was
+// lifted (`__DecycleRelMod_m::__DecycleRelPath_0_m`) before the call was told from one on a
+// premise. It then went to the public trait, where `Term`'s impl needs `T::Out: Clone`, which
+// `Expr` does not state (`E0277`). Not at `recurse_level = 1`: there `Expr`'s frame is the only one
+// above `Term`'s floor, and it cannot state that premise (a projection is not carried), so decycle
+// reports the bound.
+macro_rules! self_qualified_member {
+    ($m:ident [$($args:tt)*]) => {
+        #[decycle::decycle($($args)*)]
+        pub mod $m {
+            use crate::Kind;
+
+            #[decycle]
+            pub trait Size<T> {
+                fn size(&self, t: &T, n: u32) -> u32;
+            }
+
+            pub struct Expr;
+            pub struct Term;
+
+            impl<U: Kind> Size<U> for Expr
+            where
+                Term: Size<U>,
+            {
+                fn size(&self, t: &U, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        <self::Term as Size<U>>::size(&Term, t, n - 1) + 1
+                    }
+                }
+            }
+
+            impl<T: Kind> Size<T> for Term
+            where
+                Expr: Size<T>,
+                T::Out: Clone,
+            {
+                fn size(&self, t: &T, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        Expr.size(t, n - 1) + 1
+                    }
+                }
+            }
+        }
+    };
+}
+
+self_qualified_member!(self_member []);
+self_qualified_member!(self_member_l2[recurse_level = 2]);
+
+#[test]
+fn qualified_call_on_a_member_spelled_self() {
+    fresh(|| {
+        use self_member::{Expr, Size, Term};
+        assert_eq!(Term.size(&0u8, 50), 50);
+        assert_eq!(Expr.size(&0u8, 51), 51);
+    });
+    fresh(|| {
+        use self_member_l2::{Expr, Size, Term};
+        assert_eq!(Term.size(&0u8, 50), 50);
+        assert_eq!(Expr.size(&0u8, 51), 51);
+    });
+}
+
+// The same call at a fixed depth: it is ranked, so it stops at the floor as a bare `B` does. Read
+// as a premise, it went to the public trait, and the recursion went on past `recurse_level`.
+#[decycle::decycle(recurse_level = 2, support_infinite_cycle = false)]
+pub mod self_member_fixed_depth {
+    #[decycle]
+    pub trait Ts {
+        fn f(&self, n: u32) -> u32;
+    }
+
+    pub struct A;
+    pub struct B;
+
+    impl Ts for A
+    where
+        B: Ts,
+    {
+        fn f(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                <self::B as self::Ts>::f(&B, n - 1) + 1
+            }
+        }
+    }
+
+    impl Ts for B
+    where
+        A: Ts,
+    {
+        fn f(&self, n: u32) -> u32 {
+            if n == 0 {
+                0
+            } else {
+                <self::A as Ts>::f(&A, n - 1) + 1
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_call_on_a_member_spelled_self_keeps_the_depth_limit() {
+    use self_member_fixed_depth::{Ts, A};
+    assert_eq!(A.f(1), 1);
+    let past = std::thread::spawn(|| A.f(10)).join();
+    let message = past.expect_err("a call past `recurse_level` must stop at the floor");
+    let message = message
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| message.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(message.contains("cycle limit reached"), "{message}");
+}

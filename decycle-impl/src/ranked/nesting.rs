@@ -64,6 +64,7 @@ pub(crate) fn defuse_nesting(
         AliasHeads {
             aliases: &aliases,
             shadowed: Vec::new(),
+            qualified: false,
         }
         .visit_item_impl_mut(im);
     }
@@ -133,9 +134,17 @@ fn one_module_deeper(path: &Path) -> Path {
 ///
 /// A generic parameter (of the impl, a method, or a nested fn) with a cycle-head name shadows it,
 /// so paths headed by it are left alone. `shadowed` is a stack of the parameter names in scope.
+///
+/// `self::Stmt` names the same member as `Stmt`, so it becomes the alias too, whatever is in scope
+/// (`self::` says which item). Lifted as a relative path instead, it would not read as the member
+/// where a qualified call is told from a call on a premise (`<self::Stmt as Tr>::f` would leave
+/// the cycle).
 struct AliasHeads<'a> {
     aliases: &'a [(String, String)],
     shadowed: Vec<HashSet<String>>,
+    /// Set for the path of a qualified path (`<X as Tr>::f`), whose segments `qself.position`
+    /// counts, so it keeps them all.
+    qualified: bool,
 }
 
 impl AliasHeads<'_> {
@@ -181,9 +190,43 @@ impl VisitMut for AliasHeads<'_> {
         self.shadowed.pop();
     }
 
+    fn visit_type_path_mut(&mut self, tp: &mut TypePath) {
+        if let Some(qself) = &mut tp.qself {
+            self.visit_qself_mut(qself);
+            self.qualified = true;
+            self.visit_path_mut(&mut tp.path);
+        } else {
+            syn::visit_mut::visit_type_path_mut(self, tp);
+        }
+    }
+
+    fn visit_expr_path_mut(&mut self, ep: &mut ExprPath) {
+        for attr in &mut ep.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        if let Some(qself) = &mut ep.qself {
+            self.visit_qself_mut(qself);
+            self.qualified = true;
+        }
+        self.visit_path_mut(&mut ep.path);
+    }
+
     fn visit_path_mut(&mut self, path: &mut Path) {
+        let qualified = std::mem::take(&mut self.qualified);
         if path.leading_colon.is_none() {
-            if let Some(first) = path.segments.first_mut() {
+            let self_member = !qualified
+                && path.segments.len() >= 2
+                && path.segments[0].ident == "self"
+                && path.segments[0].arguments.is_none();
+            if self_member {
+                let name = path.segments[1].ident.to_string();
+                if let Some((_, alias)) = self.aliases.iter().find(|(n, _)| *n == name) {
+                    let mut rest: Vec<PathSegment> =
+                        path.segments.iter().skip(1).cloned().collect();
+                    rest[0].ident = Ident::new(alias, rest[0].ident.span());
+                    path.segments = rest.into_iter().collect();
+                }
+            } else if let Some(first) = path.segments.first_mut() {
                 let name = first.ident.to_string();
                 if let Some(alias) = self.alias_for(&name) {
                     first.ident = Ident::new(alias, first.ident.span());

@@ -384,11 +384,12 @@ bound fails with `E0283` ("type annotations needed", on `…BaseRanked…<_>`). 
 - a supertrait: `trait Eval: Base`, whose ranked twin carries `Base`'s at the same rank;
 - a call by path, through the public trait: `crate::m::Base::base(self)`.
 
-**Calls on a type outside the cycle.** Only the cycle members implement the ranked twin. A
-qualified call names its type, so `<Leaf as Eval>::eval(&leaf)`, with the premise `Leaf: Eval`,
-goes to the public trait, as the premise does. A call that names no type (`Eval::eval(&leaf)`) and
-a method call (`leaf.eval()`) go to the ranked twin, and fail with `E0277` and `E0599`. Name the
-type, or the trait by its path (`crate::m::Eval::eval(&leaf)`).
+**Calls on a type outside the cycle.** Only the cycle members implement the ranked twin. A qualified
+call names its type, so `<Leaf as Eval>::eval(&leaf)`, with the premise `Leaf: Eval`, goes to the
+public trait, as the premise does. A member, bare or `self::` (`<self::B as Eval>`), stays on the
+ranked twin. A call that names no type (`Eval::eval(&leaf)`) and a method call (`leaf.eval()`) go to
+the ranked twin, and fail with `E0277` and `E0599`. Name the type, or the trait by its path
+(`crate::m::Eval::eval(&leaf)`).
 
 **Bounds on wrapper types.** A bound on a wrapper, such as `(B, crate::other::Leaf): Loop`, becomes
 a bound on the bare cycle members inside it (`B: Loop`). The other parts get no bound, so a body

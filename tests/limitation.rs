@@ -198,52 +198,61 @@ fn rank_eater_panics_clean_and_isolated() {
 
 // ---------------------------------------------------------------------------------------------
 // A cyclic bound on a bare type param (`impl<T: Cb> Ca for Wrap<T>`). The ranked frame cannot
-// prove `Self: Ca`, so it skips registration but must still compile. Calls that stay above the
-// floor work. A floor crossing gives the isolated panic.
+// prove `Self: Ca`, so it skips registration but must still compile. The final impl registers its
+// own fn and `T`'s on entry, so a floor one rank below an entry finds it, and at
+// `recurse_level = 1` every floor is. Two ranks below (`recurse_level = 2`), at a type no bound
+// names (`Wrap<Wrap<Wrap<Leaf>>>`), a floor crossing gives the isolated panic.
 // ---------------------------------------------------------------------------------------------
 
-#[decycle(recurse_level = 1)]
-mod bareparam {
-    #[decycle]
-    pub trait Ca {
-        fn ca(&self, n: usize) -> usize;
-    }
-    #[decycle]
-    pub trait Cb {
-        fn cb(&self, n: usize) -> usize;
-    }
-    pub struct Wrap<T>(pub T);
-    pub struct Leaf;
+macro_rules! bareparam {
+    ($name:ident [$($args:tt)*]) => {
+        #[decycle($($args)*)]
+        mod $name {
+            #[decycle]
+            pub trait Ca {
+                fn ca(&self, n: usize) -> usize;
+            }
+            #[decycle]
+            pub trait Cb {
+                fn cb(&self, n: usize) -> usize;
+            }
+            pub struct Wrap<T>(pub T);
+            pub struct Leaf;
 
-    impl<T: Cb> Ca for Wrap<T> {
-        fn ca(&self, n: usize) -> usize {
-            if n == 0 {
-                0
-            } else {
-                self.0.cb(n - 1) + 1
+            impl<T: Cb> Ca for Wrap<T> {
+                fn ca(&self, n: usize) -> usize {
+                    if n == 0 {
+                        0
+                    } else {
+                        self.0.cb(n - 1) + 1
+                    }
+                }
+            }
+            impl<T: Ca> Cb for Wrap<T> {
+                fn cb(&self, n: usize) -> usize {
+                    if n == 0 {
+                        0
+                    } else {
+                        self.0.ca(n - 1) + 1
+                    }
+                }
+            }
+            impl Ca for Leaf {
+                fn ca(&self, _n: usize) -> usize {
+                    0
+                }
+            }
+            impl Cb for Leaf {
+                fn cb(&self, _n: usize) -> usize {
+                    0
+                }
             }
         }
-    }
-    impl<T: Ca> Cb for Wrap<T> {
-        fn cb(&self, n: usize) -> usize {
-            if n == 0 {
-                0
-            } else {
-                self.0.ca(n - 1) + 1
-            }
-        }
-    }
-    impl Ca for Leaf {
-        fn ca(&self, _n: usize) -> usize {
-            0
-        }
-    }
-    impl Cb for Leaf {
-        fn cb(&self, _n: usize) -> usize {
-            0
-        }
-    }
+    };
 }
+
+bareparam!(bareparam[recurse_level = 1]);
+bareparam!(bareparam_l2[recurse_level = 2]);
 
 #[test]
 fn bare_param_bound_compiles_and_fails_closed() {
@@ -251,10 +260,18 @@ fn bare_param_bound_compiles_and_fails_closed() {
     use mutual_l1::Ca as _;
     let v = bareparam::Wrap(bareparam::Wrap(bareparam::Leaf));
     assert_eq!(v.ca(0), 0);
-    let e = std::panic::catch_unwind(|| {
+    let deep = std::thread::spawn(|| {
         use bareparam::Ca;
         bareparam::Wrap(bareparam::Wrap(bareparam::Leaf)).ca(50)
     })
+    .join()
+    .unwrap();
+    assert_eq!(deep, 2);
+    let e = std::thread::spawn(|| {
+        use bareparam_l2::Ca;
+        bareparam_l2::Wrap(bareparam_l2::Wrap(bareparam_l2::Wrap(bareparam_l2::Leaf))).ca(50)
+    })
+    .join()
     .unwrap_err();
     assert!(
         panic_msg(e).contains("re-entry fn not registered"),

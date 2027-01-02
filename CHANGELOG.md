@@ -127,6 +127,59 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   bound is never added to the impl. With the fix above, the generic issue shape
   (`Pair<Item<S>, Sep>: Tr<A>`, where `Item`'s impl needs `Leaf: Tr<A>`) compiles without any
   premise written by hand.
+- **Ranked: a cycle through a wrapper under `for<..>` runs past the floor.** With
+  `impl<'x, A, X: Tr<A>> Tr<A> for &'x X` and
+  `impl<A, T: Tr<A>, O: Tr<A>, C: Tr<A>> Tr<A> for Group<T, O, C>` in the module,
+  `impl<A> Tr<A> for List where for<'r> Group<&'r Item, &'r Open, &'r Close>: Tr<A>` (with
+  `Open: Tr<A>, Close: Tr<A>` written by hand) registered only the fn of the group. The types below
+  it (`&'r Item`, `Item`, `&'r Open`, `&'r Close`) have frames of `impl for &'x X`, which register
+  nothing, so a run past the floor panicked. Now the frame naming a wrapper under a binder registers
+  the types below it, as it did without a binder.
+- **Ranked: a cycle through a bound more general than the impl it reaches runs past the floor.**
+  Take `impl<V> Tr<V> for X where A: Tr<V>`, `impl<V> Tr<V> for A where B: Tr<V>` and
+  `impl<T> Tr<(T, u8)> for B where X: Tr<(T, u8)>`. `B` implements `Tr<V>` only when `V` is a pair,
+  so neither `X`'s frames nor `A`'s can register the re-entry fn of the member they call. A run past
+  the floor panicked ("re-entry fn not registered"), at the default `recurse_level` too. Now a frame
+  also registers what its bounds reach further down the cycle, where the frame that calls it
+  cannot: here `B`'s frames register `A`'s fn, at `(T, u8)`. Where no frame above the floor can, the
+  build fails instead: here at `recurse_level = 1` and `2`, with a note that from
+  `recurse_level = 3` on a frame that registers it always comes first. With two members
+  (`impl<V> Tr<Vec<V>> for A`) it runs at the default level, and fails to build at
+  `recurse_level = 1`, where it used to panic.
+- **Ranked: the check for a floor that no frame registers follows every call.** The check added
+  above ("a run past the floor that would find no re-entry fn is a compile error") followed only
+  the cyclic bounds as written. It missed a call on `Self` (through the rank-lowered `Self`
+  bound), the types below a wrapper the module implements, a supertrait's method called on another
+  member (`a.base()` through `A: Eval` with `trait Eval: Base`), a frame that registered the impl
+  at another instantiation than the floor's, and a public call at a wrapper that a bound names
+  (`Tr::f(&Box::new(expr))` with `impl<T: Tr> Tr for Box<T>` and `Box<Expr>: Tr`). Such programs
+  compiled, and panicked past the floor. Now each of these is followed, with the types the descent
+  fixes, and the build fails with such an error where no frame registers the fn first. Three
+  changes make more of them run instead:
+  - an impl whose ranked frames cannot register their own fn (a side bound its chain needs cannot
+    be copied to it) registers it in its public impl, on entry. So a descent of calls on `Self`
+    from there finds it;
+  - the public impl of an impl with a bare-param cyclic bound (`impl<T: Tr> Tr for Box<T>`)
+    registers, besides its own fn, that of the parameter (`T: Tr`), which it can name. So a call at
+    `Box<Expr>` finds `Expr`'s fn at a floor one rank down, at any `recurse_level` and at a type no
+    bound names too. A floor further down, below wrapper frames only, is the error above: at
+    `recurse_level = 2` for a call at `Option<Box<Expr>>`, with a note of the level from which a
+    frame of a member comes first;
+  - a frame registers the types further down the cycle that its chain reaches and another frame
+    needs, as in the entry above. With `impl Eval for Expr where Term: Size<Leaf>` and
+    `impl<T> Size<T> for Term where Expr: Eval, T::Out: Clone`, `Expr` cannot register
+    `Term<Leaf>` (`T::Out: Clone` is not copied to it), and a frame of `Term<T>` registers only
+    `Term<T>`. Now the frames of `Term<T>` also register `Term<Leaf>`.
+
+  decycle reads a call on `Self` from the body. A call is on `Self` when its receiver is `self`
+  (also behind `*`, `&` or `&mut`, or through a local bound to it), a value of the impl's own type
+  (`Self(..)`, `A(x)`), or when its qualified type or first argument is. A call on another member
+  (`B.step(n)`, `<B as Tr>::f(b)`) or on a closure's parameter goes down a bound: the three-member
+  cycle of the entry above, with `A`'s body calling `b.count()` on its `B` fields, runs. A call on a
+  field of `self`, one that names no type, or one inside a macro whose expansion decycle cannot see
+  may be on `Self`, and an error it leads to points at the call and asks for its qualified path. One
+  call of the cycle's methods either calls `Self` or goes down a bound, never both. Cycles whose
+  frames all register what they call emit the same code as before.
 
 ## [0.9.2] — 2027-01-02
 

@@ -351,17 +351,44 @@ message, which does not affect other cycles or threads:
 - a **generic method** reached from a **non-generic** caller, when no frame of that instantiation
   ran on this thread before the floor. The type argument is chosen inside the caller's body, so no
   frame can name it ("re-entry fn not registered"). A caller with the same generics works;
-- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`).
+- an impl whose cyclic bound is on a **bare type parameter** (`impl<T: Cb> Ca for Wrap<T>`), called
+  at a type that no bound in the module names (`Wrap<Wrap<Wrap<Leaf>>>`), when the floor comes two
+  or more ranks below the call with only the frames of such impls in between. Their frames register
+  nothing, and the public impl the call enters registers its own fn and its parameter's
+  (`Wrap<Wrap<Leaf>>: Cb`), so a floor one rank down is covered. A wrapper that a bound names, such
+  as `Wrap<Leaf>: Ca` or `(B, Leaf): Loop`, is registered by the frame of that bound, with each type
+  below it. A public call at such a wrapper that would reach a floor through wrapper frames alone
+  is a compile error (see below).
 
 In the last case, the cycle still has no depth limit through its other impls.
+
+Two limits of the registry hold for every shape:
+
+- **Another thread.** The registry is per thread. A ranked body that calls into the cycle on another
+  thread (`std::thread::scope(|s| { s.spawn(|| b.count()); })`) finds none of this thread's entries
+  there, and can panic at the floor with "re-entry fn not registered".
+- **Two types of one name: unsound.** An entry is keyed by the `type_name` of a marker type and a
+  fingerprint of sizes and alignments. Two types with the same `type_name` and the same size and
+  alignment get the same key, such as two block-local `struct S` in one fn (`struct S(Box<usize>)`
+  and `struct S(usize)`). Then one can find the other's re-entry fn, and a call runs the wrong impl:
+  a wrong result, or memory unsafety (a SIGSEGV from safe code). Give such types distinct names, or
+  put them in modules of their own, or set `support_infinite_cycle = false` (with a `recurse_level`
+  deep enough for your data), so that no registry is used.
 
 **Side bounds of the impls a frame reaches.** A frame registers the re-entry fn of each impl its
 bounds reach, which it can only if its own impl states that impl's side bounds. decycle copies them
 over along the bounds, with the parameters renamed, `for<..>` bounds and bounds on `Self` included.
 It cannot copy a trait bound that names a lifetime or a const parameter of the other impl, a
-projection (`T::Out`), or an opt-out bound by path. Then that registration is left out. If a run
-past the floor could reach the impl before any frame registered its fn, decycle reports an error at
-the bound instead of a panic at run time, with the side bound to add:
+projection (`T::Out`), or an opt-out bound by path. A frame also cannot register an impl that
+covers the bound only at some types: with `impl<T> Tr<(T, u8)> for B`, `B: Tr<V>` holds only when
+`V` is a pair. Then that registration is left out, and another frame registers the fn where it can:
+one further up the cycle, at the types the descent reaches there, or, for an impl's own fn, its
+public impl when a call enters the cycle there. decycle follows each descent from a public entry at
+`recurse_level`: through the bounds, calls on `Self`, supertrait methods called on another member,
+and the wrappers the module implements. A public call at a wrapper that a bound names
+(`Tr::f(&Some(Box::new(expr)))` with `Option<Box<Expr>>: Tr`) is such an entry too. If a run past
+the floor could reach an impl before any frame registered its fn, decycle reports an error at the
+bound instead of a panic at run time, with the side bound to add:
 
 ```text
 error: decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not
@@ -370,6 +397,23 @@ error: decycle: past the floor, a call here finds no re-entry fn and panics: thi
          = help: add `crate::m::Leaf: Loop` to this impl's `where` clause, or set
            `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)
 ```
+
+A note names the impl at which such a run enters the cycle, and, where there is one, the
+`recurse_level` from which a frame that registers the fn always comes first. For a public call at a
+wrapper, the error is at the bound that names the wrapper; raising `recurse_level` as it says puts
+a frame of a cycle member first.
+
+decycle reads a call on `Self` from the body. A call is on `Self` when its receiver is `self`,
+`*self`, `&self` or `&mut self`, a local bound to one of them (`let s = &*self;`), or a value of the
+impl's own type (`Self(..)`, `A(x)`, `Self::new()`), or when its qualified type or first argument is
+(`<Self as Tr>::f(..)`, `Tr::f(self)`). A call on another member (`B.step(n)`, `<B as Tr>::f(b)`) or
+on a closure's parameter goes down a bound, and a body with a single call of the cycle's methods
+either calls `Self` or goes down a bound, never both. A call on a field of `self` (which may be a
+`Box<Self>`), one that names no type (`Tr::f()`), or one inside a macro whose expansion decycle
+cannot see may be on `Self`. If that makes a run unsafe, the error points at the call: write its
+qualified path (`<B as Tr>::f(..)`). A value of the impl's own type that decycle does not see as one
+(a closure's parameter of type `&Box<Self>`) is read as a call down a bound; call it as
+`<Self as Tr>::f(..)` there.
 
 **At the floor (`support_infinite_cycle = false`).** Nothing is emitted for run time; this is the
 zero-cost mode. A call that recurses deeper than `recurse_level` panics with "decycle: cycle limit
@@ -420,10 +464,13 @@ stays as written and gets the premise `crate::other::Leaf: Loop`. The impl namin
 gets `B`'s side bounds, since the pair's impl bounds `X`, as it would for `B: Loop`. A part that
 the module implements too is read through its own impl: `Pair<Group<Open, B, Close>, Leaf>: Loop`
 gets premises on `Open`, `Close` and `Leaf`. Under a `for<..>` binder only the wrapper's own parts
-get premises, and a part that is a projection (`<H as Delims>::Open`) gets none. The ranked engine
-cannot rank a call through either, so the bound fails with `E0277`; use `#[decycle(structural)]`
-there. Do not also write the wrapped bound by the trait's path (`Pair<B, Leaf>: crate::m::Loop`):
-it names `B`, so rustc proves it through `B`'s impl, which is the cycle again (`E0275`).
+get premises: the bound fails with `E0277` until you write the others by hand
+(`for<'r> Pair<&'r B, &'r Leaf>: Loop` with `impl<'x, X: Loop> Loop for &'x X` needs
+`crate::other::Leaf: Loop`), and then it runs past the floor as without a binder. A part that is a
+projection (`<H as Delims>::Open`) gets no premise, and the ranked engine cannot rank a call through
+it, so the bound fails with `E0277`; use `#[decycle(structural)]` there. Do not also write the
+wrapped bound by the trait's path (`Pair<B, Leaf>: crate::m::Loop`): it names `B`, so rustc proves
+it through `B`'s impl, which is the cycle again (`E0275`).
 
 </details>
 

@@ -262,6 +262,15 @@ pub mod __reentry {
         // The value is a `*const ()`, not a `usize`: a fn pointer cast through an integer loses its
         // provenance, and calling it is undefined behavior (miri reports it). A raw pointer is fine
         // here because the map never leaves its thread.
+        //
+        // Two limits, which the README states too:
+        // - The map is per thread. A cyclic call made on another thread finds none of this
+        //   thread's entries, and its floor panics ("re-entry fn not registered").
+        // - The key is not unique. `type_name` does not tell apart two types of one name, such as
+        //   two block-local `struct S` in one fn, and the fingerprint sees only sizes and
+        //   alignments. Two such types of the same layout share a key, and a floor can call the
+        //   other's re-entry fn: the wrong impl runs, which is memory-unsafe. Distinct names, or
+        //   `support_infinite_cycle = false`, avoid it.
         thread_local! {
             static REG: RefCell<HashMap<(&'static str, u64), *const ()>> = RefCell::new(HashMap::new());
             /// Undo log for [`Registration`]. Each registration appends the entry it replaced; a
@@ -275,9 +284,11 @@ pub mod __reentry {
         /// Restores the entries replaced in one registration scope when it drops, also on unwind.
         /// [`scope`] returns it, and the generated prologue holds it for the rest of the body.
         ///
-        /// Keys can collide: two same-layout closures in one function share a `type_name`.
-        /// Without the restore, a nested descent could overwrite the slot, and the outer frame's
-        /// floor would call the wrong fn (wrong results, or a segfault).
+        /// Keys can collide: two same-layout closures in one function share a `type_name`, and so
+        /// do two same-layout block-local types of one name. Without the restore, a nested descent
+        /// could overwrite the slot, and the outer frame's floor would call the wrong fn (wrong
+        /// results, or a segfault). The restore does not help when both types are live on one
+        /// descent; only the closure case is rejected (`assert_key_encodable`).
         ///
         /// An entry that *created* its slot stays after the drop, on purpose. A bare-param
         /// `impl<T: Cb> Ca for Wrap<T>` is unbounded only once an earlier call has registered its
@@ -318,9 +329,10 @@ pub mod __reentry {
             }
         }
 
-        /// Whether this `type_name` names exactly one type. rustc names every closure and `async`
-        /// block in a function `{{closure}}`, so two of them would share a key. Other names
-        /// (named fns, fn pointers, named types) are unique.
+        /// Whether this `type_name` may name exactly one type. rustc names every closure and
+        /// `async` block in a function `{{closure}}`, so two of them would share a key. Other names
+        /// usually name one type, but not always: two block-local `struct S` in one fn are both
+        /// `crate::f::S`, and this check cannot see that.
         fn key_is_nameable(name: &str) -> bool {
             !name.contains("{{closure}}")
         }

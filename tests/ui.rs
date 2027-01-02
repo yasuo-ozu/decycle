@@ -4506,6 +4506,408 @@ mod growth {
     }
 }
 
+/// Runs past the floor that would find no re-entry fn. Each of these compiled, and then panicked
+/// there ("re-entry fn not registered before the floor was reached"). The shapes that now run are
+/// in `tests/ranked_floor_coverage.rs`.
+mod floor_coverage {
+    use subcrate::subcrate;
+
+    // `B` implements `Tr` only at `(T, u8)`, so `X` cannot register `A`'s fn (`A: Tr<V>` needs
+    // `B: Tr<V>`), nor `A` `B`'s. At `recurse_level = 1` a run that enters at `X` meets `A`'s floor
+    // at once, and one that enters at `A` meets `B`'s. From `recurse_level = 3` on, a frame of `B`,
+    // which registers both, always comes first (`tests/ranked_floor_coverage.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call here finds no re-entry fn and panics: this impl cannot register the re-entry fn, since no impl matches `B: Tr<V>` for every `V`, and no frame above it is sure to register it first",
+        should_error = "narrow the bound to what an impl covers, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)",
+        should_error = "the impls that may match it cover only `B: Tr<(T, u8)>`",
+        should_error = "a run that enters the cycle at `X: Tr<V>` gets there with no frame registering it",
+        should_error = "from `recurse_level = 3` on, a frame that registers it comes first",
+        error_count = 2
+    )]
+    mod ranked_floor_general_bound {
+        #[decycle::decycle(recurse_level = 1)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<V> {
+                fn count(&self) -> usize;
+            }
+            pub struct X(pub Option<Box<A>>);
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<X>>);
+            impl<V> Tr<V> for X
+            where
+                A: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |a| <A as Tr<V>>::count(a))
+                }
+            }
+            impl<V> Tr<V> for A
+            where
+                B: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| <B as Tr<V>>::count(b))
+                }
+            }
+            impl<T> Tr<(T, u8)> for B
+            where
+                X: Tr<(T, u8)>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |x| <X as Tr<(T, u8)>>::count(x))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same with two members: only `A`'s frames can register `A`'s fn, and at
+    // `recurse_level = 1` a run that enters at `X` has none above `A`'s floor. At the default
+    // level it runs.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call here finds no re-entry fn and panics: this impl cannot register the re-entry fn, since no impl matches `A: Tr<V>` for every `V`, and no frame above it is sure to register it first",
+        should_error = "the impls that may match it cover only `A: Tr<Vec<V>>`",
+        should_error = "from `recurse_level = 2` on, a frame that registers it comes first",
+        should_spanned = "A",
+        error_count = 1
+    )]
+    mod ranked_floor_general_bound_two {
+        #[decycle::decycle(recurse_level = 1)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<V> {
+                fn count(&self) -> usize;
+            }
+            pub struct X(pub Option<Box<A>>);
+            pub struct A(pub Option<Box<X>>);
+            impl<V> Tr<V> for X
+            where
+                A: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |a| <A as Tr<V>>::count(a))
+                }
+            }
+            impl<V> Tr<Vec<V>> for A
+            where
+                X: Tr<Vec<V>>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |x| <X as Tr<Vec<V>>>::count(x))
+                }
+            }
+        }
+
+        fn main() {
+            use m::Tr;
+            let x = m::X(Some(Box::new(m::A(None))));
+            <m::X as Tr<Vec<u8>>>::count(&x);
+        }
+    }
+
+    // `B` cannot register `A`'s fn (the premise `&'a str: Clone` names `A`'s lifetime, so it is not
+    // copied over), and `A`'s frames, which can, are not above every call on `B`: `B` calls itself
+    // first. A run that enters at `B` with `n = 14` calls itself 9 times, then `A` at the floor.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state `&'a str: Clone`, which proving this bound needs, so it cannot register the re-entry fn",
+        should_error = "a run that enters the cycle at `B: Tr` gets there with no frame registering it",
+        should_spanned = "A",
+        error_count = 1
+    )]
+    mod ranked_floor_self_call {
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self, n: usize) -> usize;
+            }
+            pub struct A(pub Box<B>);
+            pub struct B(pub usize);
+            impl<'a> Tr for A
+            where
+                B: Tr,
+                &'a str: Clone,
+            {
+                fn f(&self, n: usize) -> usize {
+                    self.0.f(n) + 1
+                }
+            }
+            impl Tr for B
+            where
+                A: Tr,
+            {
+                fn f(&self, n: usize) -> usize {
+                    if n == 0 {
+                        self.0
+                    } else if n > 5 {
+                        B(self.0).f(n - 1) + 1
+                    } else {
+                        A(Box::new(B(self.0))).f(n - 1)
+                    }
+                }
+            }
+        }
+
+        fn main() {
+            use m::Tr;
+            m::B(7).f(14);
+        }
+    }
+
+    // `X`'s frame calls `A.base()`, which its bound `A: Eval` carries through the supertrait. It
+    // registers `A: Eval`, but not `A: Base`: that impl needs `&'a str: Clone`, which names its own
+    // lifetime.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call through this bound finds no re-entry fn for `A: Base` and panics: this impl does not state `&'a str: Clone`, which proving it needs, so it cannot register the re-entry fn",
+        should_spanned = "A",
+        error_count = 1
+    )]
+    mod ranked_floor_supertrait_call {
+        #[decycle::decycle(recurse_level = 1)]
+        pub mod m {
+            #[decycle]
+            pub trait Base {
+                fn base(&self, n: u32) -> u32;
+            }
+            #[decycle]
+            pub trait Eval: Base {
+                fn eval(&self, n: u32) -> u32;
+            }
+            pub struct X;
+            pub struct A;
+            impl Base for X
+            where
+                A: Eval,
+            {
+                fn base(&self, n: u32) -> u32 {
+                    n
+                }
+            }
+            impl Eval for X
+            where
+                A: Eval,
+            {
+                fn eval(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.base(n - 1) + 1
+                    }
+                }
+            }
+            impl<'a> Base for A
+            where
+                X: Eval,
+                &'a str: Clone,
+            {
+                fn base(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        X.eval(n - 1) + 1
+                    }
+                }
+            }
+            impl Eval for A
+            where
+                X: Eval,
+            {
+                fn eval(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        X.eval(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        fn main() {
+            use m::Eval;
+            m::X.eval(30);
+        }
+    }
+
+    // A public call at `Option<Box<Expr>>`, which `Stmt`'s bound names, runs only wrapper frames
+    // down to `Expr`: at `recurse_level = 2`, `Expr`'s floor comes below `Box<Expr>`'s frame. The
+    // final impl of `Option` registers its own fn and `Box<Expr>`'s, not `Expr`'s, and the wrapper
+    // frames register nothing. At 1 and from 3 on it runs (`tests/ranked_floor_coverage.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a run that enters the cycle at `Option<Box<Expr>>: Tr` finds no re-entry fn for `Expr: Tr` and panics: the frames of the wrappers in between register nothing, and the wrapper's own impl registers only its own fn and those of the types one rank down",
+        should_error = "set `recurse_level = 3` or more, so that a frame of a cycle member comes first, or set `support_infinite_cycle = false` to stop at a fixed depth (`recurse_level`)",
+        should_spanned = "Option<Box<Expr>>",
+        error_count = 1
+    )]
+    mod ranked_floor_wrapper_entry {
+        #[decycle::decycle(recurse_level = 2)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> usize;
+            }
+            impl<T: Tr> Tr for Option<T> {
+                fn f(&self) -> usize {
+                    self.as_ref().map_or(0, |x| x.f())
+                }
+            }
+            impl<T: Tr> Tr for Box<T> {
+                fn f(&self) -> usize {
+                    (**self).f()
+                }
+            }
+            pub struct Expr(pub Option<Box<Expr>>);
+            impl Tr for Expr
+            where
+                Box<Expr>: Tr,
+            {
+                fn f(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| b.f())
+                }
+            }
+            pub struct Stmt(pub Option<Box<Expr>>);
+            impl Tr for Stmt
+            where
+                Option<Box<Expr>>: Tr,
+            {
+                fn f(&self) -> usize {
+                    1 + self.0.f()
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The `ranked_floor_general_bound` cycle, with `A`'s body calling `B` through a macro decycle
+    // cannot see into. Such a call may be on `Self`, and on `Self` it would find no re-entry fn.
+    // The error is at the call, and says to write the qualified path. Called as `b.count()`, it
+    // runs (`tests/ranked_floor_coverage.rs`).
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call on `Self` here finds no re-entry fn for `A: Tr<V>` and panics",
+        should_error = "decycle cannot tell which type this call goes to (it names no type, or it is inside a macro whose expansion decycle cannot see), so it reads it as a call on `Self`: if it calls another member, write its qualified path (`<B as Tr>::count(..)`)",
+        should_spanned = "count_of!(b)"
+    )]
+    mod ranked_floor_self_call_site {
+        macro_rules! count_of {
+            ($b:expr) => {
+                $b.count()
+            };
+        }
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<V> {
+                fn count(&self) -> usize;
+            }
+            pub struct X(pub Option<Box<A>>);
+            pub struct A(pub Option<Box<B>>);
+            pub struct B(pub Option<Box<X>>);
+            impl<V> Tr<V> for X
+            where
+                A: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |a| <A as Tr<V>>::count(a))
+                }
+            }
+            impl<V> Tr<V> for A
+            where
+                B: Tr<V>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |b| count_of!(b))
+                }
+            }
+            impl<T> Tr<(T, u8)> for B
+            where
+                X: Tr<(T, u8)>,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |x| <X as Tr<(T, u8)>>::count(x))
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // `A` names the pair the module implements, and the pair's frames register nothing, so `A`
+    // registers the types of its chain: the pair and `B`. It cannot: `B`'s impl needs
+    // `&'a str: Clone`, which names `B`'s own lifetime. At the default level a run that enters at
+    // `A` meets the pair's floor with nothing registered.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: past the floor, a call here finds no re-entry fn and panics: this impl does not state `&'a str: Clone`, which proving this bound needs, so it cannot register the re-entry fn",
+        should_error = "a run that enters the cycle at `A: Loop` gets there with no frame registering it",
+        should_spanned = "(B, crate::other::Leaf)",
+        error_count = 1
+    )]
+    mod ranked_floor_wrapper_part {
+        pub mod other {
+            pub struct Leaf;
+        }
+
+        #[decycle::decycle]
+        pub mod m {
+            #[decycle]
+            pub trait Loop {
+                fn step(&self, n: u32) -> u32;
+            }
+            pub struct A;
+            pub struct B;
+            impl<X: Loop, Y: Loop> Loop for (X, Y) {
+                fn step(&self, n: u32) -> u32 {
+                    self.0.step(n) + self.1.step(n)
+                }
+            }
+            impl Loop for A
+            where
+                (B, crate::other::Leaf): Loop,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        (B, crate::other::Leaf).step(n - 1)
+                    }
+                }
+            }
+            impl<'a> Loop for B
+            where
+                A: Loop,
+                &'a str: Clone,
+            {
+                fn step(&self, n: u32) -> u32 {
+                    if n == 0 {
+                        0
+                    } else {
+                        A.step(n - 1) + 1
+                    }
+                }
+            }
+        }
+
+        impl m::Loop for other::Leaf {
+            fn step(&self, _: u32) -> u32 {
+                100
+            }
+        }
+
+        fn main() {
+            use m::Loop;
+            m::A.step(40);
+        }
+    }
+}
+
 /// Programs that must compile, and run. Without a build script, subcrate can check only a case that
 /// fails to compile, so these are plain modules of this test crate, and each has a `#[test]`.
 mod pass {

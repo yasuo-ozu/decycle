@@ -23,9 +23,12 @@
 //! coherence no other impl applies), and `J` demands those premises. A wrapped bound
 //! (`Box<Term>: Size<T>`) reaches a member through the wrapper's impl. When that impl is in the
 //! module, the structural engine follows only what it demands (`wrapper_demands`), so an impl that
-//! needs nothing of its argument passes on nothing. A wrapper whose impl is outside the module is
-//! taken to need every member inside it. A lifetime the bound binds (`for<'a> Term<'a>: Size<T>`)
-//! is bound on the premise too.
+//! needs nothing of its argument passes on nothing. In the ranked engine such a wrapper is itself a
+//! member, reached by its bound. Its bounds on its own parameters name no particular impl, so the
+//! engine adds them as further edges in the reaching impl's terms (`parameter_demands`):
+//! `Keep<Term>: Size<T>` also reaches `Term`. A wrapper whose impl is outside the module is taken
+//! to need every member inside it. A lifetime the bound binds (`for<'a> Term<'a>: Size<T>`) is
+//! bound on the premise too.
 //!
 //! A premise that cannot be said in `I`'s terms is skipped, never copied as written: a parameter
 //! of `J` the match leaves open, a name `I` shadows with a parameter, a projection `T::Out` whose
@@ -882,6 +885,33 @@ pub(crate) fn wrapper_demands(
     tb: &TraitBound,
     impls: &[&ItemImpl],
 ) -> Option<Vec<PredicateType>> {
+    demands(receiver, pt, tb, impls, false)
+}
+
+/// The bounds that the impls among `impls` matching `pt`'s type, for the bound `tb` of
+/// `receiver`'s predicate `pt` (`Self` resolved), put on their own type parameters, in
+/// `receiver`'s terms. With `impl<T, X: Size<T>> Size<T> for Keep<X>`, `Keep<Term>: Size<T>` gives
+/// `Term: Size<T>`. Such a bound names no particular impl in its own impl. It reaches one only
+/// through a bound that fixes the parameter, as `pt` does. A bound that cannot be said in
+/// `receiver`'s terms is left out.
+pub(crate) fn parameter_demands(
+    receiver: &ItemImpl,
+    pt: &PredicateType,
+    tb: &TraitBound,
+    impls: &[&ItemImpl],
+) -> Vec<PredicateType> {
+    demands(receiver, pt, tb, impls, true).unwrap_or_default()
+}
+
+/// `wrapper_demands`, or with `params_only` only the bounds on a bare type parameter of the
+/// matching impl.
+fn demands(
+    receiver: &ItemImpl,
+    pt: &PredicateType,
+    tb: &TraitBound,
+    impls: &[&ItemImpl],
+    params_only: bool,
+) -> Option<Vec<PredicateType>> {
     let trait_ident = bare_ident(&tb.path)?;
     let receiver_params = Params::of(receiver);
     let binder: Vec<Lifetime> = binder_lifetimes(pt.lifetimes.as_ref())
@@ -908,6 +938,7 @@ pub(crate) fn wrapper_demands(
             continue;
         }
         found = true;
+        let type_params = crate::names::type_param_idents(&w.generics);
         let mut singles = inline_bound_predicates(w);
         for pred in w.generics.where_clause.iter().flat_map(|wc| &wc.predicates) {
             singles.extend(split(pred));
@@ -918,6 +949,12 @@ pub(crate) fn wrapper_demands(
             };
             if !matches!(one.bounds.first(), Some(TypeParamBound::Trait(b))
                 if matches!(b.modifier, TraitBoundModifier::None))
+            {
+                continue;
+            }
+            if params_only
+                && !matches!(&one.bounded_ty, Type::Path(TypePath { qself: None, path })
+                    if path.get_ident().is_some_and(|i| type_params.contains(i)))
             {
                 continue;
             }

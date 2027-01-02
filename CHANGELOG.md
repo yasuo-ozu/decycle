@@ -103,6 +103,30 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   copied as written only along bounds that map each parameter it names to the parameter of the
   same name. Otherwise it is carried along the bounds with the parameters mapped, as before. Giving
   the parameters different names was the workaround.
+- **Ranked: a bound on a named wrapper the module implements gives its other parts premises.**
+  Take `impl<A, T: Tr<A>, P: Tr<A>> Tr<A> for Pair<T, P>` in the module, and
+  `impl<A> Tr<A> for List where Pair<Item, crate::other::Sep>: Tr<A>`, where `Sep` implements
+  `Tr<u8>` only. A wrapper that the module implements has a ranked impl, so the engine kept the
+  bound as written, but unlike a tuple it added no premise for the parts outside the cycle. The
+  module failed with `E0277` (`Sep: Tr<A>`), and writing `crate::other::Sep: Tr<A>` by hand was the
+  workaround. Now `List`'s impl gets what the wrapper's impl needs of those parts, as for a tuple.
+  A part that the module implements too is read through its own impl
+  (`Pair<Group<Open, Item, Close>, Sep>` gives `Open`, `Close` and `Sep`), also inside a tuple
+  (`(Pair<Item, Sep>, u8)`). Under a `for<..>` binder only the wrapper's own parts get premises,
+  and a part that is a projection (`<H as Delims>::Open`) gets none: the ranked engine cannot rank
+  a call through either, so those still fail with `E0277`.
+- **Ranked: a wrapper the module implements passes on its members' premises.** Take
+  `impl<T, X: Size<T>> Size<T> for Keep<X>` and `impl<T> Size<T> for Expr where Keep<Term>: Size<T>`
+  in the module, on a cycle with `impl<T> Size<T> for Term where Expr: Size<T>, T: Clone`. Premise
+  sharing stopped at `Keep`'s impl, whose bound on `X` names no particular impl. So `Expr`'s impl
+  did not get `Term`'s `T: Clone`, and the module failed with `E0277` (`T: Clone`). The structural
+  engine compiled it, and writing `T: Clone` on `Expr` was the workaround. Now the bounds a reached
+  impl puts on its own parameters are followed in the terms of the bound that reaches it
+  (`Term: Size<T>` here), also through another trait (`impl<T, X: Other<T>> Size<T> for Via<X>`),
+  a wrapper inside a wrapper, or a tuple the module implements. They only carry premises: such a
+  bound is never added to the impl. With the fix above, the generic issue shape
+  (`Pair<Item<S>, Sep>: Tr<A>`, where `Item`'s impl needs `Leaf: Tr<A>`) compiles without any
+  premise written by hand.
 
 ## [0.9.2] — 2027-01-02
 

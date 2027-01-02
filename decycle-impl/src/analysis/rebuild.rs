@@ -95,12 +95,14 @@ use template_quote::{quote, ToTokens};
 /// per `#[cfg]`, say) take the nodes of that header in order, the order in which `analyze_items`
 /// makes them; when there is one node, each such impl takes it. Other items are left as written.
 ///
-/// An error if a node has an empty self type or trait, or if, among the nodes with
-/// `in_module = true`, one has a self type that is not a path, two or more have one whole header
-/// but the module has another number of impls with it, one spelled by path is on a cycle, two types
-/// spelled bare or two traits have the same last segment (they would be spelled alike), or a trait
-/// is not the trait its last segment names in the module. The errors about one module are reported
-/// together, as far as they can be.
+/// An error if a node has an empty self type or trait, or is written as a bound but does not parse
+/// as a where predicate (a hand-built `Type::Verbatim`, say), or if, among the nodes with
+/// `in_module = true`, one has a self type that is not a path, one has a header that no impl of the
+/// module has (the impl was changed after the graph was built, say), two or more have one whole
+/// header but the module has another number of impls with it, one spelled by path is on a cycle,
+/// two types spelled bare or two traits have the same last segment (they would be spelled alike),
+/// or a trait is not the trait its last segment names in the module. The errors about one module
+/// are reported together, as far as they can be.
 ///
 /// On an error, the result is what `process_module_with_graph` emits instead:
 /// [`with_module_as_given`].
@@ -126,7 +128,7 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
             bounded[*to] = true;
         }
     }
-    check_nodes(&nodes)?;
+    check_nodes(&nodes, &bounded)?;
     // Each `in_module = true` node, with the path of its self type.
     let impls = || {
         nodes
@@ -219,21 +221,30 @@ fn rewrite(module: &mut ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<(
         let nodes_of = &by_header[header];
         let impls_of = impls_by_header.get(header).map_or(&[][..], Vec::as_slice);
         match nodes_of[..] {
-            [n] => matched.extend(impls_of.iter().map(|&k| (k, n))),
+            [n] if !impls_of.is_empty() => matched.extend(impls_of.iter().map(|&k| (k, n))),
             _ if nodes_of.len() == impls_of.len() => {
                 matched.extend(impls_of.iter().copied().zip(nodes_of.iter().copied()))
             }
             _ => {
-                let node = &nodes[nodes_of[1]];
+                let node = &nodes[nodes_of[impls_of.len().min(nodes_of.len() - 1)]];
                 let self_path = path_of(&node.ty).expect("checked in check_nodes");
                 let header = header_written(&node.generics.params, self_path, &node.trait_path);
-                let message = format!(
-                    "decycle: the graph has {} nodes with `in_module = true` and the header \
-                     `{header}`, but the module has {} impls with it; the nodes of one header are \
-                     matched to its impls in order, so there must be as many of each",
-                    nodes_of.len(),
-                    impls_of.len()
-                );
+                let message = if impls_of.is_empty() {
+                    format!(
+                        "decycle: the graph has a node with `in_module = true` and the header \
+                         `{header}`, but the module has no impl with it; a node is matched to \
+                         the impl with its whole header, token for token, so build the graph \
+                         from the impls as they are given"
+                    )
+                } else {
+                    format!(
+                        "decycle: the graph has {} nodes with `in_module = true` and the header \
+                         `{header}`, but the module has {} impls with it; the nodes of one header \
+                         are matched to its impls in order, so there must be as many of each",
+                        nodes_of.len(),
+                        impls_of.len()
+                    )
+                };
                 errors.push(syn::Error::new(node.ty.span(), message));
             }
         }
@@ -364,7 +375,9 @@ fn rewrite_impl(
 
     let mut predicates: Vec<WherePredicate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let bounds = bounds.iter().map(|b| located_at(b, here));
+    let bounds = bounds
+        .iter()
+        .map(|b| located_at(b, here).expect("check_nodes checks that each bound parses again"));
     let premises = nodes[n].generics.where_clause.iter();
     let premises = premises.flat_map(|w| w.predicates.iter().cloned());
     for pred in premises.chain(bounds) {
@@ -396,9 +409,11 @@ impl Errors {
     }
 }
 
-/// An error if a node cannot be written: one with an empty self type or trait, or one with
-/// `in_module = true` whose self type is not a path.
-fn check_nodes(nodes: &[ObligationNode]) -> syn::Result<()> {
+/// An error if a node cannot be written: one with an empty self type or trait, one with
+/// `in_module = true` whose self type is not a path, or one that a bound is written for (`bounded`)
+/// whose `ty: trait_path`, under its binder, does not parse as a where predicate (a
+/// `Type::Verbatim` of other tokens, say).
+fn check_nodes(nodes: &[ObligationNode], bounded: &[bool]) -> syn::Result<()> {
     for (i, node) in nodes.iter().enumerate() {
         let empty = if is_empty_type(&node.ty) {
             Some("self type")
@@ -427,6 +442,19 @@ fn check_nodes(nodes: &[ObligationNode]) -> syn::Result<()> {
                 ),
             ));
         }
+        let bare_trait = Path::from(node.trait_path.segments.last().cloned().expect("checked"));
+        if bounded[i] && located_at(&predicate(node, bare_trait), Span::call_site()).is_none() {
+            return Err(syn::Error::new(
+                node.ty.span(),
+                format!(
+                    "decycle: node {i} of the graph, `{}: {}`, is written as a bound, but it does \
+                     not parse as a where predicate; a node's self type must be a type that can \
+                     be the bounded type of one",
+                    written(&node.ty),
+                    PathKey::from_ref(&node.trait_path)
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -449,7 +477,9 @@ fn predicate(node: &ObligationNode, trait_path: Path) -> WherePredicate {
 
 /// `pred` with each token located at `here`, its name resolution kept (`Span::located_at`): a
 /// diagnostic about it points at `here`, and `$crate` or a macro's hygiene still resolve as before.
-fn located_at(pred: &WherePredicate, here: Span) -> WherePredicate {
+/// `None` when the moved tokens do not parse as a where predicate again, which [`check_nodes`]
+/// rules out for the bounds that are written.
+fn located_at(pred: &WherePredicate, here: Span) -> Option<WherePredicate> {
     fn relocate(stream: TokenStream, here: Span) -> TokenStream {
         stream
             .into_iter()
@@ -466,8 +496,7 @@ fn located_at(pred: &WherePredicate, here: Span) -> WherePredicate {
             })
             .collect()
     }
-    syn::parse2(relocate(pred.to_token_stream(), here))
-        .expect("a where predicate parses again after its tokens are moved")
+    syn::parse2(relocate(pred.to_token_stream(), here)).ok()
 }
 
 /// What names mean in the module, as far as the rebuild needs: the traits it declares, the traits

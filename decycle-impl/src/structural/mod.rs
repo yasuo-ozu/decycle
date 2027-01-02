@@ -70,7 +70,9 @@ pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) ->
 /// (`#[decycle] use path::to::__tramp_Tr as Tr;`), which is taken for any trait named `Tr` unless
 /// the module declares a trait `Tr` itself, or a `use` without `#[decycle]` binds `Tr` to another
 /// path (a compile error). A path to the module's own trait through the crate (`crate::ast::Tr` in
-/// `mod ast`) is not taken for it. `analyze_items` makes an edge to an `in_module = true` node only for a bound
+/// `mod ast`) is not taken for it. An `in_module = true` node whose
+/// header no impl has, and a node written as a bound that does not parse as a where predicate, are
+/// compile errors. `analyze_items` makes an edge to an `in_module = true` node only for a bound
 /// spelled as its self type and trait; a hand-built graph should too. The impl's own where clause
 /// is not read. A bound on a type parameter that spells a node's trait by path is copied as
 /// written, and the engine reads it as an opt-out; spell such a bound bare. A bound on a projection

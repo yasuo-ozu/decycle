@@ -919,8 +919,8 @@ fn only_an_in_module_true_nodes_whole_header_is_matched() {
         vec![
             node(
                 true,
-                parse_quote!(<U>),
-                parse_quote!(Expr<U>),
+                parse_quote!(<T>),
+                parse_quote!(Expr<T>),
                 parse_quote!(self::Tr),
             ),
             node(
@@ -935,13 +935,45 @@ fn only_an_in_module_true_nodes_whole_header_is_matched() {
     let expected: ItemMod = parse_quote! {
         mod m {
             pub trait Tr {}
-            impl<T> self::Tr for Expr<T> where u8: Copy {}
+            impl<T> Tr for Expr<T> {}
             impl self::Tr for Stmt where u16: Copy {}
         }
     };
     assert_eq!(
         expanded_with(&g, module),
         expected.to_token_stream().to_string()
+    );
+}
+
+/// An `in_module = true` node whose header no impl of the module has is an error: here the node
+/// says `<U>` where the impl says `<T>`, as when a caller changes a header after building the
+/// graph. Such a node used to be left out without a word, its impl emitted as written, so the
+/// cycle the caller meant to hand over was not.
+#[test]
+fn an_in_module_true_node_with_no_impl_is_an_error() {
+    let module: ItemMod = parse_quote! {
+        mod m {
+            #[decycle] pub trait Tr {}
+            impl<T> Tr for Expr<T> where Stmt: Tr {}
+            impl Tr for Stmt where Expr<u8>: Tr {}
+        }
+    };
+    let items = &module.content.as_ref().unwrap().1;
+    let mut g = analyze_items(items, &traits(&[parse_quote!(Tr)]), peel_generic_args);
+    g.scope_mut(|mut ctx| {
+        let first = ctx.node_indices().next().unwrap().to_ix();
+        ctx.node_mut(first).generics = parse_quote!(<U>);
+        ctx.node_mut(first).ty = parse_quote!(Expr<U>);
+    });
+    let out = expanded_with(&g, module);
+    assert!(
+        out.contains(
+            "decycle: the graph has a node with `in_module = true` and the header \
+             `impl<U> Tr for Expr<U>`, but the module has no impl with it; a node is matched to \
+             the impl with its whole header, token for token, so build the graph from the impls \
+             as they are given"
+        ),
+        "{out}"
     );
 }
 
@@ -1025,6 +1057,30 @@ fn a_malformed_graph_is_an_error() {
             "decycle: node 0 of the graph has `in_module = true` and the self type `[Expr; 2]`, \
              which is not a path; an impl of the module is a node only when its self type is a \
              path",
+        ),
+        // It used to be left out.
+        (
+            hand_built(vec![node_true(parse_quote!(Leaf))], &[]),
+            "decycle: the graph has a node with `in_module = true` and the header \
+             `impl Tr for Leaf`, but the module has no impl with it",
+        ),
+        // A bound that does not parse again. It used to panic.
+        (
+            hand_built(
+                vec![
+                    node_true(parse_quote!(Expr)),
+                    node(
+                        false,
+                        Default::default(),
+                        Type::Verbatim(quote::quote!(Stmt extra)),
+                        parse_quote!(Tr),
+                    ),
+                ],
+                &[(0, 1)],
+            ),
+            "decycle: node 1 of the graph, `Stmt extra: Tr`, is written as a bound, but it does \
+             not parse as a where predicate; a node's self type must be a type that can be the \
+             bounded type of one",
         ),
     ];
     for (g, message) in cases {

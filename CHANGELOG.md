@@ -150,9 +150,11 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   none (`<Alias as Proj>::Y: Tr`, with `Y = Stmt`) is no cycle bound to them, even when a custom
   `peel` puts it in the graph (`E0275`); `<Wrap<Stmt> as Proj>::Y: Tr` works. Impls with one header
   (one per `#[cfg]`, say) are one node each, and take the nodes of that header in order; two or
-  more such nodes and another number of such impls are a compile error. A malformed hand-built
-  graph (a node with an empty type or trait, an `in_module = true` node whose type is not a path)
-  is a compile error too. Each such error comes with the module as given, its `#[decycle]` markers
+  more such nodes and another number of such impls are a compile error, and so is an
+  `in_module = true` node whose header no impl has (one changed after the graph was built, say). A
+  malformed hand-built graph (a node with an empty type or trait, an `in_module = true` node whose
+  type is not a path, a node written as a bound that does not parse as a where predicate) is a
+  compile error too. Each such error comes with the module as given, its `#[decycle]` markers
   taken, so code that uses the module's items gets no follow-on `E0432`. The nodes' impls keep only
   their premises there, so the cycle does not overflow (`E0275`) on top. There is no
   `module = path` form.

@@ -552,11 +552,13 @@ pub fn process_module_at(
 ///   a node type (`<Wrap<Stmt> as Proj>::Y: Tr`) works;
 /// - impls with one whole header (one per `#[cfg]`, say) take the `in_module = true` nodes of that
 ///   header in order, as `analyze_items` makes them, or all take its one node. Two or more such
-///   nodes and another number of such impls are a compile error;
-/// - a hand-built graph with a node with an empty self type or trait, or a node with
-///   `in_module = true` whose self type is not a path, is a compile error. An edge to an
-///   `in_module = true` node writes that impl's self type and trait as they are, so add one by hand
-///   only for a bound spelled as them;
+///   nodes and another number of such impls are a compile error, and so is an `in_module = true`
+///   node whose header no impl has (one changed after the graph was built, say);
+/// - a hand-built graph with a node with an empty self type or trait, a node with
+///   `in_module = true` whose self type is not a path, or a node written as a bound that does not
+///   parse as a where predicate (a `Type::Verbatim` of other tokens, say) is a compile error. An
+///   edge to an `in_module = true` node writes that impl's self type and trait as they are, so add
+///   one by hand only for a bound spelled as them;
 /// - there is no `module = path` form.
 ///
 /// Each of these compile errors comes with the module as given, its `#[decycle]` markers taken, so

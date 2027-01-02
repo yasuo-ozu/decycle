@@ -43,8 +43,8 @@
 //! (`A` → `C` → `A`), with the bare spelling as the fix. The module is then emitted without the
 //! engine. Its impls would overflow on their own cycles, so `quiet` drops the global bounds of the
 //! `#[decycle]` traits on the module's types: the impls hold unconditionally, the bodies still
-//! type-check, and the new errors stand alone. The ranked engine emits the same fallback after any
-//! other error of its own, and the structural engine after its supertrait error.
+//! type-check, and the new errors stand alone. Both engines emit the same fallback after any other
+//! error of their own.
 
 use crate::module_path::ModuleScope;
 use crate::names::bare_ident;

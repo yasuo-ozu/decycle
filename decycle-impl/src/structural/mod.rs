@@ -102,10 +102,31 @@ fn expand_or_fall_back(
         Err(e) => {
             // Re-emit the module with the error, so later code still sees its items.
             let err = e.to_compile_error();
-            let module = as_written(module, scope);
+            let module = as_written(quiet(module, decycle, scope), scope);
             quote! { #err #module }
         }
     }
+}
+
+/// `module` for the fallback after an error, as the ranked engine emits it: its markers taken, and
+/// without the global bounds of its `#[decycle]` traits on its own types
+/// (`crate::ranked::opt_out::quiet`). Left on, a marker is an unknown attribute, and rustc
+/// overflows on each cyclic bound. The markers are taken without their checks, so the error stays
+/// alone (a marker with arguments is reported once the error is fixed).
+fn quiet(
+    mut module: ItemMod,
+    decycle: &Path,
+    scope: Option<&crate::module_path::ModuleScope>,
+) -> ItemMod {
+    let decycle_crate = decycle.segments.first().map(|seg| seg.ident.clone());
+    if let Some((_, items)) = &mut module.content {
+        let routed = crate::markers::take_marked_unchecked(items, decycle_crate.as_ref());
+        let own_types = crate::ranked::opt_out::ModuleTypes::of(items, &routed, scope);
+        for item in items.iter_mut() {
+            *item = crate::ranked::opt_out::quiet(item.clone(), &routed, &own_types);
+        }
+    }
+    module
 }
 
 /// `module` as written. Under `module = path` it is also qualified and gets the path check.
@@ -184,21 +205,8 @@ fn expand(
     if sccs.is_empty() {
         return Ok(as_written(module, scope));
     }
-    // On this error, emit the module with its markers taken and without the routed traits' global
-    // bounds, as the ranked engine does. Then rustc does not overflow on its impls.
-    if let Err(e) = check_supertraits_on_cycle(&model, &sccs, &decycle_traits) {
-        let routed: HashSet<Ident> = decycle_traits
-            .iter()
-            .filter_map(|t| syn::parse_str(t).ok())
-            .collect();
-        let own_types = crate::ranked::opt_out::ModuleTypes::of(brace_items, &routed, scope);
-        for item in brace_items.iter_mut() {
-            *item = crate::ranked::opt_out::quiet(item.clone(), &routed, &own_types);
-        }
-        let err = e.to_compile_error();
-        let module = as_written(module, scope);
-        return Ok(quote! { #err #module });
-    }
+    // Like every error here, this one gets the quiet fallback (`expand_or_fall_back`).
+    check_supertraits_on_cycle(&model, &sccs, &decycle_traits)?;
 
     // The impls of one cycle share their non-cyclic premises. A terminator impl reaches the other
     // members through their natural impls, which need their own leaf premises. Plain Rust proves

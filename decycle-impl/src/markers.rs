@@ -4,6 +4,7 @@
 
 use crate::names::{use_leaves, UseLeaf};
 use proc_macro_error::abort;
+use std::collections::HashSet;
 use syn::visit::Visit;
 use syn::{Attribute, Ident, Item, ItemMod, ItemTrait, ItemTraitAlias, ItemUse, UseTree};
 
@@ -43,6 +44,42 @@ pub(crate) fn take_marked<'a>(items: &'a mut [Item], decycle_crate: &Ident) -> V
         }
     }
     out
+}
+
+/// Take the `#[decycle]` markers off `items`' traits and `use`s without checking them, for an
+/// engine's fallback after an error, which must not abort. Returns the names they route. A glob
+/// routes none, and a marked trait alias none either.
+pub(crate) fn take_marked_unchecked(
+    items: &mut [Item],
+    decycle_crate: Option<&Ident>,
+) -> HashSet<Ident> {
+    let mut routed = HashSet::new();
+    for item in items.iter_mut() {
+        let attrs = match item {
+            Item::Trait(t) => &mut t.attrs,
+            Item::TraitAlias(a) => &mut a.attrs,
+            Item::Use(u) => &mut u.attrs,
+            _ => continue,
+        };
+        let before = attrs.len();
+        attrs.retain(|a| !crate::names_decycle_attribute(a, decycle_crate));
+        if attrs.len() == before {
+            continue;
+        }
+        match item {
+            Item::Trait(t) => {
+                routed.insert(t.ident.clone());
+            }
+            Item::Use(u) => routed.extend(
+                use_leaves(&u.tree)
+                    .iter()
+                    .filter_map(UseLeaf::local)
+                    .cloned(),
+            ),
+            _ => {}
+        }
+    }
+    routed
 }
 
 /// Remove every `#[decycle]` marker from `attrs`. Returns whether there was one.

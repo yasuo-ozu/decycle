@@ -1952,9 +1952,9 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: `async fn` is not supported — the returned future is an opaque type the layout cast cannot reinterpret. Return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Ev`",
-        should_spanned = "async"
+        should_spanned = "async",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement"
     )]
     mod async_fn_structural {
         use decycle::decycle;
@@ -2081,9 +2081,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: return-position `impl Trait` is not supported — an opaque return type the layout cast cannot reinterpret. Declare an associated type and return it instead (e.g. `type Output; fn m(&self) -> Self::Output`), or return a concrete/boxed type.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Ev`",
-        should_spanned = "-> impl std::fmt::Debug"
+        should_spanned = "-> impl std::fmt::Debug",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_impl_trait_return {
         use decycle::decycle;
@@ -2488,8 +2489,9 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: only `&dyn Fn(..)` trait objects mentioning `Self` can be forwarded. `FnMut`/`FnOnce`, additional bounds such as `+ Send`, and user traits mentioning `Self` would need a vtable for a trait that does not exist after `Self` is substituted. Take a `&dyn Fn(&Self)` (rebuilt by coercion) or a `fn(&Self)` pointer instead — a method-level generic parameter does NOT work here, because its bound would mention `Self` and this engine emits the method on two different `Self` types. (The ranked engine, `#[decycle]`, supports the generic form.)",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`"
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_dyn_fnmut_self_arg {
         use decycle::decycle;
@@ -2518,9 +2520,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_spanned = "impl Fn(&Self) -> i64"
+        should_spanned = "impl Fn(&Self) -> i64",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_impl_fn_self_arg {
         use decycle::decycle;
@@ -2550,10 +2553,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: an argument-position `impl Trait` that mentions `Self` (e.g. `impl Fn(&Self)`) is not supported — its cast target is unnameable. Use a concrete form the layout cast can reinterpret: `fn(&Self)` or `&dyn Fn(&Self)`.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_error = "overflow evaluating the requirement `B: Tr`",
-        should_spanned = "Option<impl Fn(&Self) -> u32>"
+        should_spanned = "Option<impl Fn(&Self) -> u32>",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_nested_impl_trait_self_arg {
         use decycle::decycle;
@@ -2595,10 +2598,11 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`",
         should_spanned = "F: Fn(&Self) -> i64",
-        should_not_error = "E0277"
+        should_not_error = "E0277",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_method_generic_self_bound {
         use decycle::decycle;
@@ -2629,9 +2633,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`",
-        should_spanned = "F: Fn(&Self) -> i64"
+        should_spanned = "F: Fn(&Self) -> i64",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_method_where_self_bound {
         use decycle::decycle;
@@ -2675,10 +2680,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: a method-level generic bound that mentions `Self` (e.g. `F: Fn(&Self)`) is not supported — the method is emitted both on the generated terminator (where `Self` is the terminator type) and, as the body holder, for the natural type, so one `F` would have to satisfy the bound at both. Take a concrete form the layout cast can reinterpret instead: `fn(&Self)` or `&dyn Fn(&Self)` (or use the ranked engine, `#[decycle]`, which supports the generic form).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Tr`",
-        should_error = "overflow evaluating the requirement `B: Tr`",
-        should_spanned = "F: Fam<Assoc<Self> = u8>"
+        should_spanned = "F: Fam<Assoc<Self> = u8>",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_method_gat_binding_self_bound {
         use decycle::decycle;
@@ -2727,9 +2732,10 @@ mod signatures {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle(structural)]: this signature spells the concrete self type `A` where the trait's declaration may say `Self`, and the trait is `use`-imported so decycle cannot check which it is. Spell `Self` here (the two mean the same inside this impl, but only `Self` carries over to the generated terminator impl), or move the trait declaration into this module.",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Vis`",
-        should_spanned = "&A"
+        should_spanned = "&A",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod structural_imported_trait_concrete_self {
         use decycle::decycle;
@@ -4229,13 +4235,17 @@ mod growth {
         fn main() {}
     }
 
+    // After the error the module is emitted with its markers taken and without the cyclic bounds,
+    // as the ranked engine does. It used to come as written, so rustc added "cannot find attribute
+    // `decycle`" and an E0275 per cyclic bound. Every other error of this engine gets the same
+    // fallback (the `structural_*` cases under `signatures`).
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Eval`",
-        should_error = "overflow evaluating the requirement `B: Eval`",
-        should_spanned = "&mut src"
+        should_spanned = "&mut src",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod value_generic_growth_structural {
         use decycle::decycle;
@@ -4255,6 +4265,73 @@ mod growth {
         }
 
         #[decycle(structural)]
+        mod m {
+            use super::Src;
+
+            #[decycle]
+            pub trait Eval {
+                fn eval<S: Src>(src: S, depth: u32) -> u32;
+            }
+
+            pub struct A;
+            pub struct B;
+
+            impl Eval for A
+            where
+                B: Eval,
+            {
+                fn eval<S: Src>(mut src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        return src.tick();
+                    }
+                    <B as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+
+            impl Eval for B
+            where
+                A: Eval,
+            {
+                fn eval<S: Src>(mut src: S, depth: u32) -> u32 {
+                    if depth == 0 {
+                        return src.tick();
+                    }
+                    <A as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The same under `module = path`: the fallback is qualified and checks the path, and stays
+    // quiet.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
+        should_spanned = "&mut src",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
+    )]
+    mod value_generic_growth_structural_module_path {
+        use decycle::decycle;
+
+        pub trait Src {
+            fn tick(&mut self) -> u32;
+        }
+        impl Src for u32 {
+            fn tick(&mut self) -> u32 {
+                *self
+            }
+        }
+        impl<T: Src + ?Sized> Src for &mut T {
+            fn tick(&mut self) -> u32 {
+                (**self).tick()
+            }
+        }
+
+        #[decycle(structural, module = crate::m)]
         mod m {
             use super::Src;
 
@@ -4502,14 +4579,15 @@ mod growth {
     }
 
     // The growth pre-pass runs first and no longer checks the markers. It used to report the
-    // marker's "takes no arguments" error instead, and the growth not at all.
+    // marker's "takes no arguments" error instead, and the growth not at all. The fallback takes
+    // the markers without checking them, so the growth error stands alone.
     #[subcrate(
         ::decycle,
         should_error = "decycle: this recursive call reborrows `eval`'s own by-value generic parameter, so each level instantiates it one `&mut` deeper (`eval::<S>` → `eval::<&mut S>` → `eval::<&mut &mut S>` → …). The obligation cycle is breakable; this instantiation cycle is not — the growth is in the monomorphisation, and no engine can close it (rustc reports it as \"reached the recursion limit while instantiating\", or as an E0275 against whatever blanket impl `&mut _` needs).",
-        should_error = "cannot find attribute `decycle` in this scope",
-        should_error = "overflow evaluating the requirement `A: Eval`",
-        should_error = "overflow evaluating the requirement `B: Eval`",
-        should_spanned = "&mut src"
+        should_spanned = "&mut src",
+        should_not_error = "cannot find attribute",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 1
     )]
     mod value_generic_growth_before_marker_args_structural {
         use decycle::decycle;

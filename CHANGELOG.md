@@ -30,14 +30,19 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   parenthesized arguments stays, so rustc's errors on it (a misspelt type, a missing impl) still
   show. An error found while the markers are read (a glob `#[decycle] use`, arguments on an inner
   `#[decycle]`) can still be followed by `E0275`.
+- **Structural: an error from the engine comes alone.** The module used to be emitted as written
+  after it, markers included, so rustc added "cannot find attribute `decycle`" and an `E0275` per
+  cyclic bound (for example after the "reborrows" growth error, or after "`async fn` is not
+  supported"). Now it is emitted as the ranked engine emits it: without its markers, and without
+  the global bounds of its `#[decycle]` traits on its own types. The markers are taken without
+  their checks, so a marker with arguments is reported once the first error is fixed.
 - **Structural: a `#[decycle]` supertrait off the cycle is reported by the engine.** With
   `trait Eval: Base`, a type whose `Eval` impl is on a cycle but whose `Base` impl is not (for
   example, when the cycle reaches `Base` only for another type, through a cross-trait bound) failed
   with `E0277` on the engine's twin type (`__TermTerm_..: Base`). Now the engine reports it at the
   `Eval` impl, says why, and suggests the ranked engine, which accepts such a module, or putting
-  that `Base` impl on the cycle. The module is then emitted without its markers and without the
-  global bounds of its `#[decycle]` traits on its own types, so no `E0275` follows. A supertrait
-  implemented only outside the module still gives `E0277`.
+  that `Base` impl on the cycle, and no `E0275` follows. A supertrait implemented only outside the
+  module still gives `E0277`.
 
 ## [0.9.2] — 2027-01-02
 

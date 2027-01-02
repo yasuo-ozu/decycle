@@ -92,8 +92,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   hand.
 - **`decycle::flatten_bounds`** (features `api` and `flatten_bounds`), with `process_module`,
   `process_module_at` and **`process_module_with_graph(module, &graph, &decycle)`**, which
-  rewrites a module from a
-  `Graph` the way `#[decycle(flatten_bounds)]` rewrites it, not from its markers. The impl of each
+  rewrites a module from a `Graph` the way `#[decycle(flatten_bounds)]` rewrites it, not from its
+  markers. The impl of each
   `in_module = true` node is found by its whole header, as in the other engines. It sees the nodes
   reached from its node, not through the node of another impl with generic parameters (what such
   an impl gives is filled in, in the impl's own terms; an elided lifetime in a header is such a

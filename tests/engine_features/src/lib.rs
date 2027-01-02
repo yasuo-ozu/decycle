@@ -113,9 +113,9 @@ mod tests {
 
     #[test]
     fn wrap_types_runs() {
-        let e = Expr::Neg(Box::new(Term(Box::new(Expr::Neg(Box::new(Term(Box::new(
-            Expr::Lit(3),
-        ))))))));
+        let e = Expr::Neg(Box::new(Term(Box::new(Expr::Neg(Box::new(Term(
+            Box::new(Expr::Lit(3)),
+        )))))));
         assert_eq!(e.eval(), 3);
         assert_eq!(e.size(), 3);
     }

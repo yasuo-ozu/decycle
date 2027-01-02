@@ -3,9 +3,14 @@
 //! trait alias, a glob `#[decycle] use`, and a `#[decycle]` inside a nested module.
 
 use crate::names::{use_leaves, UseLeaf};
+use crate::unify::{Names, Params};
 use proc_macro_error::abort;
+use std::collections::HashSet;
 use syn::visit::Visit;
-use syn::{Attribute, Ident, Item, ItemMod, ItemTrait, ItemTraitAlias, ItemUse, UseTree};
+use syn::{
+    Attribute, Ident, Item, ItemMod, ItemTrait, ItemTraitAlias, ItemUse, TraitBound,
+    TypeParamBound, UseTree, WherePredicate,
+};
 
 /// A marked item of a `#[decycle]` module, its markers taken.
 pub(crate) enum Marked<'a> {
@@ -85,6 +90,68 @@ pub(crate) fn check_submodule(module: &ItemMod, decycle_crate: &Ident) {
         }
     }
     Visitor { decycle_crate }.visit_item_mod(module);
+}
+
+/// `item` for the fallback emitted after the errors: each `where` predicate that names no generic
+/// parameter of the impl (nor `Self`) loses its bounds on the traits in `routed`.
+///
+/// rustc proves such a global predicate where it is written, so on a cycle each one is an E0275
+/// of its own. Without them the impls hold unconditionally, which is all the bodies need. Bounds
+/// on generic parameters, which bodies rely on, stay.
+pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
+    let Item::Impl(im) = &mut item else {
+        return item;
+    };
+    let params = Params::of(im);
+    let Some(where_clause) = &mut im.generics.where_clause else {
+        return item;
+    };
+    let predicates = std::mem::take(&mut where_clause.predicates);
+    for mut pred in predicates {
+        // Global: no `for<..>` binder, and no mention of one of the impl's parameters or `Self`.
+        let names = Names::of_predicate(&pred);
+        let global = !names.idents.contains("Self") && !params.mentioned_by(&names);
+        if let WherePredicate::Type(pt) = &mut pred {
+            if global && pt.lifetimes.is_none() {
+                let bounds = std::mem::take(&mut pt.bounds);
+                pt.bounds = bounds
+                    .into_iter()
+                    .filter(|b| !names_routed(b, routed))
+                    .collect();
+                if pt.bounds.is_empty() {
+                    continue;
+                }
+            }
+        }
+        where_clause.predicates.push(pred);
+    }
+    if where_clause.predicates.is_empty() {
+        im.generics.where_clause = None;
+    }
+    item
+}
+
+/// Whether a bound names a routed trait by its last segment, in any spelling. The fallback drops
+/// a path-spelled opt-out (`crate::m::Loop`) too.
+fn names_routed(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
+    matches!(bound, TypeParamBound::Trait(TraitBound { path, .. })
+        if path.segments.last().is_some_and(|seg| routed.contains(&seg.ident)))
+}
+
+/// `module` as given, for emitting next to an error that stops its engine before it runs: its
+/// markers taken ([`without_markers`]), and each impl [`quiet`], so that the cycle, which nothing
+/// broke, does not overflow (`E0275`) on top.
+#[doc(hidden)]
+pub fn quiet_module(module: ItemMod, decycle: &syn::Path) -> ItemMod {
+    let routed = crate::analysis::module_routes(&module, decycle)
+        .map(|(_, routed)| routed)
+        .unwrap_or_default();
+    let mut module = without_markers(module, decycle);
+    for item in module.content.iter_mut().flat_map(|(_, items)| items) {
+        let taken = std::mem::replace(item, Item::Verbatim(Default::default()));
+        *item = quiet(taken, &routed);
+    }
+    module
 }
 
 /// `module` with the `#[decycle]` markers taken off its direct items (traits, trait aliases, `use`s

@@ -27,3 +27,9 @@ version = "2.0"
 # keep building it. `extra-traits` (Debug/Eq/Hash on AST nodes) is likewise unused.
 default-features = false
 features = ["clone-impls", "full", "parsing", "printing", "visit", "visit-mut"]
+
+[features]
+default = ["unroll_traits"]
+# The default engine, `src/ranked/`. The `decycle` crate switches it with its feature of the same
+# name.
+unroll_traits = []

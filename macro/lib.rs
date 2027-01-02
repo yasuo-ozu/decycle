@@ -7,6 +7,7 @@ use syn::*;
 use template_quote::quote;
 
 use decycle_impl::{check_trait, check_trait_structural};
+#[cfg(feature = "unroll_traits")]
 use decycle_impl::{process_module, process_module_at};
 use decycle_impl::{process_module_flatten_bounds, process_module_flatten_bounds_at};
 use decycle_impl::{process_module_structural, process_module_structural_at};
@@ -162,6 +163,60 @@ impl Parse for Args {
     }
 }
 
+/// The `unroll_traits` engine, the default.
+#[cfg(feature = "unroll_traits")]
+fn unroll_traits(
+    module: ItemMod,
+    module_path: Option<&Path>,
+    decycle_path: &Path,
+    args: &Args,
+) -> proc_macro2::TokenStream {
+    // The engine rejects `recurse_level = 0` itself, for its programmatic callers too.
+    let recurse_level = args.recurse_level.unwrap_or(10);
+    let support_infinite_cycle = args.support_infinite_cycle.unwrap_or(true);
+    match module_path {
+        Some(module_path) => process_module_at(
+            module,
+            module_path,
+            decycle_path,
+            recurse_level,
+            support_infinite_cycle,
+        ),
+        None => process_module(module, decycle_path, recurse_level, support_infinite_cycle),
+    }
+}
+
+/// Without its feature, an engine is this error. Another engine behind a feature gets a stub like
+/// it.
+#[cfg(not(feature = "unroll_traits"))]
+fn unroll_traits(
+    module: ItemMod,
+    _: Option<&Path>,
+    decycle_path: &Path,
+    _: &Args,
+) -> proc_macro2::TokenStream {
+    engine_disabled(
+        module,
+        decycle_path,
+        "the default engine `unroll_traits`",
+        "unroll_traits",
+    )
+}
+
+/// The error for a module whose engine is behind a Cargo feature that is off. The module comes
+/// with it as given, so that the code that uses its items gets no errors of its own.
+#[allow(dead_code)]
+fn engine_disabled(module: ItemMod, decycle_path: &Path, engine: &str, feature: &str) -> ! {
+    let module = decycle_impl::quiet_module(module, decycle_path);
+    set_dummy(quote!(#module));
+    abort!(
+        Span::call_site(),
+        "{} is disabled: enable the `{}` feature of `decycle`, or write `#[decycle(wrap_types)]`",
+        engine,
+        feature
+    )
+}
+
 /// Rejects the first repeated keyword argument, at its second occurrence. Called only after
 /// `set_dummy` holds the processed item, so the abort gives exactly one error.
 fn reject_duplicate(args: &Args) {
@@ -309,21 +364,7 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
                 None => process_module_structural(module, &decycle_path),
             }
         } else {
-            // The engine rejects `recurse_level = 0` itself, for its programmatic callers too.
-            let recurse_level = args.recurse_level.unwrap_or(10);
-            let support_infinite_cycle = args.support_infinite_cycle.unwrap_or(true);
-            match module_path {
-                Some(module_path) => process_module_at(
-                    module,
-                    module_path,
-                    &decycle_path,
-                    recurse_level,
-                    support_infinite_cycle,
-                ),
-                None => {
-                    process_module(module, &decycle_path, recurse_level, support_infinite_cycle)
-                }
-            }
+            unroll_traits(module, module_path, &decycle_path, &args)
         };
         // The old keyword warns inside the module, where `#[allow(deprecated)]` on it applies.
         let ret = match args.structural_alias {
@@ -410,6 +451,7 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
     }
 }
 
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 #[proc_macro]
 #[proc_macro_error]

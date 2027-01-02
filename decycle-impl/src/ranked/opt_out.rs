@@ -47,11 +47,10 @@
 
 use crate::module_path::ModuleScope;
 use crate::names::bare_ident;
-use crate::unify::{Names, Params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use syn::{
     Attribute, Ident, Item, ItemImpl, Path, TraitBound, TraitBoundModifier, Type, TypeParamBound,
-    TypePath, WherePredicate,
+    TypePath,
 };
 
 /// An opt-out bound on a cycle, as `opt_out_cycles` reports it.
@@ -353,51 +352,9 @@ fn report(
     }
 }
 
-/// `item` for the fallback emitted after the errors: each `where` predicate that names no generic
-/// parameter of the impl (nor `Self`) loses its bounds on the traits in `routed`.
-///
-/// rustc proves such a global predicate where it is written, so on a cycle each one is an E0275
-/// of its own. Without them the impls hold unconditionally, which is all the bodies need. Bounds
-/// on generic parameters, which bodies rely on, stay.
-pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
-    let Item::Impl(im) = &mut item else {
-        return item;
-    };
-    let params = Params::of(im);
-    let Some(where_clause) = &mut im.generics.where_clause else {
-        return item;
-    };
-    let predicates = std::mem::take(&mut where_clause.predicates);
-    for mut pred in predicates {
-        // Global: no `for<..>` binder, and no mention of one of the impl's parameters or `Self`.
-        let names = Names::of_predicate(&pred);
-        let global = !names.idents.contains("Self") && !params.mentioned_by(&names);
-        if let WherePredicate::Type(pt) = &mut pred {
-            if global && pt.lifetimes.is_none() {
-                let bounds = std::mem::take(&mut pt.bounds);
-                pt.bounds = bounds
-                    .into_iter()
-                    .filter(|b| !names_routed(b, routed))
-                    .collect();
-                if pt.bounds.is_empty() {
-                    continue;
-                }
-            }
-        }
-        where_clause.predicates.push(pred);
-    }
-    if where_clause.predicates.is_empty() {
-        im.generics.where_clause = None;
-    }
-    item
-}
-
-/// Whether a bound names a routed trait by its last segment, in any spelling. The fallback drops
-/// a path-spelled opt-out (`crate::m::Loop`) too.
-fn names_routed(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
-    matches!(bound, TypeParamBound::Trait(TraitBound { path, .. })
-        if path.segments.last().is_some_and(|seg| routed.contains(&seg.ident)))
-}
+// In `markers`, since a module whose engine is off is emitted with it too, also without the
+// `unroll_traits` feature.
+pub(crate) use crate::markers::quiet;
 
 #[cfg(test)]
 mod tests;

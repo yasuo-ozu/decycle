@@ -123,6 +123,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     `wrap_types`.
   - Error messages use the new names: `#[decycle(wrap_types)]: ..` instead of
     `#[decycle(structural)]: ..`, and "the `unroll_traits` engine" instead of "the ranked engine".
+- **The `unroll_traits` engine is behind a Cargo feature of the same name, on by default.** With it
+  off, its code is not built, `decycle::unroll_traits` (and `decycle::ranked`) and the re-entry
+  registry are gone, and a module that names no other engine is an error: "the default engine
+  `unroll_traits` is disabled: enable the `unroll_traits` feature of `decycle`, or write
+  `#[decycle(wrap_types)]`". The `wrap_types` engine has no feature; `#[decycle]` on a trait,
+  `decycle::check` and `decycle::analysis` work without it too. `decycle-macro` and
+  `decycle-impl` have the feature as well, and `decycle` switches both.
+  - **Breaking with `default-features = false`:** a crate that uses the default engine must now
+    ask for it, with `features = ["unroll_traits"]`.
 
 ## [0.9.2] — 2027-01-02
 

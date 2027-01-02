@@ -90,7 +90,7 @@ pub(crate) fn check_value_generic_growth(module: &ItemMod, decycle: &Path) -> sy
             continue;
         }
         // A qualified-self type (`<Q as P>::Out`) is no member, whatever its last segment.
-        if !crate::helper::type_head_ident(&im.self_ty)
+        if !crate::names::type_head_ident(&im.self_ty)
             .is_some_and(|id| cyclic.contains(&id.to_string()))
         {
             continue;

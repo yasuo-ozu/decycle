@@ -50,6 +50,15 @@ pub(crate) fn is_routed_bound(bound: &TypeParamBound, routed: &HashSet<Ident>) -
     bare_ident(path).is_some_and(|ident| routed.contains(ident))
 }
 
+/// The head (outermost path) ident of a type: `Box` for `Box<Stmt>`, `Stmt` for `Stmt<S>`.
+/// `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
+pub(crate) fn type_head_ident(ty: &Type) -> Option<Ident> {
+    match ty {
+        Type::Path(TypePath { qself: None, path }) => path.segments.last().map(|s| s.ident.clone()),
+        _ => None,
+    }
+}
+
 /// The head ident of a type, only when it is spelled as a module-local item: a bare name or its
 /// `self::` form. `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
 ///
@@ -63,6 +72,7 @@ pub(crate) fn local_type_head_ident(ty: &Type) -> Option<Ident> {
 }
 
 /// Whether `path` names one of `names` as a module-local item (bare or `self::`).
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn path_names_local_ident(path: &Path, names: &HashSet<Ident>) -> bool {
     bare_ident(path).is_some_and(|ident| names.contains(ident))
 }
@@ -108,6 +118,7 @@ pub(crate) fn bare_named_in<'ast>(
 /// After the ranked engine's peel, a routed bound whose target contains a cycle member but is not
 /// headed by one is a wrapper kept whole (`(B, Leaf): Loop`). It is an edge, like a bound on a
 /// member.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn names_bare(ty: &Type, names: &HashSet<Ident>) -> bool {
     !bare_named_in(ty, &|i| names.contains(i)).is_empty()
 }
@@ -167,6 +178,7 @@ pub(crate) fn strip_parens(ty: &Type) -> &Type {
 pub(crate) enum UseLeaf<'a> {
     Name(&'a Ident),
     Rename {
+        #[cfg_attr(not(feature = "unroll_traits"), allow(dead_code))]
         original: &'a Ident,
         local: &'a Ident,
     },

@@ -673,7 +673,7 @@ fn process_module_inner(
     // Reject return-position `impl Trait` in a trait method. The re-entry fn-pointer type
     // `fn(..) -> impl Trait` cannot be named (E0562).
     for t in &traits {
-        crate::finalize::check_no_impl_trait_output_in(t);
+        crate::check::check_no_impl_trait_output_in(t);
     }
     // Reject `async fn`. Its opaque future cannot pass through the rank rewrite, and rustc would
     // report a confusing E0308.

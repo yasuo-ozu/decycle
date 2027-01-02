@@ -90,6 +90,7 @@ impl Params {
     }
 
     /// The type parameters `idents` as the only variables (for `Reading::Registration`).
+    #[cfg(feature = "unroll_traits")]
     fn types(idents: &HashSet<Ident>) -> Self {
         let mut p = Params::none();
         p.names = idents.iter().map(|i| i.to_string()).collect();
@@ -218,6 +219,7 @@ impl Visit<'_> for Names {
 
 /// Match `pattern` (type parameters `vars` free) against `concrete`, as the registration check
 /// reads it.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn unify_type(vars: &HashSet<Ident>, pattern: &Type, concrete: &Type) -> Option<Subst> {
     let (vars, receiver) = (Params::types(vars), Params::none());
     let mut m = Matcher::new(&vars, &receiver, Reading::Registration);
@@ -227,6 +229,7 @@ pub(crate) fn unify_type(vars: &HashSet<Ident>, pattern: &Type, concrete: &Type)
 /// `unify_type` of a candidate impl against an obligation, on both its self type and its trait
 /// arguments. A parameter may be fixed only by a trait argument: `impl<T> Cast<T> for A` against
 /// `A: Cast<i64>` binds `T = i64`.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn unify_obligation(
     vars: &HashSet<Ident>,
     cand_self: &Type,
@@ -243,6 +246,7 @@ pub(crate) fn unify_obligation(
 
 /// `ty` with `subst` applied as the registration check reads it: each parameter that is a whole
 /// type is replaced.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn substitute(ty: &Type, subst: &Subst) -> Type {
     let vars = Params::none();
     let mut apply = Apply::new(subst, &vars, &vars, Reading::Registration);

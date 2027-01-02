@@ -1,4 +1,6 @@
+#[cfg(feature = "unroll_traits")]
 use std::collections::HashMap;
+#[cfg(feature = "unroll_traits")]
 use syn::visit_mut::VisitMut;
 use syn::*;
 
@@ -6,18 +8,30 @@ use syn::*;
 // `growth` reads =====
 pub mod analysis;
 
-// ===== Ranked engine (default) =====
+// ===== The `unroll_traits` engine (the default, behind the `unroll_traits` feature) =====
+// Its module keeps its old name, `ranked`. An engine behind a feature has its module, its root
+// re-exports, and the root items only it uses (marked `#[cfg(feature = "unroll_traits")]` below)
+// under the feature.
+#[cfg(feature = "unroll_traits")]
 pub mod ranked;
 // Root re-exports for `decycle-macro`, and the internal `crate::finalize` / `crate::helper` paths.
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 pub use ranked::finalize;
+#[cfg(feature = "unroll_traits")]
 pub(crate) use ranked::helper;
-#[doc(hidden)]
-pub use ranked::{check_trait, check_trait_structural};
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 pub use ranked::{process_module, process_module_at};
 
-// ===== Structural engine (`#[decycle(structural)]`) =====
+// The checks of a trait alone, which `decycle::check` and the `unroll_traits` and `wrap_types`
+// engines run.
+mod check;
+#[doc(hidden)]
+pub use check::{check_trait, check_trait_structural};
+
+// ===== The `wrap_types` engine (`#[decycle(wrap_types)]`), always compiled =====
+// Its module keeps its old name, `structural`.
 pub mod structural;
 // Root re-exports for `decycle-macro`.
 #[doc(hidden)]
@@ -25,7 +39,7 @@ pub use structural::{
     process_module as process_module_structural, process_module_at as process_module_structural_at,
 };
 
-// ===== Flatten-bounds engine (`#[decycle(flatten_bounds)]`) =====
+// ===== The flatten-bounds engine (`#[decycle(flatten_bounds)]`), always compiled =====
 pub mod flatten_bounds;
 // Root re-exports for `decycle-macro`.
 #[doc(hidden)]
@@ -45,6 +59,9 @@ mod names;
 mod growth;
 // The checks of a module's `#[decycle]` markers.
 mod markers;
+// For `decycle-macro`: the module to emit next to an error that stops its engine.
+#[doc(hidden)]
+pub use markers::quiet_module;
 // Carrying a cycle's premises along its bounds, across traits.
 mod premise_flow;
 // Matching an impl header against a bound or an obligation, and substituting the match.
@@ -57,19 +74,21 @@ mod written;
 #[doc(hidden)]
 pub use module_path::{module_path_error, ModulePathError};
 
-/// The ranked engine's error for a `#[decycle]` module with no `#[decycle]` trait or `use`:
-/// nothing marks a cycle participant.
+/// The error of the `unroll_traits` and flatten-bounds engines for a `#[decycle]` module with no
+/// `#[decycle]` trait or `use`: nothing marks a cycle participant.
 pub(crate) const NO_DECYCLE_TRAITS_MSG: &str =
     "cannot detect traits nor `use` statement annotated with #[decycle]";
 
 pub use proc_macro_error;
 
+#[cfg(feature = "unroll_traits")]
 #[derive(Clone)]
 struct GenericRenamer {
     pub(crate) lifetime_renames: HashMap<String, Lifetime>,
     pub(crate) ident_renames: HashMap<String, Ident>,
 }
 
+#[cfg(feature = "unroll_traits")]
 impl VisitMut for GenericRenamer {
     fn visit_lifetime_mut(&mut self, lt: &mut Lifetime) {
         if let Some(new) = self.lifetime_renames.get(&lt.ident.to_string()) {
@@ -94,6 +113,7 @@ impl VisitMut for GenericRenamer {
     }
 }
 
+#[cfg(feature = "unroll_traits")]
 impl GenericRenamer {
     /// Rename `path` when it is a single argument-less segment naming a renamed parameter.
     fn rename_path(&self, qself: &Option<QSelf>, path: &mut Path) {
@@ -105,6 +125,7 @@ impl GenericRenamer {
     }
 }
 
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn randomize_impl_generics(
     generics: &mut Generics,
     random_suffix: u64,
@@ -240,12 +261,14 @@ pub(crate) fn extract_cfg_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
 /// symbol, so they must be on exactly one copy of a method: the callable impl of the original trait
 /// for the original type. On the internal copies they would duplicate the symbol, so each engine
 /// strips them there.
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn is_symbol_attr(a: &Attribute) -> bool {
     let p = a.path();
     p.is_ident("no_mangle") || p.is_ident("export_name") || p.is_ident("link_section")
 }
 
 /// The symbol-defining attributes among `attrs` (see [`is_symbol_attr`]).
+#[cfg(feature = "unroll_traits")]
 pub(crate) fn symbol_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
     attrs
         .iter()
@@ -254,10 +277,12 @@ pub(crate) fn symbol_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
         .collect()
 }
 
+#[cfg(feature = "unroll_traits")]
 fn get_random() -> u64 {
     identity_to_u64(&get_crate_identity())
 }
 
+#[cfg(feature = "unroll_traits")]
 fn get_crate_identity() -> String {
     "decycle".to_string()
 }

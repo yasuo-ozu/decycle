@@ -3,6 +3,7 @@
 #![doc(html_favicon_url = "https://raw.githubusercontent.com/yasuo-ozu/decycle/main/decycle.png")]
 #![doc = include_str!("README.md")]
 
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 pub use decycle_macro::__finalize;
 
@@ -24,8 +25,8 @@ pub use decycle_impl::analysis;
 #[cfg(feature = "api")]
 pub use decycle_impl::flatten_bounds;
 /// The programmatic API of the default **`unroll_traits`** engine, for macro authors. Most users
-/// want the [`macro@decycle`] attribute instead.
-#[cfg(feature = "api")]
+/// want the [`macro@decycle`] attribute instead. Needs the `unroll_traits` feature too.
+#[cfg(all(feature = "api", feature = "unroll_traits"))]
 pub use decycle_impl::ranked as unroll_traits;
 /// The programmatic API of the **`wrap_types`** engine (`#[decycle(wrap_types)]`), for macro
 /// authors.
@@ -37,7 +38,7 @@ pub use decycle_impl::structural as wrap_types;
 /// rustc warns where this module itself is named (`use decycle::ranked;`,
 /// `use decycle::ranked::*;`), but not for a path through it to an item
 /// (`decycle::ranked::process_module`).
-#[cfg(feature = "api")]
+#[cfg(all(feature = "api", feature = "unroll_traits"))]
 #[deprecated(note = "renamed `decycle::unroll_traits`")]
 pub mod ranked {
     pub use decycle_impl::ranked::*;
@@ -64,7 +65,8 @@ pub mod structural {
 ///
 /// - the default **`unroll_traits`** engine (`#[decycle]`, or `#[decycle(unroll_traits)]`): it
 ///   copies each trait once per depth level, and each copy calls the level below. A thread-local
-///   re-entry registry carries a call past the last level at run time;
+///   re-entry registry carries a call past the last level at run time. It is behind the
+///   `unroll_traits` Cargo feature, which is on by default;
 /// - the **`wrap_types`** engine (`#[decycle(wrap_types)]`): it wraps each type of the cycle in a
 ///   `#[repr(transparent)]` twin, and moves the impl onto the twin. It uses layout casts, and
 ///   emits nothing for run time;
@@ -127,7 +129,8 @@ pub mod structural {
 ///
 /// - **Module**:
 ///   - `#[decycle::decycle(unroll_traits | wrap_types | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
-///   - `unroll_traits`: use the default engine. Writing it is optional.
+///   - `unroll_traits`: use the default engine. Writing it is optional. Without the `unroll_traits`
+///     feature, a module that does not name another engine is an error.
 ///   - `wrap_types`: use the `wrap_types` engine. It cannot be combined with `unroll_traits`,
 ///     `recurse_level` or `support_infinite_cycle`. Its old name, `structural`, still works, with
 ///     a deprecation warning.
@@ -293,6 +296,7 @@ pub use decycle_macro::decycle;
 pub use decycle_macro::check;
 
 /// Runtime fn-pointer registry backing unbounded `support_infinite_cycle` re-entry.
+#[cfg(feature = "unroll_traits")]
 #[doc(hidden)]
 pub mod __reentry {
     /// FNV-1a offset basis: the seed of every generated fingerprint fold.

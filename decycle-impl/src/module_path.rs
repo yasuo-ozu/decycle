@@ -42,6 +42,7 @@ pub(crate) struct ModuleScope {
     declared: HashSet<String>,
     /// The nominal types among them (struct, enum, union). Unlike an alias, a path to one names
     /// exactly that type.
+    #[cfg_attr(not(feature = "unroll_traits"), allow(dead_code))]
     nominal: HashSet<String>,
     /// The nonce-named marker item `path_check` declares in the module.
     marker: Ident,
@@ -100,6 +101,7 @@ impl ModuleScope {
     ///
     /// Segments compare by name (`$crate` as `crate`, `r#X` as `X`). This only proves something
     /// together with `path_check`, which rejects a wrong module path.
+    #[cfg(feature = "unroll_traits")]
     pub(crate) fn own_type_by_path(&self, path: &Path) -> Option<String> {
         if path.segments.iter().any(|seg| !seg.arguments.is_none()) {
             return None;
@@ -129,6 +131,7 @@ impl ModuleScope {
     }
 
     /// Whether bare `ident` names a struct, enum or union declared directly in the module.
+    #[cfg(feature = "unroll_traits")]
     pub(crate) fn declares_nominal(&self, ident: &Ident) -> bool {
         self.nominal.contains(&seg_name(ident))
     }

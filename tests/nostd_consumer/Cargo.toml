@@ -10,7 +10,8 @@ publish = false
 
 [dependencies]
 # `announce` builds for a core-only target too: it re-exports announce without its `proc-macro-api`
-# feature, which is all `#[announce]` needs.
-decycle = { path = "../..", default-features = false, features = ["announce"] }
+# feature, which is all `#[announce]` needs. `unroll_traits` is the default engine, which
+# `default-features = false` turns off too.
+decycle = { path = "../..", default-features = false, features = ["announce", "unroll_traits"] }
 
 [workspace]

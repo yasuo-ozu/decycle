@@ -28,6 +28,7 @@ All features are on by default. A normal `std` user needs none of these flags.
 
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
+| `unroll_traits` | on | Drops the default engine, `unroll_traits`, and its code. A module must then name another engine, as in `#[decycle(wrap_types)]`: `#[decycle]` alone is an error that says so. Also drops `decycle::unroll_traits` and the re-entry registry, which is all that `std` is for. The `wrap_types` engine has no feature: it is always there. |
 | `std` | on | Drops the re-entry registry, a `thread_local!` map. The `unroll_traits` engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The `wrap_types` engine is not affected. |
 | `api` | on | Drops `decycle::{unroll_traits, wrap_types, flatten_bounds}`, the engines' entry points for macro authors (and their old names, `decycle::{ranked, structural}`), and `decycle::analysis`. `no_std` needs it off. |
 | `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
@@ -37,10 +38,13 @@ All features are on by default. A normal `std` user needs none of these flags.
 
 ```toml
 [dependencies]
-decycle = { version = "0.9.2", default-features = false }
+decycle = { version = "0.9.2", default-features = false, features = ["unroll_traits"] }
 # ... or, to use `#[decycle]` on traits outside a module:
-# decycle = { version = "0.9.2", default-features = false, features = ["announce"] }
+# decycle = { version = "0.9.2", default-features = false, features = ["unroll_traits", "announce"] }
 ```
+
+`default-features = false` turns the default engine off too, so `features = ["unroll_traits"]`
+turns it back on. Leave it out if every module is `#[decycle(wrap_types)]`.
 
 Turning `api` off does not make a native build smaller: `decycle-macro` always builds
 `decycle-impl` for the host. The feature only keeps it off the target.
@@ -857,7 +861,8 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
 - **Module**:
   - `#[decycle::decycle(unroll_traits | wrap_types | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
   - `unroll_traits`: use the default engine (see [Two algorithms](#two-algorithms)). Writing it is
-    optional.
+    optional. Without the `unroll_traits` feature (see [Cargo features](#cargo-features)), a
+    module that does not name another engine is an error.
   - `wrap_types`: use the `wrap_types` engine instead. It cannot be combined with `unroll_traits`,
     `recurse_level` or `support_infinite_cycle`. Its old name, `structural`, still works, with a
     deprecation warning.

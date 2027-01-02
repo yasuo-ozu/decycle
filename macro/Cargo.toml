@@ -15,7 +15,7 @@ proc-macro = true
 path = "lib.rs"
 
 [dependencies]
-decycle-impl = { path = "../decycle-impl", version = "0.9.2" }
+decycle-impl = { path = "../decycle-impl", version = "0.9.2", default-features = false }
 announce = "0.3.0"
 proc-macro2 = "1.0"
 proc-macro-error = { version = "1.0", default-features = false }
@@ -28,3 +28,7 @@ version = "2.0"
 default-features = false
 features = ["clone-impls", "full", "parsing", "printing", "proc-macro"]
 
+[features]
+default = ["unroll_traits"]
+# The default engine. The `decycle` crate switches it with its feature of the same name.
+unroll_traits = ["decycle-impl/unroll_traits"]

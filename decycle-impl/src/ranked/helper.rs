@@ -9,14 +9,8 @@ use template_quote::quote;
 const PARENTHESIZED_ARGS_MSG: &str =
     "unsupported parenthesized generic arguments on a #[decycle] trait";
 
-/// The head (outermost path) ident of a type: `Box` for `Box<Stmt>`, `Stmt` for `Stmt<S>`.
-/// `None` for a non-path type (`&Stmt`, `(A, B)`) or a `<T as Tr>::X` qself.
-pub fn type_head_ident(ty: &Type) -> Option<Ident> {
-    match ty {
-        Type::Path(TypePath { qself: None, path }) => path.segments.last().map(|s| s.ident.clone()),
-        _ => None,
-    }
-}
+// In `names`, since `growth` uses it too, also without the `unroll_traits` feature.
+pub(crate) use crate::names::type_head_ident;
 
 /// `ident`'s spelling without a raw prefix: `r#loop` → `loop`.
 ///

@@ -505,7 +505,7 @@ fn rec_method(
         ));
     }
     // Return-position `impl Trait` is opaque too.
-    if crate::finalize::sig_has_impl_trait_output(&f.sig) {
+    if crate::check::sig_has_impl_trait_output(&f.sig) {
         return Err(syn::Error::new_spanned(
             &f.sig.output,
             "#[decycle(wrap_types)]: return-position `impl Trait` is not supported — an opaque return \

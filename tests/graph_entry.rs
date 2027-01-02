@@ -1,12 +1,14 @@
-//! `process_module_with_graph` in both engines: the cycle comes from `analysis::analyze_items`, not
-//! from how the module spells it.
+//! `process_module_with_graph` in the three engines: the cycle comes from `analysis::analyze_items`
+//! (or `analysis::analyze_announced`, for the flatten-bounds engine), not from how the module
+//! spells it.
 //!
 //! Every module here spells its traits by path, in impl headers and in bounds, as generated code
 //! does: a trait outside the module by its full path (`crate::boxed::Tr`), and the module's own
 //! trait and types as `self::X`, the only path to them that the rebuild takes for them. The plain
 //! engines read such a module as "no cycle" (a path is the opt-out), so it would overflow
 //! (`E0275`). `expand_bridge::ranked_with_graph(..)` and `expand_bridge::structural_with_graph(..)`
-//! build the graph for the listed traits and expand the module with it.
+//! build the graph for the listed traits and expand the module with it. The flatten-bounds tests
+//! are at the end.
 
 #![allow(dead_code)]
 
@@ -1989,4 +1991,829 @@ fn ranked_rejects_recurse_level_zero() {
         assert!(out.contains("pub struct List"), "{out}");
         assert!(!out.contains("decycle ]"), "{out}");
     }
+}
+
+// ----- flatten_bounds::process_module_with_graph -------------------------------------------------
+//
+// The six cases of a wrapper on a cycle, each module spelling its trait by path, as a derive would.
+// `expand_bridge::flatten_bounds_with_graph(..)` builds the graph with `analyze_announced` and
+// expands the module with `flatten_bounds::process_module_with_graph`; `flatten_bounds_fetching`
+// first fetches the rules and announced types that the graph follows bounds through.
+
+/// Case 1: a generic wrapper in the module, on a cycle through its parameter.
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_case1::Tr)]
+pub mod fb_case1 {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Wrap<T>(pub T);
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl<T: crate::fb_case1::Tr> crate::fb_case1::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fb_case1::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fb_case1::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case1_a_wrapper_in_the_module() {
+    use fb_case1::{Stmt, Tr, Wrap};
+    let s = Stmt(Some(Box::new(Wrap(Stmt(Some(Box::new(Wrap(Stmt(None)))))))));
+    assert_eq!(s.count(), 5);
+    assert_eq!(Wrap(s).count(), 6);
+}
+
+/// Case 1 with `Wrap` outside the module: the rule of `FbRuleTr` for `Wrap<$t>` says what its impl
+/// needs.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules((FbWrap<$t:ty>) => { $t: FbRuleTr })
+)]
+pub trait FbRuleTr {
+    fn count(&self) -> usize;
+}
+
+pub struct FbWrap<T>(pub T);
+
+impl<T: FbRuleTr> FbRuleTr for FbWrap<T> {
+    fn count(&self) -> usize {
+        1 + self.0.count()
+    }
+}
+
+#[expand_bridge::flatten_bounds_fetching(crate::FbRuleTr; FbRuleTr)]
+pub mod fb_case1_rule {
+    use super::FbWrap;
+    pub struct Stmt(pub Option<Box<FbWrap<Stmt>>>);
+
+    impl crate::FbRuleTr for Stmt
+    where
+        FbWrap<Stmt>: crate::FbRuleTr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| crate::FbRuleTr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case1_through_a_rule() {
+    use fb_case1_rule::Stmt;
+    let s = Stmt(Some(Box::new(FbWrap(Stmt(None)))));
+    assert_eq!(FbRuleTr::count(&s), 3);
+    assert_eq!(FbRuleTr::count(&FbWrap(s)), 4);
+}
+
+/// Case 1 with `Wrap` an announced type of a `#[decycle(flatten_bounds)]` module, which carries its
+/// impl.
+#[decycle::decycle]
+pub trait FbAnnTr {
+    fn count(&self) -> usize;
+}
+
+#[decycle::decycle(flatten_bounds)]
+pub mod fb_wraps {
+    #[decycle]
+    use super::FbAnnTr;
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Wrap<T>(pub T);
+    impl<T: FbAnnTr> FbAnnTr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[expand_bridge::flatten_bounds_fetching(crate::FbAnnTr; FbAnnTr, fb_wraps::Wrap)]
+pub mod fb_case1_announced {
+    use super::fb_wraps::Wrap;
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl crate::FbAnnTr for Stmt
+    where
+        Wrap<Stmt>: crate::FbAnnTr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| crate::FbAnnTr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case1_through_an_announced_type() {
+    use fb_case1_announced::Stmt;
+    use fb_wraps::Wrap;
+    let s = Stmt(Some(Box::new(Wrap(Stmt(None)))));
+    assert_eq!(FbAnnTr::count(&s), 3);
+    assert_eq!(FbAnnTr::count(&Wrap(s)), 4);
+}
+
+/// Case 2: the wrapper needs another trait. No cycle: the bound stays.
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_case2::Tr)]
+pub mod fb_case2 {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    #[derive(Clone)]
+    pub struct Wrap<T>(pub T);
+    #[derive(Clone)]
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl<T: Clone> crate::fb_case2::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            let _copy: T = self.0.clone();
+            1
+        }
+    }
+    impl crate::fb_case2::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fb_case2::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case2_a_leaf_on_another_trait() {
+    use fb_case2::{Stmt, Tr, Wrap};
+    let s = Stmt(Some(Box::new(Wrap(Stmt(None)))));
+    assert_eq!(s.count(), 2);
+    assert_eq!(Wrap(s).count(), 1);
+}
+
+/// Cases 3a and 3b: a pair with a leaf `u8: Tr`, without and with a cycle through `T`.
+macro_rules! fb_pair {
+    ($m:ident, $($t_bound:tt)*) => {
+        #[expand_bridge::flatten_bounds_with_graph(crate::$m::Tr)]
+        pub mod $m {
+            pub trait Tr {
+                fn count(&self) -> usize;
+            }
+            pub struct Pair<T, U>(pub T, pub U);
+            pub struct Stmt(pub Option<Box<Pair<Stmt, u8>>>);
+
+            impl crate::$m::Tr for u8 {
+                fn count(&self) -> usize {
+                    *self as usize
+                }
+            }
+            impl<T $($t_bound)*> crate::$m::Tr for Pair<T, u8>
+            where
+                u8: crate::$m::Tr,
+            {
+                fn count(&self) -> usize {
+                    1 + fb_pair!(@first self $($t_bound)*) + self.1.count()
+                }
+            }
+            impl crate::$m::Tr for Stmt
+            where
+                Pair<Stmt, u8>: crate::$m::Tr,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.as_ref().map_or(0, |p| Tr::count(&**p))
+                }
+            }
+        }
+    };
+    (@first $self:ident) => { 0 };
+    (@first $self:ident : $($rest:tt)*) => { $self.0.count() };
+}
+
+fb_pair!(fb_case3a,);
+fb_pair!(fb_case3b, : crate::fb_case3b::Tr);
+
+#[test]
+fn flatten_bounds_case3_a_pair_with_a_leaf() {
+    {
+        use fb_case3a::{Pair, Stmt, Tr};
+        let s = Stmt(Some(Box::new(Pair(Stmt(None), 100))));
+        assert_eq!(s.count(), 102);
+        assert_eq!(Pair(s, 7u8).count(), 8);
+    }
+    {
+        use fb_case3b::{Pair, Stmt, Tr};
+        let s = Stmt(Some(Box::new(Pair(
+            Stmt(Some(Box::new(Pair(Stmt(None), 10)))),
+            100,
+        ))));
+        assert_eq!(s.count(), 115);
+        assert_eq!(Pair(s, 7u8).count(), 123);
+    }
+}
+
+/// Case 4: one generic impl used twice, only its `Stmt` use on the cycle: the other bound stays.
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_case4::Tr)]
+pub mod fb_case4 {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Wrap<T>(pub T);
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>, pub Wrap<u8>);
+
+    impl crate::fb_case4::Tr for u8 {
+        fn count(&self) -> usize {
+            *self as usize
+        }
+    }
+    impl<T: crate::fb_case4::Tr> crate::fb_case4::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fb_case4::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fb_case4::Tr,
+        Wrap<u8>: crate::fb_case4::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w)) + self.1.count()
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case4_one_use_on_the_cycle() {
+    use fb_case4::{Stmt, Tr, Wrap};
+    let s = Stmt(Some(Box::new(Wrap(Stmt(None, Wrap(10))))), Wrap(100));
+    assert_eq!(s.count(), 115);
+    assert_eq!(Wrap(s).count(), 116);
+    assert_eq!(Wrap(5u8).count(), 6);
+}
+
+/// Case 4 with `Wrap` and the leaf impl outside the module, through a rule.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules((FbWrap4<$t:ty>) => { $t: FbRuleTr4 })
+)]
+pub trait FbRuleTr4 {
+    fn count(&self) -> usize;
+}
+
+pub struct FbWrap4<T>(pub T);
+
+impl<T: FbRuleTr4> FbRuleTr4 for FbWrap4<T> {
+    fn count(&self) -> usize {
+        1 + self.0.count()
+    }
+}
+
+impl FbRuleTr4 for u8 {
+    fn count(&self) -> usize {
+        *self as usize
+    }
+}
+
+#[expand_bridge::flatten_bounds_fetching(crate::FbRuleTr4; FbRuleTr4)]
+pub mod fb_case4_rule {
+    use super::FbWrap4;
+    pub struct Stmt(pub Option<Box<FbWrap4<Stmt>>>, pub FbWrap4<u8>);
+
+    impl crate::FbRuleTr4 for Stmt
+    where
+        FbWrap4<Stmt>: crate::FbRuleTr4,
+        FbWrap4<u8>: crate::FbRuleTr4,
+    {
+        fn count(&self) -> usize {
+            use crate::FbRuleTr4;
+            1 + self.0.as_ref().map_or(0, |w| FbRuleTr4::count(&**w)) + self.1.count()
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case4_through_a_rule() {
+    use fb_case4_rule::Stmt;
+    let s = Stmt(
+        Some(Box::new(FbWrap4(Stmt(None, FbWrap4(10))))),
+        FbWrap4(100),
+    );
+    assert_eq!(FbRuleTr4::count(&s), 115);
+    assert_eq!(FbRuleTr4::count(&FbWrap4(s)), 116);
+}
+
+/// Case 5: a bound more general than the header it reaches.
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_case5::Tr)]
+pub mod fb_case5 {
+    pub trait Tr<V> {
+        fn count(&self) -> usize;
+    }
+    pub struct X(pub Option<Box<A>>);
+    pub struct A(pub Option<Box<X>>);
+
+    impl<V> crate::fb_case5::Tr<V> for X
+    where
+        A: crate::fb_case5::Tr<V>,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |a| <A as Tr<V>>::count(a))
+        }
+    }
+    impl<T> crate::fb_case5::Tr<Vec<T>> for A
+    where
+        X: crate::fb_case5::Tr<Vec<T>>,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |x| <X as Tr<Vec<T>>>::count(x))
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case5_a_more_general_bound() {
+    use fb_case5::{Tr, A, X};
+    fn need<T: Tr<Vec<u8>>>(t: &T) -> usize {
+        t.count()
+    }
+    let x = X(Some(Box::new(A(Some(Box::new(X(Some(Box::new(A(
+        None,
+    ))))))))));
+    assert_eq!(need(&x), 4);
+    assert_eq!(need(&A(Some(Box::new(x)))), 5);
+}
+
+/// Case 6: a bound that grows without end is an error of the graph.
+pub mod fb_case6 {
+    #[expand_bridge::flatten_bounds_graph_error(crate::fb_case6::m::Tr)]
+    pub mod m {
+        pub trait Tr {}
+        pub struct G<T>(pub T);
+        pub struct W<T>(pub T);
+        impl crate::fb_case6::m::Tr for u8 {}
+        impl<T> crate::fb_case6::m::Tr for G<T> where G<W<T>>: crate::fb_case6::m::Tr {}
+    }
+}
+
+#[test]
+fn flatten_bounds_case6_a_growing_bound_is_an_error() {
+    assert!(
+        fb_case6::GRAPH_ERROR.starts_with(
+            "decycle: `G<W<W<W<W<W<W<W<W<T>>>>>>>>>: crate::fb_case6::m::Tr` grows without end"
+        ),
+        "{}",
+        fb_case6::GRAPH_ERROR
+    );
+}
+
+/// With a graph of `analyze_items`, case 1 works too: the bound on the cycle needs nothing that
+/// the graph does not show.
+#[expand_bridge::flatten_bounds_with_peeled_graph(crate::fb_peeled::Tr)]
+pub mod fb_peeled {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Wrap<T>(pub T);
+    pub struct Stmt(pub Option<Box<Wrap<Stmt>>>);
+
+    impl<T: crate::fb_peeled::Tr> crate::fb_peeled::Tr for Wrap<T> {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fb_peeled::Tr for Stmt
+    where
+        Wrap<Stmt>: crate::fb_peeled::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |w| Tr::count(&**w))
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_takes_a_graph_of_analyze_items() {
+    use fb_peeled::{Stmt, Tr, Wrap};
+    assert_eq!(Stmt(Some(Box::new(Wrap(Stmt(None))))).count(), 3);
+}
+
+/// Case 1 through a bound under `for<..>`: `List` needs `Sub<'r>` for every `'r`, and each
+/// `Sub<'r>` needs `List` and `&'r u8: Show`.
+pub trait FbShow {
+    fn show(&self) -> usize;
+}
+
+impl FbShow for &u8 {
+    fn show(&self) -> usize {
+        **self as usize
+    }
+}
+
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_hrtb::Tr)]
+pub mod fb_hrtb {
+    use crate::FbShow;
+    pub trait Tr<A> {
+        fn count(&self) -> usize;
+    }
+    pub struct List(pub u8, pub Option<Box<List>>);
+    pub struct Sub<'r>(pub &'r List);
+
+    impl<A> crate::fb_hrtb::Tr<A> for List
+    where
+        for<'r> Sub<'r>: crate::fb_hrtb::Tr<A>,
+    {
+        fn count(&self) -> usize {
+            self.1
+                .as_ref()
+                .map_or(0, |l| <Sub<'_> as Tr<A>>::count(&Sub(l)))
+        }
+    }
+    impl<'r, A> crate::fb_hrtb::Tr<A> for Sub<'r>
+    where
+        List: crate::fb_hrtb::Tr<A>,
+        &'r u8: FbShow,
+    {
+        fn count(&self) -> usize {
+            (&self.0 .0).show() + <List as Tr<A>>::count(self.0)
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_case1_through_a_bound_under_for() {
+    use fb_hrtb::{List, Tr};
+    let list = List(1, Some(Box::new(List(2, Some(Box::new(List(3, None)))))));
+    assert_eq!(<List as Tr<()>>::count(&list), 5);
+}
+
+/// A bound that a bound carried under `for<..>` states already is dropped, as the engine drops it:
+/// `&'r T: Clone` beside `for<'r1> &'r1 T: Clone`, the impl's `T` a fixed name (`E0283` before).
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_instance::Tr)]
+pub mod fb_instance {
+    pub trait Tr<A> {
+        fn depth(&self) -> usize;
+    }
+    pub struct List<T>(pub T, pub usize);
+    pub struct Sub<'r, T>(pub &'r List<T>);
+
+    impl<T, A> crate::fb_instance::Tr<A> for List<T>
+    where
+        for<'r> Sub<'r, T>: crate::fb_instance::Tr<A>,
+    {
+        fn depth(&self) -> usize {
+            if self.1 == 0 {
+                0
+            } else {
+                1 + <Sub<'_, T> as Tr<A>>::depth(&Sub(self))
+            }
+        }
+    }
+    impl<'r, T, A> crate::fb_instance::Tr<A> for Sub<'r, T>
+    where
+        List<T>: crate::fb_instance::Tr<A>,
+        &'r T: Clone,
+    {
+        fn depth(&self) -> usize {
+            let t: &'r T = &self.0 .0;
+            let _copy = t.clone();
+            self.0 .1 + 100
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_drops_a_stated_instance() {
+    use fb_instance::{List, Tr};
+    assert_eq!(<List<u8> as Tr<u8>>::depth(&List(1, 1)), 102);
+}
+
+/// A bound on a tuple, or on a reference, is followed through the impls of the module for them,
+/// which have no node, as the engine follows it (`E0275` before: they were not followed).
+#[expand_bridge::flatten_bounds_with_graph(crate::fb_no_node::Tr)]
+pub mod fb_no_node {
+    pub trait Tr {
+        fn count(&self) -> usize;
+    }
+    pub struct Stmt(pub Option<Box<(Expr, u8)>>);
+    pub struct Expr(pub Stmt);
+    pub struct Node(pub Option<Box<Leaf>>);
+    pub struct Leaf(pub Node);
+
+    impl<A: crate::fb_no_node::Tr, B: crate::fb_no_node::Tr> crate::fb_no_node::Tr for (A, B) {
+        fn count(&self) -> usize {
+            self.0.count() + self.1.count()
+        }
+    }
+    impl<T: crate::fb_no_node::Tr + ?Sized> crate::fb_no_node::Tr for &T {
+        fn count(&self) -> usize {
+            (**self).count()
+        }
+    }
+    impl crate::fb_no_node::Tr for u8 {
+        fn count(&self) -> usize {
+            *self as usize
+        }
+    }
+    impl crate::fb_no_node::Tr for Stmt
+    where
+        (Expr, u8): crate::fb_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |pair| Tr::count(&**pair))
+        }
+    }
+    impl crate::fb_no_node::Tr for Expr
+    where
+        Stmt: crate::fb_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+    impl crate::fb_no_node::Tr for Node
+    where
+        for<'a> &'a Leaf: crate::fb_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.as_ref().map_or(0, |l| Tr::count(&&**l))
+        }
+    }
+    impl crate::fb_no_node::Tr for Leaf
+    where
+        Node: crate::fb_no_node::Tr,
+    {
+        fn count(&self) -> usize {
+            1 + self.0.count()
+        }
+    }
+}
+
+#[test]
+fn flatten_bounds_follows_impls_with_no_node() {
+    use fb_no_node::{Expr, Leaf, Node, Stmt, Tr};
+    // Stmt(1) + (Expr(1) + Stmt(1), 10)
+    assert_eq!(Stmt(Some(Box::new((Expr(Stmt(None)), 10)))).count(), 13);
+    // Node(1) + Leaf(1) + Node(1)
+    assert_eq!(Node(Some(Box::new(Leaf(Node(None))))).count(), 3);
+}
+
+/// `module` after `flatten_bounds::process_module_with_graph`, over the graph of
+/// `analyze_announced` (`announced`) or `analyze_items`, for the trait `Tr`, as text.
+fn flatten_bounds_output(module: &syn::ItemMod, announced: bool) -> String {
+    use decycle::analysis::{analyze_announced, analyze_items, peel_generic_args, PathKey};
+    let traits = [PathKey::new(syn::parse_quote!(Tr))].into();
+    let items = &module.content.as_ref().unwrap().1;
+    let graph = if announced {
+        analyze_announced(items, &traits, &Default::default()).unwrap()
+    } else {
+        analyze_items(items, &traits, peel_generic_args)
+    };
+    decycle::flatten_bounds::process_module_with_graph(
+        module.clone(),
+        &graph,
+        &syn::parse_quote!(::decycle),
+    )
+    .to_string()
+}
+
+/// The impls of `module` after `flatten_bounds::process_module_with_graph`, over the graph of
+/// `analyze_announced` (`announced`) or `analyze_items`, for the trait `Tr`: each as
+/// `self type => where clause`, squished.
+fn flatten_bounds_where_clauses(module: &syn::ItemMod, announced: bool) -> Vec<String> {
+    let out: syn::ItemMod = syn::parse_str(&flatten_bounds_output(module, announced)).unwrap();
+    let squish = |t: &dyn quote::ToTokens| -> String {
+        t.to_token_stream().to_string().split_whitespace().collect()
+    };
+    out.content
+        .unwrap()
+        .1
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Impl(im) => Some(format!(
+                "{} => {}",
+                squish(&im.self_ty),
+                squish(&im.generics.where_clause)
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Only a bound on a cycle is replaced, where the impl writes it, by what the cycle needs: the
+/// leaves of its nodes (`Stmt: Clone`, from `Wrap`'s impl), and the bounds that leave it
+/// (`Wrap<u8>: Tr`, which the impl states already). `u8: Tr` holds, and is not written.
+#[test]
+fn flatten_bounds_replaces_a_bound_on_a_cycle_by_what_the_cycle_needs() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            #[decycle]
+            pub trait Tr {}
+            pub struct Wrap<T>(pub T);
+            pub struct Stmt;
+            impl Tr for u8 {}
+            impl<T: Tr + Clone> Tr for Wrap<T> {}
+            impl Tr for Stmt where Wrap<Stmt>: Tr, Wrap<u8>: Tr, Stmt: Default {}
+        }
+    };
+    assert_eq!(
+        flatten_bounds_where_clauses(&module, true),
+        [
+            "u8 => ",
+            "Wrap<T> => ",
+            "Stmt => whereStmt:Clone,Wrap<u8>:Tr,Stmt:Default",
+        ]
+    );
+}
+
+/// A cycle through a bound under `for<'r>`: the leaf it needs keeps the `for<..>`, renamed in the
+/// impl that has a `'r`, where the bound it states already is dropped.
+#[test]
+fn flatten_bounds_writes_a_leaf_under_for() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct List;
+            pub struct Sub<'r>(&'r u8);
+            impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A> {}
+            impl<'r, A> Tr<A> for Sub<'r> where List: Tr<A>, &'r u8: Show {}
+        }
+    };
+    assert_eq!(
+        flatten_bounds_where_clauses(&module, true),
+        [
+            "List => wherefor<'r>&'ru8:Show",
+            "Sub<'r> => wherefor<'r1>&'r1u8:Show",
+        ]
+    );
+}
+
+/// A graph of `analyze_items` stores no leaves, and fills in nothing through a generic impl: it
+/// does not show the `Stmt<S>: Clone` that `Wrap`'s impl needs, where the graph of
+/// `analyze_announced` has it. Without it, `Stmt<S>: Tr` would hold for every `S`, so a body or a
+/// caller could pick another method, and the program compile and do something else. The rewrite
+/// reads what the node needs from `Wrap`'s impl, and it is an error.
+#[test]
+fn flatten_bounds_with_a_graph_of_analyze_items_rejects_a_missing_leaf() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct Wrap<T>(pub T);
+            pub struct Stmt<S>(pub S);
+            impl<T: Tr + Clone> Tr for Wrap<T> {}
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr {}
+        }
+    };
+    assert_eq!(
+        flatten_bounds_where_clauses(&module, true),
+        ["Wrap<T> => ", "Stmt<S> => whereStmt<S>:Clone"]
+    );
+    let out = flatten_bounds_output(&module, false);
+    assert!(
+        out.contains(
+            "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and \
+             `impl<T: Tr + Clone> Tr for Wrap<T>` needs `Stmt<S>: Clone` for it, which the graph \
+             does not show"
+        ),
+        "{out}"
+    );
+}
+
+/// A graph of `analyze_announced` leaves the where clause of a node whose proof leaves something
+/// out `None`: here `T::Out: Clone`, which cannot be written once `T` is `Stmt<S>`. The rewrite
+/// reads it from `Wrap`'s impl, and it is an error, as in the engine: without it, `Stmt<S>: Tr`
+/// would hold for every `S`.
+#[test]
+fn flatten_bounds_rejects_a_cycle_that_leaves_a_bound_out() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct Wrap<T>(pub T);
+            pub struct Stmt<S>(pub S);
+            impl<T: Tr> Tr for Wrap<T> where T::Out: Clone {}
+            impl<S> Tr for Stmt<S> where Wrap<Stmt<S>>: Tr {}
+        }
+    };
+    let out = flatten_bounds_output(&module, true);
+    assert!(
+        out.contains(
+            "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and what proves that \
+             needs `T::Out: Clone`, a bound on an associated type of a parameter"
+        ),
+        "{out}"
+    );
+}
+
+/// A bound on an associated type of a node on the impl's own cycle: rustc proves the node to read
+/// the type, which needs the impl again (`E0275` before).
+#[test]
+fn flatten_bounds_rejects_a_projection_of_a_node_on_the_cycle() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct A;
+            pub struct B;
+            impl Tr for A where B: Tr, <B as Tr>::Out: Clone {}
+            impl Tr for B where A: Tr {}
+        }
+    };
+    let out = flatten_bounds_output(&module, true);
+    assert!(
+        out.contains(
+            "decycle: this bound names `<B as Tr>::Out`, an associated type of `B: Tr`, which is \
+             on a cycle with this impl"
+        ),
+        "{out}"
+    );
+}
+
+/// A bound with an associated-type constraint on a cycle, toward an impl with no parameters: the
+/// constraint would be lost (`B`'s impl may give `Out` another type), so it is an error, as in the
+/// engine.
+#[test]
+fn flatten_bounds_rejects_a_constraint_on_a_cycle() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct A;
+            pub struct B;
+            impl Tr for A where B: Tr<Out = u8> {}
+            impl Tr for B where A: Tr {}
+        }
+    };
+    let out = flatten_bounds_output(&module, true);
+    assert!(
+        out.contains(
+            "decycle: this bound is on a cycle through `B: Tr<Out = u8>`, whose associated-type \
+             constraint would be lost when the bounds on the cycle are replaced"
+        ),
+        "{out}"
+    );
+}
+
+/// `Self` in a node of `A`'s impl is `A`. `B`'s rewrite goes through `A`, which has no parameters:
+/// its bound `Vec<Self::Out>: Tr` is left out, not written in `B`, where `Self` is `B`. `A` states
+/// it. Before, `B` got `Vec<Self::Out>: Tr`.
+#[test]
+fn flatten_bounds_does_not_carry_self_of_another_impl() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct A;
+            pub struct B;
+            impl<T: Tr> Tr for Vec<T> {}
+            impl Tr for A where B: Tr, Vec<Self::Out>: Tr {}
+            impl Tr for B where A: Tr {}
+        }
+    };
+    assert_eq!(
+        flatten_bounds_where_clauses(&module, true),
+        ["Vec<T> => ", "A => whereVec<Self::Out>:Tr", "B => ",]
+    );
+}
+
+/// An impl with an elided lifetime in its header (`&Foo`) has a parameter: the rewrite does not
+/// see through it, so its `Self: Copy` is not carried into `Bar` as `&Foo: Copy`, which cannot be
+/// written there (`E0637`). `Bar` gets what its cycle needs, `&'static Foo: Copy`.
+#[test]
+fn flatten_bounds_does_not_see_through_an_elided_header() {
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            pub struct Foo;
+            pub struct Bar;
+            impl Tr for &Foo where Bar: Tr, Self: Copy {}
+            impl Tr for Bar where &'static Foo: Tr {}
+        }
+    };
+    let clauses = flatten_bounds_where_clauses(&module, true);
+    assert_eq!(clauses[1], "Bar => where&'staticFoo:Copy");
+}
+
+/// A malformed graph is a compile error, with the module as given, its markers taken.
+#[test]
+fn flatten_bounds_rejects_a_malformed_graph() {
+    use decycle::analysis::safegraph::graph::Graph as _;
+    use decycle::analysis::{Graph, ObligationNode};
+    let module: syn::ItemMod = syn::parse_quote! {
+        mod m {
+            #[decycle]
+            pub trait Tr {}
+            pub struct List;
+            impl Tr for List {}
+        }
+    };
+    let mut graph = Graph::default();
+    graph.scope_mut(|mut ctx| {
+        ctx.insert_node(ObligationNode {
+            in_module: true,
+            generics: Default::default(),
+            ty: syn::parse_quote!(&List),
+            trait_path: syn::parse_quote!(Tr),
+            binder: None,
+        })
+        .unwrap();
+    });
+    let out = decycle::flatten_bounds::process_module_with_graph(
+        module,
+        &graph,
+        &syn::parse_quote!(::decycle),
+    )
+    .to_string();
+    assert!(out.contains("which is not a path"), "{out}");
+    assert!(out.contains("pub struct List"), "{out}");
+    assert!(!out.contains("decycle ]"), "{out}");
 }

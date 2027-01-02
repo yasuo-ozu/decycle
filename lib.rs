@@ -6,15 +6,23 @@
 #[doc(hidden)]
 pub use decycle_macro::__finalize;
 
+#[doc(hidden)]
+pub use decycle_macro::__flatten_bounds;
+
 /// Re-export of the [`announce`](https://docs.rs/announce) crate, which `#[decycle]` on a trait
 /// outside a module uses.
 #[cfg(feature = "announce")]
 pub use announce;
 
-/// The obligation graph of a set of impls (`analyze_items`), for macro authors who feed it to
-/// `ranked::process_module_with_graph` or `structural::process_module_with_graph`.
+/// The obligation graph of a set of impls (`analyze_items`, or `analyze_announced` from announce
+/// data), for macro authors who feed it to `ranked::process_module_with_graph`,
+/// `structural::process_module_with_graph` or `flatten_bounds::process_module_with_graph`.
 #[cfg(feature = "api")]
 pub use decycle_impl::analysis;
+/// The programmatic API of the **flatten-bounds** engine (`#[decycle(flatten_bounds)]`), for macro
+/// authors.
+#[cfg(feature = "api")]
+pub use decycle_impl::flatten_bounds;
 /// The programmatic API of the default **ranked** engine, for macro authors. Most users want the
 /// [`macro@decycle`] attribute instead.
 #[cfg(feature = "api")]
@@ -26,17 +34,23 @@ pub use decycle_impl::structural;
 /// Attribute macro that rewrites a module to break circular trait obligations. The crate
 /// documentation is the full guide.
 ///
-/// # Two engines
+/// # Three engines
 ///
-/// On a module, `#[decycle]` uses one of two engines:
+/// On a module, `#[decycle]` uses one of three engines:
 ///
 /// - the default **ranked** engine (`#[decycle]`): hidden "Ranked" helper traits, plus a
 ///   thread-local re-entry registry at run time;
 /// - the **structural** engine (`#[decycle(structural)]`): a `#[repr(transparent)]` twin per type
-///   and layout casts, with nothing at run time.
+///   and layout casts, with nothing at run time;
+/// - the **flatten-bounds** engine (`#[decycle(flatten_bounds)]`), after the `coinduction` crate:
+///   it follows each bound through the impls of the module, the rules of its trait and the impls of
+///   announced types, and replaces each bound on a cycle by the bounds that the cycle needs. It
+///   peels nothing, and emits only your impls with new `where` clauses.
 ///
-/// The crate documentation compares them under *Two algorithms*. Both need the whole cycle in one
-/// inline `#[decycle]` module. Mark each trait of the cycle, either with `#[decycle]` on its
+/// The crate documentation compares the first two under *Two algorithms*, and describes the third
+/// under *The flatten-bounds engine*. The ranked and structural engines need the whole cycle in one
+/// inline `#[decycle]` module; the flatten-bounds engine can also follow it through the announced
+/// types of other modules. Mark each trait of the cycle, either with `#[decycle]` on its
 /// definition or with a `#[decycle] use` of a trait defined elsewhere.
 ///
 /// ```rust
@@ -86,9 +100,11 @@ pub use decycle_impl::structural;
 /// ## Attribute Arguments
 ///
 /// - **Module**:
-///   - `#[decycle::decycle(structural, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+///   - `#[decycle::decycle(structural | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
 ///   - `structural`: use the structural engine. It cannot be combined with `recurse_level` or
 ///     `support_infinite_cycle`.
+///   - `flatten_bounds`: use the flatten-bounds engine. It cannot be combined with `structural`,
+///     `recurse_level` or `support_infinite_cycle`.
 ///   - `module`: the absolute path of the annotated module (`crate::path::to::m`). See below.
 ///   - `recurse_level`: expansion depth (default 10, at least 1). Ranked engine only.
 ///   - `support_infinite_cycle`: let recursion go past the floor (default true). Ranked engine
@@ -99,6 +115,13 @@ pub use decycle_impl::structural;
 ///     [`#[announce]`](https://docs.rs/announce), so that `#[decycle] use` can bring it into a
 ///     module from any crate. Paths in the trait must be absolute, except std prelude names. See
 ///     also [`check`].
+///   - `meta = decycle::rules((<pattern>) => { <predicates> }, ...)`, an option of
+///     [`#[announce]`](https://docs.rs/announce): the rules of the trait, which the flatten-bounds
+///     engine follows a bound through, as in `(Vec<$t:ty>) => { $t: Size }`.
+/// - **Type** (in a `#[decycle(flatten_bounds)]` module):
+///   - [`#[announce]`](https://docs.rs/announce) on a struct, enum or union: its announcement
+///     carries its impls of the module's traits, and another `#[decycle(flatten_bounds)]` module
+///     follows the bounds on it after `#[decycle] use path::Type;`.
 ///
 /// The crate documentation describes each argument in detail.
 ///
@@ -206,7 +229,11 @@ pub use decycle_impl::structural;
 ///
 /// ## Unsupported shapes
 ///
-/// Both engines reject these with an error on the item:
+/// The ranked and structural engines reject these with an error on the item. The flatten-bounds
+/// engine leaves the items of an impl as written, so it accepts `async fn` and return-position
+/// `impl Trait`. It follows a wrapped bound through an impl of the module, a rule of the trait or
+/// an impl of an announced type, and through nothing else. It does not break a cycle between the
+/// types of two modules.
 ///
 /// - `async fn`: return a boxed future (`-> Pin<Box<dyn Future<Output = ..>>>`) instead;
 /// - return-position `impl Trait`: declare an associated type and return it

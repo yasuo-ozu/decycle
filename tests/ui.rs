@@ -251,7 +251,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`"
     )]
@@ -295,7 +295,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_error = "overflow evaluating the requirement `B: Ev`"
     )]
@@ -343,7 +343,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args {
         use decycle::decycle;
@@ -372,7 +372,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args_structural {
         use decycle::decycle;
@@ -4198,6 +4198,742 @@ mod growth {
                         return src.tick();
                     }
                     <A as Eval>::eval(&mut src, depth - 1)
+                }
+            }
+        }
+
+        fn main() {}
+    }
+}
+
+/// The flatten-bounds engine, `#[decycle(flatten_bounds)]`: its arguments, rules and announced
+/// types.
+mod flatten_bounds {
+    use subcrate::subcrate;
+
+    #[subcrate(
+        ::decycle,
+        should_error = "`flatten_bounds` and `structural` are two engines: pick one",
+        error_count = 1
+    )]
+    mod with_structural {
+        #[decycle::decycle(flatten_bounds, structural)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        should_error = "recurse_level / support_infinite_cycle are not supported with `flatten_bounds`",
+        error_count = 1
+    )]
+    mod with_recurse_level {
+        #[decycle::decycle(flatten_bounds, recurse_level = 3)]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "`flatten_bounds` applies to a `#[decycle]` module, not a trait",
+        should_error = "write it on the enclosing `#[decycle] mod`",
+        should_spanned = "#[decycle::decycle(flatten_bounds)]"
+    )]
+    mod on_a_trait {
+        #[decycle::decycle(flatten_bounds)]
+        pub trait T {
+            fn f(&self) -> usize;
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "cannot detect traits nor `use` statement annotated with #[decycle]",
+        should_spanned = "#[decycle::decycle(flatten_bounds)]"
+    )]
+    mod no_decycle_trait {
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            pub trait Ev {
+                fn ev(&self) -> i64;
+            }
+        }
+
+        fn main() {}
+    }
+
+    // Without a rule for `Vec`, `Vec<S>: Count` is a leaf: it stays as written, and decycle does
+    // not peel it to `S: Count`. rustc then proves it with the impl for `Vec<T>`, which leads back
+    // to `S: Count`: the cycle is not broken.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "overflow evaluating the requirement"
+    )]
+    mod unmatched_bound_on_a_cycle {
+        #[decycle::decycle]
+        pub trait Count {
+            fn count(&self) -> usize;
+        }
+
+        impl<T: Count> Count for Vec<T> {
+            fn count(&self) -> usize {
+                self.iter().map(Count::count).sum()
+            }
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            use super::Count;
+
+            pub struct S(pub Vec<S>);
+
+            impl Count for S
+            where
+                Vec<S>: Count,
+            {
+                fn count(&self) -> usize {
+                    1 + self.0.count()
+                }
+            }
+        }
+
+        fn main() {
+            let _ = Count::count(&m::S(Vec::new()));
+        }
+    }
+
+    // `A<str>: Marker` needs `B<str>: Marker`, whose impl needs `str: Sized`, as without decycle.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "the size for values of type `str` cannot be known at compilation time"
+    )]
+    mod implicit_sized_on_a_cycle {
+        #[decycle::decycle(flatten_bounds)]
+        pub mod m {
+            #[decycle]
+            pub trait Marker {
+                fn mark() -> &'static str;
+            }
+
+            pub struct A<T: ?Sized>(pub Box<T>);
+            pub struct B<T: ?Sized>(pub Box<T>);
+
+            impl<T: ?Sized> Marker for A<T>
+            where
+                B<T>: Marker,
+            {
+                fn mark() -> &'static str {
+                    "A"
+                }
+            }
+
+            impl<T> Marker for B<T>
+            where
+                A<T>: Marker,
+            {
+                fn mark() -> &'static str {
+                    "B"
+                }
+            }
+        }
+
+        fn mark<X: m::Marker + ?Sized>() -> &'static str {
+            X::mark()
+        }
+
+        fn main() {
+            let _ = mark::<m::A<str>>();
+        }
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `G<W<W<W<W<W<W<W<W<T>>>>>>>>>: Count` grows without end through the impls",
+        should_error = "a bound that comes back on a bigger type each time never closes a cycle; bound the type itself"
+    )]
+    mod growing_type {
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+
+            pub struct G<T>(pub T);
+            pub struct W<T>(pub T);
+
+            // G<T> -> G<W<T>> -> G<W<W<T>>> -> ...
+            impl<T> Count for G<T>
+            where
+                G<W<T>>: Count,
+            {
+                fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // `Wrap<Stmt<S>>: Tr` needs `<Stmt<S> as Tr>::Out: Clone`, which cannot be written in the
+    // impl of `Stmt` (`Stmt<S>::Out` is ambiguous). Replaced without it, the bound would hold for
+    // every `S`, and `(&w).name()` would call `Fallback::name`: a program that compiles and does
+    // something else. Before, it did.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: this bound is on a cycle through `Wrap<Stmt<S>>: Tr`, and what proves that needs `T::Out: Clone`, a bound on an associated type of a parameter, which cannot be written once the parameter is a concrete type: the bounds on the cycle cannot be replaced without it",
+        should_error = "name the trait of the associated type (`<T as Trait>::Out`): such a bound is carried as written, if the trait is not on the cycle"
+    )]
+    mod bound_on_an_associated_type_through_a_cycle {
+        #[decycle::decycle(flatten_bounds)]
+        pub mod m {
+            use std::marker::PhantomData;
+
+            #[decycle]
+            pub trait Tr {
+                type Out;
+                fn name(&self) -> String;
+            }
+            pub trait Fallback {
+                fn name(&self) -> String;
+            }
+            impl<T> Fallback for &T {
+                fn name(&self) -> String {
+                    "fallback".to_string()
+                }
+            }
+
+            pub struct Wrap<T>(pub T);
+            impl<T: Tr> Tr for Wrap<T>
+            where
+                T::Out: Clone,
+            {
+                type Out = ();
+                fn name(&self) -> String {
+                    "Tr for Wrap".to_string()
+                }
+            }
+
+            pub struct Stmt<S>(pub PhantomData<S>);
+            impl<S> Tr for Stmt<S>
+            where
+                Wrap<Stmt<S>>: Tr,
+            {
+                type Out = S;
+                fn name(&self) -> String {
+                    #[allow(unused_imports)]
+                    use Fallback as _;
+                    let w: Wrap<Stmt<S>> = Wrap(Stmt(PhantomData));
+                    (&w).name()
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // `<Stmt<S> as Tr<A>>::Error` is read by proving `Stmt<S>: Tr<A>`, which is on a cycle with
+    // `Expr`'s impl: rustc would overflow (`E0275`), as it did before.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: this bound names `<Stmt<S> as Tr<A>>::Error`, an associated type of `Stmt<S>: Tr<A>`, which is on a cycle with this impl",
+        should_error = "rustc must prove `Stmt<S>: Tr<A>` to read the type, which needs this impl again (`E0275`); once the cycle is broken, rustc reads the type from the impl that proves it, so leave the bound out, or bound the type that impl gives it"
+    )]
+    mod bound_on_an_associated_type_of_a_type_on_the_cycle {
+        #[decycle::decycle(flatten_bounds)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<A> {
+                type Error;
+                fn run(&self, a: &A) -> Result<usize, Self::Error>;
+            }
+            pub struct Expr<S>(pub Option<Box<Stmt<S>>>);
+            pub struct Stmt<S>(pub Option<Box<Expr<S>>>, pub S);
+
+            impl<S, A> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A>,
+                <Stmt<S> as Tr<A>>::Error: Into<String>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(s) => s.run(a).map_err(Into::into),
+                        None => Ok(1),
+                    }
+                }
+            }
+            impl<S, A> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(e) => e.run(a).map(|n| n + 1),
+                        None => Ok(1),
+                    }
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A bound with an associated-type constraint is followed as its trait bound. On a cycle, the
+    // constraint would be lost. Before, the cycle was not seen, and rustc overflowed (`E0275`).
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: this bound is on a cycle through `Stmt<S>: Tr<A, Error = String>`, whose associated-type constraint would be lost when the bounds on the cycle are replaced",
+        should_error = "write the bound without the constraint: once it is replaced, rustc reads the associated type from the impl that proves it"
+    )]
+    mod constraint_on_a_cycle {
+        #[decycle::decycle(flatten_bounds)]
+        pub mod m {
+            #[decycle]
+            pub trait Tr<A> {
+                type Error;
+                fn run(&self, a: &A) -> Result<usize, Self::Error>;
+            }
+            pub struct Expr<S>(pub Option<Box<Stmt<S>>>);
+            pub struct Stmt<S>(pub Option<Box<Expr<S>>>, pub S);
+
+            impl<S, A> Tr<A> for Expr<S>
+            where
+                Stmt<S>: Tr<A, Error = String>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(s) => s.run(a),
+                        None => Ok(1),
+                    }
+                }
+            }
+            impl<S, A> Tr<A> for Stmt<S>
+            where
+                Expr<S>: Tr<A>,
+            {
+                type Error = String;
+                fn run(&self, a: &A) -> Result<usize, String> {
+                    match &self.0 {
+                        Some(e) => e.run(a).map(|n| n + 1),
+                        None => Ok(1),
+                    }
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: repetitions are not supported in a rule",
+        should_error = "write one rule for each shape, as `($a:ty, $b:ty)` and `($a:ty, $b:ty, $c:ty)`"
+    )]
+    mod rule_repetition {
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                meta = decycle::rules(($($t:ty),*) => { $($t: Count),* })
+            )]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `:ident` is not supported in the pattern of a rule",
+        should_error = "use `$x:ty` for a type, `$x:lifetime` for a lifetime, or `$x:expr` for a const value",
+        should_spanned = "ident"
+    )]
+    mod rule_fragment {
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                meta = decycle::rules((Vec<$t:ident>) => { $t: Count })
+            )]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `$u` is not bound by the pattern of the rule",
+        should_spanned = "u"
+    )]
+    mod rule_unbound_metavariable {
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                meta = decycle::rules((Vec<$t:ty>) => { $u: Count })
+            )]
+            pub trait Count {
+                fn count(&self) -> usize;
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A rule is read in the impls of other types, where `Self` is that impl's own type.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: a rule cannot name `Self`",
+        should_error = "name the type by the pattern and its metavariables, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`",
+        should_spanned = "Self"
+    )]
+    mod rule_names_self {
+        pub trait Marker {}
+
+        pub struct Wrapper<T>(pub Option<Box<T>>);
+
+        #[decycle::announce::announce(
+            announce = ::decycle::announce,
+            meta = decycle::rules((Wrapper<$t:ty>) => { $t: crate::Size, Self: crate::Marker })
+        )]
+        pub trait Size {
+            fn size(&self) -> usize;
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            use super::Size;
+
+            pub struct Tree(pub super::Wrapper<Tree>);
+
+            impl Size for Tree
+            where
+                Wrapper<Tree>: Size,
+            {
+                fn size(&self) -> usize {
+                    0
+                }
+            }
+            use super::Wrapper;
+        }
+
+        fn main() {}
+    }
+
+    // `Helper` in the rule means `defs::Helper`. In `m` it would mean `m::Helper`.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Helper`, in the rules of `Size`, is a relative path, which resolves only where the trait is defined: this module cannot follow it",
+        should_error = "write it by its absolute path in the rule (`crate::defs::Helper`, `::core::fmt::Debug`)",
+        should_spanned = "Size"
+    )]
+    mod rule_relative_name {
+        pub mod defs {
+            pub trait Helper {}
+
+            #[decycle::announce::announce(
+                announce = ::decycle::announce,
+                allow_std_prelude = true,
+                meta = decycle::rules((Vec<$t:ty>) => { $t: Size + Helper })
+            )]
+            pub trait Size {
+                fn size(&self) -> usize;
+            }
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            use super::defs::Size;
+
+            pub trait Helper {}
+
+            pub struct Tree(pub Vec<Tree>);
+            impl Helper for Tree {}
+
+            impl Size for Tree
+            where
+                Vec<Tree>: Size,
+            {
+                fn size(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A type announced outside a `#[decycle(flatten_bounds)]` module carries no impls.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Plain` is announced without its impls",
+        should_error = "announce the type in a `#[decycle(flatten_bounds)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`",
+        should_spanned = "Plain"
+    )]
+    mod type_without_impls {
+        #[decycle::decycle]
+        pub trait Count {
+            fn count(&self) -> usize;
+        }
+
+        #[decycle::announce::announce(announce = ::decycle::announce)]
+        pub struct Plain<T>(pub T);
+
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            use super::{Count, Plain};
+
+            pub struct S;
+
+            impl Count for S
+            where
+                Plain<S>: Count,
+            {
+                fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `#[decycle] use` in a `#[decycle(flatten_bounds)]` module brings in a trait, or a struct, enum or union announced by such a module, and `Alias` is neither",
+        should_spanned = "Alias"
+    )]
+    mod use_not_a_trait_or_type {
+        #[decycle::announce::announce(announce = ::decycle::announce)]
+        pub type Alias = u8;
+
+        #[decycle::decycle(flatten_bounds)]
+        mod m {
+            #[decycle]
+            use super::Alias;
+
+            #[decycle]
+            pub trait Tr {
+                fn f(&self);
+            }
+        }
+
+        fn main() {}
+    }
+
+    // `Helper` is relative to `data`, which has no `module = path`: its announced impls name it as
+    // `Helper`, which does not resolve in `user`.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+        should_error = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(flatten_bounds)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths",
+        should_spanned = "Data"
+    )]
+    mod relative_announced_path {
+        #[decycle::decycle]
+        pub trait Count {
+            fn count(&self) -> usize;
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        pub mod data {
+            #[decycle]
+            use super::Count;
+
+            pub struct Helper<T>(pub T);
+
+            // The field is absolute, as announce requires; the bound of the impl is not.
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(pub crate::data::Helper<T>);
+
+            impl<T> Count for Data<T>
+            where
+                Helper<T>: Count,
+            {
+                fn count(&self) -> usize {
+                    self.0.count()
+                }
+            }
+
+            impl<T: Count> Count for Helper<T> {
+                fn count(&self) -> usize {
+                    self.0.count()
+                }
+            }
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod user {
+            #[decycle]
+            use super::data::Data;
+            #[decycle]
+            use super::Count;
+
+            pub struct S;
+
+            impl Count for S
+            where
+                Data<S>: Count,
+            {
+                fn count(&self) -> usize {
+                    0
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // The arguments of the trait of an announced impl are compared with the bound's by their
+    // names: `Helper` there is `data::Helper`, and `user` has another one.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+        should_spanned = "Data"
+    )]
+    mod relative_announced_trait_argument {
+        #[decycle::decycle]
+        pub trait Tagged<X> {
+            fn tagged(&self) -> usize;
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        pub mod data {
+            #[decycle]
+            use super::Tagged;
+
+            pub struct Helper;
+
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Data<T>(pub ::core::option::Option<::std::boxed::Box<T>>);
+
+            impl<T> Tagged<Helper> for Data<T>
+            where
+                T: Tagged<u8>,
+            {
+                fn tagged(&self) -> usize {
+                    1
+                }
+            }
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod user {
+            #[decycle]
+            use super::data::Data;
+            #[decycle]
+            use super::Tagged;
+
+            pub struct Helper;
+
+            pub struct Node(pub Data<Node>);
+
+            impl Tagged<u8> for Node
+            where
+                Data<Node>: Tagged<Helper>,
+            {
+                fn tagged(&self) -> usize {
+                    2
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A trait that the announcing module imports is relative too: a bound on it may reach the
+    // `where` clauses of the module reading the impls, where `Debug` names nothing.
+    #[subcrate(
+        ::decycle,
+        error_count = 1,
+        should_error = "decycle: `Debug`, in the impls announced with `Tree`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
+        should_spanned = "Tree"
+    )]
+    mod relative_announced_trait {
+        #[decycle::decycle]
+        pub trait Size {
+            fn size(&self) -> usize;
+        }
+
+        #[decycle::decycle(flatten_bounds, module = crate::trees)]
+        pub mod trees {
+            #[decycle]
+            use super::Size;
+            use std::fmt::Debug;
+
+            #[decycle::announce::announce(announce = ::decycle::announce)]
+            pub struct Tree<T>(pub ::std::vec::Vec<T>);
+
+            impl<T: Debug> Size for Tree<T> {
+                fn size(&self) -> usize {
+                    self.0.len()
+                }
+            }
+        }
+
+        #[decycle::decycle(flatten_bounds)]
+        mod user {
+            #[decycle]
+            use super::trees::Tree;
+            #[decycle]
+            use super::Size;
+
+            #[derive(Debug)]
+            pub struct S;
+
+            impl Size for S
+            where
+                Tree<S>: Size,
+            {
+                fn size(&self) -> usize {
+                    0
                 }
             }
         }

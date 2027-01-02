@@ -49,6 +49,7 @@ pub(crate) enum Reading {
 
 /// An impl's generic parameters: `names` its type and const parameters, `consts` the const ones,
 /// `lifetimes` its lifetime parameters (spelled `'a`).
+#[derive(Clone)]
 pub(crate) struct Params {
     pub(crate) names: HashSet<String>,
     pub(crate) consts: HashSet<String>,

@@ -125,8 +125,9 @@ impl fmt::Debug for PathKey {
     }
 }
 
-/// One node of the graph [`analyze_items`] returns: an impl of a listed trait, or an obligation that
-/// a where bound of such an impl asks for.
+/// One node of the graph [`analyze_items`] or [`analyze_announced`](super::analyze_announced)
+/// returns: an impl of a listed trait, or an obligation that a where bound of such an impl asks
+/// for.
 ///
 /// A node with `in_module = true` is one impl of the module. Its `generics`, `ty` and `trait_path`
 /// are the impl's header as written: `impl<S, A: Copy> Parse<A> for crate::ast::Expr<S>`. Its `ty`
@@ -177,7 +178,11 @@ pub struct ObligationNode {
     /// that are not part of the cycle, that is every bound that reaches no `in_module = true` node.
     /// A predicate with both kinds of bound keeps only the others: in `B: Tr + Clone`, where
     /// `B: Tr` reaches one, the premise is `B: Clone`. The where clause is `None` when there are no
-    /// premises. With `in_module = false`, the where clause is always `None`.
+    /// premises. With `in_module = false`, the where clause is `None` in a graph of
+    /// [`analyze_items`]. In one of [`analyze_announced`](super::analyze_announced), it holds the
+    /// leaves that the obligation's resolution needs (`Stmt: Clone` for `Wrap<Stmt>: Tr` through
+    /// `impl<T: Clone> Tr for Wrap<T>`): it is empty when there are none, and `None` when they are
+    /// not known.
     pub generics: Generics,
     /// The self type, arguments kept. With `in_module = true`, the impl's, as written
     /// (`crate::ast::Expr<S>`): always a path type, with no `<X as T>`. With `in_module = false`,
@@ -215,8 +220,8 @@ impl fmt::Debug for ObligationNode {
     }
 }
 
-/// The graph [`analyze_items`] returns: [`ObligationNode`]s, and edges with no data. An edge
-/// `a -> b` says that `a` needs `b`.
+/// The graph [`analyze_items`] and [`analyze_announced`](super::analyze_announced) return:
+/// [`ObligationNode`]s, and edges with no data. An edge `a -> b` says that `a` needs `b`.
 pub type Graph = VecGraph<ObligationNode, ()>;
 
 /// The obligation graph of `items` for the traits in `traits`, with bounded types peeled by `peel`.
@@ -531,7 +536,7 @@ enum End {
 }
 
 /// Whether `a` and `b` are the same tokens.
-fn same_tokens(a: &impl ToTokens, b: &impl ToTokens) -> bool {
+pub(crate) fn same_tokens(a: &impl ToTokens, b: &impl ToTokens) -> bool {
     a.to_token_stream().to_string() == b.to_token_stream().to_string()
 }
 
@@ -576,13 +581,13 @@ fn is_empty_path(ty: &Type) -> bool {
 }
 
 /// The header of an impl of a listed trait.
-struct NodeImpl {
-    ty: PathKey,
-    trait_path: PathKey,
+pub(crate) struct NodeImpl {
+    pub(crate) ty: PathKey,
+    pub(crate) trait_path: PathKey,
     /// The trait with each `Self` in its arguments read as the self type (`Tr<Self>` in
     /// `impl Tr<Self> for Stmt` is `Tr<Stmt>`), for matching. `trait_path` stays as written.
     matched_trait: Path,
-    generics: Generics,
+    pub(crate) generics: Generics,
     /// The self type that `Self` in a bound is read as: `ty`, with each lifetime it leaves out
     /// named (`Sub<'__decycle_self_0>` for `Sub<'_>`).
     self_read: Path,
@@ -596,7 +601,7 @@ struct NodeImpl {
 
 impl NodeImpl {
     /// `None` unless `im` implements a listed trait (not `!Trait`) for a path type.
-    fn of(im: &ItemImpl, traits: &HashSet<PathKey>) -> Option<Self> {
+    pub(crate) fn of(im: &ItemImpl, traits: &HashSet<PathKey>) -> Option<Self> {
         let (trait_path, self_path) = node_header(im)?;
         let trait_path = PathKey::new(trait_path);
         if !traits.contains(&trait_path) {
@@ -879,7 +884,7 @@ impl<'a> Source<'a> {
 /// are left out. When the two traits have another number of type and const arguments, only the ones
 /// both have are unified (`Tr` and `Tr<u8>`, for `trait Tr<A = u8>`): a trait's defaults can only
 /// be its last parameters.
-fn header_matches(
+pub(crate) fn header_matches(
     target: &NodeImpl,
     ty: &Path,
     trait_path: &Path,
@@ -978,7 +983,7 @@ impl<'a> SelfIs<'a> {
     }
 
     /// For matching: a projection's `Self` too.
-    fn matching(self_path: &'a Path) -> Self {
+    pub(crate) fn matching(self_path: &'a Path) -> Self {
         SelfIs {
             self_path,
             projections: true,

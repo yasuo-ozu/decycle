@@ -29,7 +29,7 @@ All features are on by default. A normal `std` user needs none of these flags.
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
 | `std` | on | Drops the re-entry registry, a `thread_local!` map. The ranked engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The structural engine is not affected. |
-| `api` | on | Drops `decycle::{ranked, structural}`, the engines' entry points for macro authors. `no_std` needs it off. |
+| `api` | on | Drops `decycle::{ranked, structural, flatten_bounds, analysis}`, the engines' entry points for macro authors. `no_std` needs it off. |
 | `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
 
 **`no_std` needs `default-features = false`.** With the default features, `api` pulls
@@ -187,7 +187,8 @@ mod cycle {
 ## Two algorithms
 
 `#[decycle]` on a module uses one of two engines: the default **ranked** engine, or the
-**structural** engine with `#[decycle(structural)]`.
+**structural** engine with `#[decycle(structural)]`. A third engine, `#[decycle(flatten_bounds)]`, works
+in another way: see [The flatten-bounds engine](#the-flatten-bounds-engine).
 
 | | `#[decycle]` (ranked) | `#[decycle(structural)]` |
 | --- | --- | --- |
@@ -521,14 +522,336 @@ instantiations** of a generic method. Use the ranked engine for that. See
 The [coinduction](https://crates.io/crates/coinduction) crate
 ([docs.rs](https://docs.rs/coinduction)) solves the same problem in another way. It expands all
 related bounds into one flat set, which removes the loop at the type level.
+`#[decycle(flatten_bounds)]` does the same: see
+[The flatten-bounds engine](#the-flatten-bounds-engine).
+
+## The flatten-bounds engine
+
+`#[decycle(flatten_bounds)]` solves a module the way the
+[coinduction](https://crates.io/crates/coinduction) crate does. It does not peel bounds. It builds
+the graph of what each impl needs, from what the module and the definitions it uses say, and finds
+the cycles in it. Each bound on a cycle is replaced by the bounds that the cycle needs outside
+itself. The output is your impls with new `where` clauses: no helper trait, no cast, nothing at
+run time. It leaves the methods as written, so the limits in the table above that come from
+rewriting them do not apply to it (it accepts `async fn` and return-position `impl Trait` too).
+
+A bound on a trait of the module is followed only through:
+
+- an impl of the module;
+- a **rule** of the trait, written where the trait is defined;
+- an impl of an **announced type**, which another `#[decycle(flatten_bounds)]` module exports.
+
+A bound that none of them matches is left as written, and rustc proves it. So
+`Vec<Box<Stmt>>: Size` closes a cycle only if `Size` has rules for `Vec` and `Box`:
+
+```rust
+use decycle::decycle;
+
+// The rules of `Size`: its impls for `Vec<T>` and `Box<T>` need `T: Size`.
+#[decycle::announce::announce(
+    announce = ::decycle::announce,
+    allow_std_prelude = true,
+    meta = decycle::rules(
+        (Vec<$t:ty>) => { $t: Size },
+        (Box<$t:ty>) => { $t: Size }
+    )
+)]
+pub trait Size {
+    fn size(&self) -> usize;
+}
+
+impl<T: Size> Size for Vec<T> {
+    fn size(&self) -> usize {
+        self.iter().map(Size::size).sum()
+    }
+}
+
+impl<T: Size> Size for Box<T> {
+    fn size(&self) -> usize {
+        (**self).size()
+    }
+}
+
+// `Tree` is announced: its announcement carries its impl, `Vec<T>: Size`.
+#[decycle(flatten_bounds)]
+pub mod trees {
+    #[decycle]
+    use super::Size;
+
+    #[decycle::announce::announce(announce = ::decycle::announce)]
+    pub struct Tree<T>(pub ::std::vec::Vec<T>);
+
+    impl<T> Size for Tree<T>
+    where
+        Vec<T>: Size,
+    {
+        fn size(&self) -> usize {
+            1 + self.0.size()
+        }
+    }
+}
+
+#[decycle(flatten_bounds)]
+pub mod ast {
+    #[decycle]
+    use super::Size;
+    // An announced type: the bounds on it follow its impl.
+    #[decycle]
+    use super::trees::Tree;
+
+    pub struct Block(pub Tree<Box<Stmt>>);
+    pub enum Stmt {
+        Leaf,
+        Block(Block),
+    }
+
+    // `Tree<Box<Stmt>>` -> `Vec<Box<Stmt>>` (the impl of `Tree`) -> `Box<Stmt>` (the rule of
+    // `Vec`) -> `Stmt` (the rule of `Box`) -> `Block`: a cycle, which is broken.
+    impl Size for Block
+    where
+        Tree<Box<Stmt>>: Size,
+    {
+        fn size(&self) -> usize {
+            self.0.size()
+        }
+    }
+
+    impl Size for Stmt
+    where
+        Block: Size,
+    {
+        fn size(&self) -> usize {
+            match self {
+                Stmt::Leaf => 1,
+                Stmt::Block(b) => b.size(),
+            }
+        }
+    }
+}
+
+fn main() {
+    use ast::{Block, Stmt};
+    use trees::Tree;
+    let inner = Block(Tree(vec![Box::new(Stmt::Leaf)]));
+    let block = Block(Tree(vec![Box::new(Stmt::Leaf), Box::new(Stmt::Block(inner))]));
+    // Tree(1) + Leaf(1) + [Tree(1) + Leaf(1)]
+    assert_eq!(block.size(), 4);
+}
+```
+
+Without a rule for `Vec`, `Vec<Box<Stmt>>: Size` stays in the `where` clause as written. rustc then
+proves it with the impl for `Vec<T>`, which leads back to `Block`, and reports `E0275`, as it would
+without decycle.
+
+What a cycle needs includes the implicit `T: Sized` of each type parameter of its impls that is
+not `?Sized`, and of each type metavariable of its rules. So when an impl with `T: ?Sized` is on a
+cycle with an impl that needs `T: Sized`, the first impl gets `T: Sized` too, as rustc would
+require. Such a bound is left out where it holds anyway: on a parameter of the impl that is not
+`?Sized`, a reference, a primitive type, `Box`, `Vec` and the like, or a struct, enum or union of
+the module that is always sized. On a type of another module it is stated (`Pair<Node>: Sized`).
+It holds for every sized type.
+
+The module marks its traits as the other engines do: `#[decycle] trait ..` in the module, or
+`#[decycle] use path::Trait;`. A trait used with `#[decycle] use` must be announced (`#[decycle]` on
+a trait outside a module announces it). For its rules, write announce's attribute yourself, as
+above.
+
+### Rules
+
+A rule says which bounds the impl of the trait for some types has. It is a `META` element of the
+announced trait: `meta = decycle::rules((<pattern>) => { <predicates> }, ...)`. A trait of the
+module can have rules too: announce it with them.
+
+- The pattern is a type. In it, `$t:ty` (or just `$t`) stands for any type, `$l:lifetime` for any
+  lifetime, and `$n:expr` for a const value (`[$t:ty; $n:expr]`).
+- The predicates are `where` predicates, with the metavariables of the pattern. They may also name
+  the generic parameters of the trait: a rule of `Tr<S>` is matched against the arguments of the
+  bound, so `(($a:ty, $b:ty)) => { $a: Tr<S>, $b: Tr<S> }` works for any `S`.
+- The pattern is compared with the type as the bound writes it: `Vec<$t:ty>` matches `Vec<A>`,
+  but not `::std::vec::Vec<A>`.
+- A type metavariable is `Sized`, as a type parameter of an impl is. For a type that may be
+  unsized, write `$t: ?Sized`, as the impl writes `T: ?Sized`.
+- A predicate names a trait of the module by any path that ends in its name (`Size`,
+  `crate::Size`, `::krate::Size`). A lifetime bound (`$t: 'static`) is kept on the impls whose
+  cycle needs it.
+- The predicates may reach the `where` clauses of the module that uses the trait, so write every
+  other name by its absolute path (`crate::defs::Helper`, `::core::fmt::Debug`). A relative name
+  such as `Helper` would mean another item there, so it is an error at the `#[decycle] use` that
+  brings in the trait. The metavariables, the parameters of the trait, primitive types, and the
+  types and traits of the prelude (`Box`, `Vec`, `Clone`, ..) are fine. A rule of a trait of the
+  module itself is read only there, so it may use the module's names.
+- A rule cannot name `Self`: it is read in the impls of other types, where `Self` is another type.
+  Name the type by the pattern, as `Wrapper<$t>: Marker` for the pattern `Wrapper<$t:ty>`.
+- coinduction reads the pattern as a `macro_rules!` matcher. Repetitions (`$(..)*`) are not
+  supported here: write one rule for each shape.
+
+### Announced types
+
+In a `#[decycle(flatten_bounds)]` module, each struct, enum or union with
+[`#[announce]`](https://docs.rs/announce) carries its impls of the module's traits in its
+announcement (`decycle::impls(..)`). Another `#[decycle(flatten_bounds)]` module brings them in with
+`#[decycle] use path::Type;`, and follows each bound on the type through them, with the type's
+parameters taken from the bound. This works across crates.
+
+- The impls are read as their module writes them. A relative name in their bounds or in the
+  arguments of their types and traits (a type or trait of that module, `Helper<T>`, or a name it
+  imports, `Debug`) does not resolve in the module that reads them, so it is an error there. Write
+  such names by their absolute paths (`::core::fmt::Debug`), or give the announcing module
+  `module = path`: it then writes its own types and traits as `path::X`. Parameters, primitive
+  types, and the types and traits of the prelude (`Box`, `Vec`, `Clone`, ..) are fine. So is
+  `Self`: the module reading the impls puts in the type as its bound names it.
+- Bring in every announced type that the cycle goes through. A bound on an announced type that the
+  module does not `#[decycle] use` is left as written.
+- The impls name each trait by the name its `#[decycle] use` path ends in, before any `as`
+  (`use super::Count as Cnt;` announces `Count`). The module that reads them matches that name
+  with its own traits, by their definitions' names or the names it gives them. An impl of a trait
+  it does not work on is ignored, as a bound on such a trait is not followed anyway.
+- A type announced outside a `#[decycle(flatten_bounds)]` module carries no impls, and its
+  `#[decycle] use` is an error.
+
+### What is left to rustc
+
+These bounds are kept as written: a bound on another trait, a bound that no impl, rule or announced
+type matches, a bound on an associated type (`T::Out`, `<T as Tr>::Out`), and a bound under two
+`for<..>` (on the predicate and on the bound). rustc proves each of them. If one of them closes a
+cycle, rustc reports `E0275`.
+
+The engine never replaces a bound on a cycle without something that the cycle needs: the impl would
+hold where it does not, and a body or a caller could pick another method, so the program would
+compile and do something else. These are errors:
+
+- An impl that the cycle goes through needs a bound that cannot be written in the other impls of
+  the cycle: a bound on `T::Out` once `T` is a concrete type (`Leaf::Out` is ambiguous), on
+  `Self::Out` of an impl with parameters (`Self` is another type there), or a lifetime bound on a
+  lifetime of the cycle's `for<..>`. Write `<T as Trait>::Out`: such a bound is carried as
+  written. An impl with no parameters states its own `Self::Out` bound as a fact with no
+  parameters, which rustc checks there, so that one is left out of the other impls.
+- A bound with an associated-type constraint (`Stmt<S>: Tr<A, Error = String>`) is followed as its
+  trait bound. Off a cycle it stays as written, but on one the constraint would be lost. Leave it
+  out: once the bound is replaced, rustc reads the associated type from the impl that proves it.
+- A bound that names an associated type of a type on the impl's own cycle
+  (`<Stmt<S> as Tr<A>>::Error: Into<String>`, with `Stmt<S>: Tr<A>` on the cycle). rustc must prove
+  `Stmt<S>: Tr<A>` to read it, which needs the impl again (`E0275`). Leave it out, as above, or
+  bound the type that the impl of `Stmt` gives it.
+
+A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is followed
+like any other. The lifetimes it binds are fixed names: `for<'r> Sub<'r>` matches
+`impl<'a, A> Tr<A> for Sub<'a>`, but not `impl<A> Tr<A> for Sub<'static>`. A bound that the cycle
+needs and that names one of them keeps the `for<..>` (`for<'r> &'r u8: Show`), with the lifetime
+renamed in an impl that has one of that name (`for<'r1> &'r1 u8: Show` in
+`impl<'r> .. for Sub<'r>`). A bound that such a bound states already is dropped (`&'r u8: Show`
+beside `for<'r1> &'r1 u8: Show`): rustc finds the two ambiguous (`E0283`).
+
+A trait or type spelled by a path (`crate::m::Size`) is the opt-out, as in the other engines. An
+impl under `#[cfg(..)]` (also inside `#[cfg_attr(..)]`) takes part only where it exists. A bound
+that comes back on a bigger type each time (`G<T>` needs `G<W<T>>`) is an error.
+
+Limits:
+
+- A bound is followed through the first impl of the module that matches it as written, in the
+  order of the source (an impl under `#[cfg]` keeps its place), then through the rules, then
+  through the impls of announced types. rustc may pick another impl, as with
+  `impl<T: Marker> Tr for T` before `impl Tr for Wrap`.
+- Two bounds of a rewritten impl that differ only in their lifetimes (`Sub<'a>: Clone` and
+  `Sub<'static>: Clone`) are ambiguous to rustc (`E0283`), and dropping either changes what the
+  impl needs. A cycle that reaches `impl<'a> .. for Sub<'a>` at `Sub<'static>` gives such a pair.
+  Write the bound on the cycle under `for<'r>` (`for<'r> Sub<'r>: Tr`): a bound that one under
+  `for<..>` states already is dropped.
+- Traits are compared by their names. A trait of another crate with the name of a trait of the
+  module is taken for it, in the rules and in the impls of announced types. And a trait that the
+  announcing module brings in by a name that is neither its definition's name nor the reading
+  module's name for it (a re-export, `pub use a::Count as Total;`) is not recognized: its impls are
+  ignored.
+- A cycle between the types of two modules, each bounded on the other, is not broken. Put such
+  types in one module.
+- The graph of one impl may hold at most 1000 obligations. An impl whose bounds reach more is an
+  error at its self type.
+
+### From a graph
+
+For macro authors, `decycle::flatten_bounds::process_module_with_graph(module, &graph, &decycle)`
+(feature `api`) rewrites a module from a `decycle::analysis::Graph`, not from its `#[decycle]`
+markers, as the other engines' `process_module_with_graph` do. So the module may spell its traits
+and types by any path, as generated code does.
+
+`decycle::analysis::analyze_announced(items, &traits, &announced)` builds that graph the way this
+engine follows bounds. A bound on a listed trait goes to the node of each impl of `items` whose
+header it reaches, and the first of them that it matches fills in that impl's predicates
+(`Wrap<Stmt>: Tr` toward `impl<T: Tr> Tr for Wrap<T>` leads to `Stmt: Tr`). A bound that reaches no
+impl is followed through the rules and the announced types of `announced`. What nothing matches
+(`Stmt: Clone`) is a leaf, kept in the where clause of the node that needs it. Bounds that grow
+without end, and more than 1000 obligations for one impl, are an error.
+
+The where clause of an `in_module = false` node holds its leaves: an empty one says that it needs
+nothing, and `None` that its leaves are not known. `analyze_announced` leaves it `None` where the
+node's proof leaves something out (as above), or where the bound is more general than the impl it
+reaches. A bound that reaches no impl with a node is followed through the impls of `items` with no
+node (`impl<A: Tr, B: Tr> Tr for (A, B)`), then the rules and the announced types. A bound that
+two impls of `items` match (one for each `#[cfg]`) is an error: the graph is built without
+evaluating `#[cfg]`, so give it only the impls that exist.
+
+The rewrite finds the impl of each `in_module = true` node by its whole header. Each bound of it on
+a cycle of what that impl sees of the graph is replaced, where the impl writes it, by the premises
+and leaves of the cycle and the bounds that leave it, as this engine does. The output is the module
+without its markers, and these impls: nothing at run time. For a node on the cycle whose leaves are
+not known, the rewrite reads what it needs from the impl of the module that proves it. It is an
+error when the graph does not show all of it, or when no impl of the module proves the node. A
+graph of `analyze_items` has `None` in every `in_module = false` node, so a cycle through
+`Wrap<Stmt>: Tr` toward `impl<T: Tr + Clone> Tr for Wrap<T>` is an error there: the graph does not
+show `Stmt: Clone`. A missing leaf is a compile error, never a wrong program.
+
+`announced` is a `decycle::analysis::Announced`: the traits, with their rules, and the announced
+types, with their impls. A macro of your own fetches them the way a `#[decycle(flatten_bounds)]`
+module does. `fetch_announced(paths, end, rest)` emits the announce chain that fetches what `paths`
+name and ends in your function-like proc macro `end`, with `rest` passed along. There,
+`read_announced(input, own)` gives the data, checked as this engine checks it, and `rest`. The data
+can be built by hand too (`Rule::parse` reads `decycle::rules(..)`).
+
+```rust,ignore
+use proc_macro::TokenStream;
+use syn::parse_quote;
+
+#[proc_macro_attribute]
+pub fn my_engine(_: TokenStream, input: TokenStream) -> TokenStream {
+    let module: syn::ItemMod = syn::parse(input).unwrap();
+    // .. generate the impls of `module`, with `crate::ast::Size` spelled by its path ..
+    decycle::analysis::fetch_announced(
+        [parse_quote!(crate::defs::Size), parse_quote!(crate::trees::Tree)],
+        parse_quote!(::my_macros::__my_end),
+        quote::quote!(#module),
+    )
+    .into()
+}
+
+#[proc_macro]
+pub fn __my_end(input: TokenStream) -> TokenStream {
+    use decycle::analysis::{analyze_announced, read_announced, PathKey};
+    let (announced, rest) = match read_announced(input.into(), Vec::new()) {
+        Ok(read) => read,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let module: syn::ItemMod = syn::parse2(rest).unwrap();
+    let items = &module.content.as_ref().unwrap().1;
+    let traits = [PathKey::new(parse_quote!(crate::ast::Size))].into();
+    let decycle = parse_quote!(::decycle);
+    match analyze_announced(items, &traits, &announced) {
+        Ok(graph) => decycle::flatten_bounds::process_module_with_graph(module, &graph, &decycle)
+            .into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+```
 
 ## Attribute Arguments
 
 - **Module**:
-  - `#[decycle::decycle(structural, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+  - `#[decycle::decycle(structural | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
   - `structural`: use the structural engine instead of the ranked one (see
     [Two algorithms](#two-algorithms)). It cannot be combined with `recurse_level` or
     `support_infinite_cycle`.
+  - `flatten_bounds`: use the flatten-bounds engine (see
+    [The flatten-bounds engine](#the-flatten-bounds-engine)). It cannot be combined with
+    `structural`, `recurse_level` or `support_infinite_cycle`.
   - `recurse_level`: the expansion depth (default 10, at least 1). Ranked engine only.
   - `support_infinite_cycle`: let recursion go past the floor (default `true`). Ranked engine
     only.
@@ -542,15 +865,16 @@ related bounds into one flat set, which removes the loop at the type level.
     still use bare names. Fn bodies, macro invocations, nested modules, imported names and names
     shadowed by a generic parameter are left as written. The rewrite reads syntax only: a type
     under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
-  - The module must be inline and must not be empty. The ranked engine also needs a `#[decycle]`
-    trait or `use` in it; the structural engine leaves a module without one unchanged.
-- **Naming cycle participants** (both engines):
+  - The module must be inline and must not be empty. The ranked and flatten-bounds engines also
+    need a `#[decycle]` trait or `use` in it (an error otherwise); the structural engine leaves a
+    module without one unchanged.
+- **Naming cycle participants** (all engines):
   - A cycle participant is read only by the name the module gives it: bare, or with `self::`. This
     applies to the trait and self type of an impl, and to the trait and types of a bound. A trait
     or type written as another path (`impl crate::m::Eval for X`, `impl super::Eval for X`,
     `where crate::m::Term: Eval`) is the **opt-out**. It is left as written, so a cycle through it
-    fails with `E0275`, which may name internal `…Ranked` traits. For bounds on wrapper types, see
-    *Bounds on wrapper types* above.
+    fails with `E0275`, which with the ranked engine may name internal `…Ranked` traits. For bounds
+    on wrapper types, see *Bounds on wrapper types* above.
   - With `module`, the ranked engine reports such a cycle itself when it is sure of it: a bound
     that names one of the module's own structs, enums or unions by its path (`crate::m::C`), where
     `C`'s impl leads back to the impl with the bound through impls without generics:
@@ -575,6 +899,13 @@ related bounds into one flat set, which removes the loop at the type level.
   - `decycle::check` (optional, an option of `#[announce]`) rejects at the trait definition what a
     module cannot accept: `async fn`, return-position `impl Trait`, and defaulted generics.
     `decycle::check(structural)` allows defaulted generics.
+  - `meta = decycle::rules((<pattern>) => { <predicates> }, ...)` (an option of `#[announce]`):
+    the rules of the trait, which the flatten-bounds engine follows a bound through (see
+    [Rules](#rules)). The other engines ignore them.
+- **Announced types** (in a `#[decycle(flatten_bounds)]` module):
+  - A struct, enum or union with `#[announce]` carries its impls of the module's traits. Another
+    `#[decycle(flatten_bounds)]` module brings them in with `#[decycle] use path::Type;` (see
+    [Announced types](#announced-types)).
 
 ## Contributing
 

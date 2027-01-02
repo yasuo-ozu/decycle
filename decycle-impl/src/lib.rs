@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use syn::visit_mut::VisitMut;
 use syn::*;
 
-// ===== The obligation graph: `analyze_items` for macro authors, and the one `growth` reads =====
+// ===== The obligation graph: `analyze_items` and `analyze_announced` for macro authors, and the one
+// `growth` reads =====
 pub mod analysis;
 
 // ===== Ranked engine (default) =====
@@ -24,7 +25,16 @@ pub use structural::{
     process_module as process_module_structural, process_module_at as process_module_structural_at,
 };
 
-// Shared by both engines from here on.
+// ===== Flatten-bounds engine (`#[decycle(flatten_bounds)]`) =====
+pub mod flatten_bounds;
+// Root re-exports for `decycle-macro`.
+#[doc(hidden)]
+pub use flatten_bounds::{
+    callback as flatten_bounds_callback, process_module as process_module_flatten_bounds,
+    process_module_at as process_module_flatten_bounds_at,
+};
+
+// Shared by the engines from here on.
 // Rendering `syn::Generics` as tokens.
 mod generics_fmt;
 // The small directed graphs that a module's cycles are read from.
@@ -176,7 +186,7 @@ fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     proc_macro_error::abort!(
         args,
         "#[decycle] takes no arguments on an item inside a #[decycle] module";
-        hint = "engine options (`structural`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        hint = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )
 }
 

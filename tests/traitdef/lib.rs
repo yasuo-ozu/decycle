@@ -219,3 +219,87 @@ pub mod checked {
         fn unit(&self, depth: usize) -> crate::tys::Unit;
     }
 }
+
+// For `#[decycle(flatten_bounds)]` modules in other crates: a trait with rules, and a module that
+// announces a generic type with its impls.
+pub mod flatten_bounds {
+    // The rules name the trait by its absolute path, which other crates read as `$crate::..`.
+    #[decycle::announce::announce(
+        announce = ::decycle::announce,
+        allow_std_prelude = true,
+        meta = decycle::rules(
+            (Vec<$t:ty>) => { $t: crate::flatten_bounds::Weight },
+            (($a:ty, $b:ty)) => {
+                $a: crate::flatten_bounds::Weight,
+                $b: crate::flatten_bounds::Weight
+            }
+        )
+    )]
+    pub trait Weight {
+        fn weight(&self) -> usize;
+    }
+
+    impl<T: Weight> Weight for Vec<T> {
+        fn weight(&self) -> usize {
+            self.iter().map(Weight::weight).sum()
+        }
+    }
+
+    impl<A: Weight, B: Weight> Weight for (A, B) {
+        fn weight(&self) -> usize {
+            self.0.weight() + self.1.weight()
+        }
+    }
+
+    impl Weight for u8 {
+        fn weight(&self) -> usize {
+            usize::from(*self)
+        }
+    }
+
+    /// A trait of this crate that the rule of `Walk` needs. Another crate may have its own trait
+    /// with this name.
+    pub trait Tag {
+        fn tag(&self) -> usize;
+    }
+
+    /// The wrapper that the rule of `Walk` is for.
+    pub struct Wrap<T>(pub T);
+
+    // The rule needs `crate::flatten_bounds::Tag`, which other crates read as `$crate::..`.
+    #[decycle::announce::announce(
+        announce = ::decycle::announce,
+        meta = decycle::rules(
+            (Wrap<$t:ty>) => { $t: crate::flatten_bounds::Walk + crate::flatten_bounds::Tag }
+        )
+    )]
+    pub trait Walk {
+        fn walk(&self) -> usize;
+    }
+
+    impl<T: Walk + Tag> Walk for Wrap<T> {
+        fn walk(&self) -> usize {
+            self.0.walk() + self.0.tag()
+        }
+    }
+
+    // Announces `Labeled` with its impl, which names only its parameter and prelude types: the
+    // modules using it follow `(u8, Vec<T>): Weight` through the rules of `Weight`.
+    #[decycle::decycle(flatten_bounds, module = crate::flatten_bounds::boxes)]
+    pub mod boxes {
+        #[decycle]
+        use crate::flatten_bounds::Weight;
+
+        #[decycle::announce::announce(announce = ::decycle::announce)]
+        pub struct Labeled<T>(pub (u8, ::std::vec::Vec<T>));
+
+        impl<T> Weight for Labeled<T>
+        where
+            (u8, Vec<T>): Weight,
+        {
+            fn weight(&self) -> usize {
+                self.0.weight()
+            }
+        }
+    }
+}

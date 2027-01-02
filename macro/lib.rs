@@ -8,6 +8,7 @@ use template_quote::quote;
 
 use decycle_impl::{check_trait, check_trait_structural};
 use decycle_impl::{process_module, process_module_at};
+use decycle_impl::{process_module_flatten_bounds, process_module_flatten_bounds_at};
 use decycle_impl::{process_module_structural, process_module_structural_at};
 
 struct Args {
@@ -15,6 +16,7 @@ struct Args {
     recurse_level: Option<usize>,
     support_infinite_cycle: Option<bool>,
     structural: bool,
+    flatten_bounds: bool,
     /// `module = path`, checked by `decycle_impl::module_path_error`.
     module: Option<Path>,
     /// The first repeated keyword: the span of its second occurrence, and its name. It is rejected
@@ -38,6 +40,7 @@ impl Parse for Args {
             recurse_level: None,
             support_infinite_cycle: None,
             structural: false,
+            flatten_bounds: false,
             module: None,
             duplicate: None,
         };
@@ -48,6 +51,7 @@ impl Parse for Args {
         syn::custom_keyword!(recurse_level);
         syn::custom_keyword!(support_infinite_cycle);
         syn::custom_keyword!(structural);
+        syn::custom_keyword!(flatten_bounds);
         syn::custom_keyword!(module);
         while !input.is_empty() {
             let lookahead = input.lookahead1();
@@ -57,6 +61,12 @@ impl Parse for Args {
                     args.note_duplicate(kw.span, "structural");
                 }
                 args.structural = true;
+            } else if lookahead.peek(flatten_bounds) {
+                let kw: flatten_bounds = input.parse()?;
+                if args.flatten_bounds {
+                    args.note_duplicate(kw.span, "flatten_bounds");
+                }
+                args.flatten_bounds = true;
             } else if lookahead.peek(decycle) {
                 let kw: decycle = input.parse()?;
                 input.parse::<Token![=]>()?;
@@ -117,7 +127,7 @@ impl Parse for Args {
             } else {
                 abort!(
                     input.span(),
-                    "keyword arguments should be one of 'decycle', 'module', 'recurse_level', 'support_infinite_cycle', 'structural'"
+                    "keyword arguments should be one of 'decycle', 'module', 'recurse_level', 'support_infinite_cycle', 'structural', 'flatten_bounds'"
                 )
             }
             if input.parse::<Token![,]>().is_err() {
@@ -225,7 +235,28 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
             .as_ref()
             .and_then(|path| decycle_impl::module_path_error(path, &module.ident));
         let module_path = args.module.as_ref().filter(|_| module_path_error.is_none());
-        let ret = if args.structural {
+        let ret = if args.flatten_bounds {
+            // The flatten-bounds engine only rewrites `where` clauses: there is no other engine to
+            // pick, and no rank.
+            if args.structural {
+                abort!(
+                    Span::call_site(),
+                    "`flatten_bounds` and `structural` are two engines: pick one"
+                )
+            }
+            if args.recurse_level.is_some() || args.support_infinite_cycle.is_some() {
+                abort!(
+                    Span::call_site(),
+                    "recurse_level / support_infinite_cycle are not supported with `flatten_bounds`"
+                )
+            }
+            match module_path {
+                Some(module_path) => {
+                    process_module_flatten_bounds_at(module, module_path, &decycle_path)
+                }
+                None => process_module_flatten_bounds(module, &decycle_path),
+            }
+        } else if args.structural {
             // The structural engine has no ranks, so these options do not apply.
             if args.recurse_level.is_some() || args.support_infinite_cycle.is_some() {
                 abort!(
@@ -272,6 +303,8 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
         // The engine options belong to the module; on a trait they would be dropped silently.
         let module_only = if args.structural {
             Some("structural")
+        } else if args.flatten_bounds {
+            Some("flatten_bounds")
         } else if args.recurse_level.is_some() {
             Some("recurse_level")
         } else if args.support_infinite_cycle.is_some() {
@@ -327,6 +360,15 @@ pub fn decycle(attr: TokenStream, input: TokenStream) -> TokenStream {
 pub fn __finalize(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as decycle_impl::finalize::FinalizeArgs);
     decycle_impl::finalize::finalize(args).into()
+}
+
+/// The end of the announce chain of a `#[decycle(flatten_bounds)]` module with `#[decycle] use`
+/// items: it gets their definitions and the module's impls, and emits the impls solved.
+#[doc(hidden)]
+#[proc_macro]
+#[proc_macro_error]
+pub fn __flatten_bounds(input: TokenStream) -> TokenStream {
+    decycle_impl::flatten_bounds_callback(input.into()).into()
 }
 
 /// `#[announce(.., decycle::check)]` calls this once, through `announce::check::checker`, with the

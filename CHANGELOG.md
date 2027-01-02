@@ -37,7 +37,12 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   public impl uses the trait's signature. The same held for a generic self type
   (`impl<S> Vis for A<S>`), and for an associated type that the trait bounds
   (`type Error: Into<String>`) or a bound fixes (`B: Tr<A, Error = String>`). An impl without
-  generic parameters was not affected.
+  generic parameters was not affected. A `for<'a>` in the trait's signature is renamed apart from
+  the impl's lifetimes. Where the trait's signature would mean something else in the impl, the
+  impl's own signature is used, as before: when the impl declares a parameter named like an item
+  the signature names (`impl<Q> Eval for A<Q>` with `fn eval(&self, q: &Q)`, where the trait's `Q`
+  is a struct), and when a method without `&self` elides its output lifetime and a trait argument
+  brings a lifetime into its inputs (`fn pick(p: P, q: &u8) -> &u8` with `P = &'a str`).
 
 ## [0.9.2] — 2027-01-02
 

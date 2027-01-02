@@ -468,9 +468,19 @@ fn emit_impl_items_leaf(
 /// MkRanked<..>>::Out`), which it proves by a `where` clause. When that clause names a parameter,
 /// rustc reads `Self::Out` through it and cannot normalize it to what the impl wrote. So the impl's
 /// own signature (`-> Result<Self, i64>`) would not match the trait's (`-> Result<Self, Self::Out>`,
-/// E0053), while the trait's own does. `None` when the trait's signature cannot be said in the
-/// impl's terms (a `'_` trait argument, or a projection through a parameter the impl fixes); the
-/// impl's own signature is used then.
+/// E0053), while the trait's own does.
+///
+/// The trait's signature is pasted into the impl's scope, so a name must not change meaning there.
+/// A lifetime a `for<..>` binds in it is renamed apart from the impl's lifetimes and those of its
+/// trait arguments (else `for<'a>` shadows the impl's `'a`, E0496, or captures an `'a` a trait
+/// argument brings in).
+///
+/// `None` when the trait's signature cannot be said in the impl's terms; the impl's own signature
+/// is used then. That is so for a `'_` trait argument or one with an elided lifetime, a projection
+/// through a parameter the impl fixes, a name of the trait's signature that the impl declares as a
+/// parameter (the trait's `Q` is an item, the impl's a parameter), and a trait argument with a
+/// lifetime in an input of a method with no `&self` and an elided lifetime in its output (the
+/// output's lifetime would no longer be the one input lifetime, E0106).
 fn trait_declared_signature(
     trait_: &ItemTrait,
     impl_: &ItemImpl,
@@ -489,11 +499,19 @@ fn trait_declared_signature(
         PathArguments::Parenthesized(_) => return None,
     };
 
+    // An elided lifetime in a trait argument is the impl's own. Pasted into the method it would be
+    // a new one of the method's.
+    if args.iter().any(has_elided_lifetime) {
+        return None;
+    }
+
     // Rename the method's own parameters apart from every name the impl brings in.
     let mut taken = Names::default();
     for arg in &args {
         taken.visit_generic_argument(arg);
     }
+    let mut written = Names::default();
+    written.visit_signature(&decl);
     let impl_params = Params::of(impl_);
     let trait_params = Params::of_generics(&trait_.generics);
     let in_use = |name: &str| {
@@ -513,7 +531,11 @@ fn trait_declared_signature(
                 "{name}{suffix}{}",
                 if n == 0 { String::new() } else { n.to_string() }
             );
-            if !in_use(&candidate) && fresh_names.insert(candidate.clone()) {
+            if !in_use(&candidate)
+                && !written.idents.contains(&candidate)
+                && !written.lifetimes.contains(&candidate)
+                && fresh_names.insert(candidate.clone())
+            {
                 return candidate;
             }
             n += 1;
@@ -550,9 +572,33 @@ fn trait_declared_signature(
             _ => {}
         }
     }
+    // A lifetime a `for<..>` binds. The trait's signature cannot use its name for anything else (a
+    // binder may not shadow a lifetime in scope, E0496), so renaming every use of it is sound.
+    let binder_renames: HashMap<String, Lifetime> = written
+        .bound
+        .iter()
+        .filter(|b| in_use(b))
+        .map(|b| {
+            let to = fresh(b, "_dcl");
+            (b.clone(), Lifetime::new(&to, Span::call_site()))
+        })
+        .collect();
+    crate::premise_flow::RenameLifetimes(&binder_renames).visit_signature_mut(&mut decl);
     let mut apply = Apply::new(&rename, &method, &renamed, Reading::Premises);
     apply.visit_signature_mut(&mut decl);
     if apply.failed {
+        return None;
+    }
+    // A name the trait's signature uses that the impl declares as a parameter means that
+    // parameter in the impl (`Q` an item in the trait's scope, the impl's `impl<Q>`). The trait's
+    // own parameters are substituted below, so they do not count.
+    let mut heads = PathHeads::default();
+    heads.visit_signature(&decl);
+    if heads.0.iter().any(|h| {
+        impl_params.names.contains(h)
+            && !trait_params.names.contains(h)
+            && !renamed.names.contains(h)
+    }) {
         return None;
     }
 
@@ -594,9 +640,73 @@ fn trait_declared_signature(
     if lifetimes.next().is_some() || rest.next().is_some() {
         return None;
     }
+    // Without `&self`, an elided output lifetime is the one input lifetime. A trait argument that
+    // brings a lifetime into an input makes it two (E0106).
+    let self_ref =
+        matches!(decl.receiver(), Some(r) if r.reference.is_some() && r.colon_token.is_none());
+    if !self_ref && output_elides_a_lifetime(&decl.output) {
+        let mut inputs = Names::default();
+        for input in &decl.inputs {
+            inputs.visit_fn_arg(input);
+        }
+        let brings_lifetime = |v: &Value| match v {
+            Value::Lifetime(_) => true,
+            Value::Type(t) => {
+                let names = Names::of_value(v);
+                !names.lifetimes.is_empty() || type_has(t, &|t| matches!(t, Type::Reference(_)))
+            }
+            Value::Const(_) => false,
+        };
+        if subst.iter().any(|(name, v)| {
+            (inputs.idents.contains(name) || inputs.lifetimes.contains(name)) && brings_lifetime(v)
+        }) {
+            return None;
+        }
+    }
     let mut apply = Apply::new(&subst, &trait_params, &impl_params, Reading::Premises);
     apply.visit_signature_mut(&mut decl);
     (!apply.failed).then_some(decl)
+}
+
+/// The first segment of each relative path a node names: what the path resolves through.
+#[derive(Default)]
+struct PathHeads(HashSet<String>);
+
+impl syn::visit::Visit<'_> for PathHeads {
+    fn visit_path(&mut self, p: &Path) {
+        if p.leading_colon.is_none() {
+            if let Some(first) = p.segments.first() {
+                self.0.insert(first.ident.to_string());
+            }
+        }
+        syn::visit::visit_path(self, p);
+    }
+}
+
+/// Whether `arg` has an elided lifetime: a `&` without one, or `'_`.
+fn has_elided_lifetime(arg: &GenericArgument) -> bool {
+    #[derive(Default)]
+    struct Elided(bool);
+    impl syn::visit::Visit<'_> for Elided {
+        fn visit_type_reference(&mut self, r: &TypeReference) {
+            self.0 |= r.lifetime.is_none();
+            syn::visit::visit_type_reference(self, r);
+        }
+        fn visit_lifetime(&mut self, l: &Lifetime) {
+            self.0 |= l.ident == "_";
+        }
+    }
+    let mut e = Elided::default();
+    syn::visit::Visit::visit_generic_argument(&mut e, arg);
+    e.0
+}
+
+/// Whether the return type elides a lifetime (`&u8`, `Ref<'_>`).
+fn output_elides_a_lifetime(output: &ReturnType) -> bool {
+    match output {
+        ReturnType::Default => false,
+        ReturnType::Type(_, ty) => has_elided_lifetime(&GenericArgument::Type((**ty).clone())),
+    }
 }
 
 fn emit_impl_items_delegate(

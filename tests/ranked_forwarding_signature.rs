@@ -320,3 +320,173 @@ engines! {
         assert_eq!(C.parse(&mut crate::Bytes(vec![]), 50), Err(()));
     }
 }
+
+// ---- a trait signature that would mean something else in the impl ----------------------------
+
+/// Run `f` on a thread of its own, whose re-entry registry is empty.
+fn fresh<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    std::thread::spawn(f).join().unwrap()
+}
+
+/// Like `engines!`, with the ranked module also at `recurse_level = 1` and `2`, and each run on a
+/// fresh thread.
+macro_rules! levels {
+    ($name:ident { $($items:tt)* } run $body:block) => {
+        mod $name {
+            #[decycle::decycle]
+            pub mod ranked {
+                #[allow(unused_imports)]
+                use super::super::*;
+                $($items)*
+            }
+            #[decycle::decycle(recurse_level = 1)]
+            pub mod ranked_l1 {
+                #[allow(unused_imports)]
+                use super::super::*;
+                $($items)*
+            }
+            #[decycle::decycle(recurse_level = 2)]
+            pub mod ranked_l2 {
+                #[allow(unused_imports)]
+                use super::super::*;
+                $($items)*
+            }
+            #[decycle::decycle(structural)]
+            pub mod structural {
+                #[allow(unused_imports)]
+                use super::super::*;
+                $($items)*
+            }
+        }
+        #[test]
+        fn $name() {
+            fresh(|| {
+                use $name::ranked::*;
+                $body
+            });
+            fresh(|| {
+                use $name::ranked_l1::*;
+                $body
+            });
+            fresh(|| {
+                use $name::ranked_l2::*;
+                $body
+            });
+            fresh(|| {
+                use $name::structural::*;
+                $body
+            });
+        }
+    };
+}
+
+// The trait's `for<'a>` is renamed apart from the impl's `'a`. Pasted as written, it shadowed it
+// (`E0496`).
+levels! {
+    binder_named_like_an_impl_lifetime {
+        #[decycle]
+        pub trait Walk {
+            fn walk(&self, f: &mut dyn for<'a> FnMut(&'a str), n: u32) -> u32;
+        }
+        pub struct A<'a>(pub &'a str);
+        pub struct B<'a>(pub &'a str);
+        impl<'a> Walk for A<'a> where B<'a>: Walk {
+            fn walk(&self, f: &mut dyn for<'x> FnMut(&'x str), n: u32) -> u32 {
+                f(self.0);
+                if n == 0 { 0 } else { B(self.0).walk(f, n - 1) + 1 }
+            }
+        }
+        impl<'a> Walk for B<'a> where A<'a>: Walk {
+            fn walk(&self, f: &mut dyn for<'x> FnMut(&'x str), n: u32) -> u32 {
+                if n == 0 { 0 } else { A(self.0).walk(f, n - 1) + 1 }
+            }
+        }
+    }
+    run {
+        let s = String::from("ab");
+        let mut total = 0;
+        assert_eq!(A(&s).walk(&mut |x: &str| total += x.len(), 50), 50);
+        assert_eq!(total, 52);
+    }
+}
+
+// A trait argument that brings the impl's `'a` under the trait's `for<'a>`: the binder is renamed
+// first, so it does not capture it.
+levels! {
+    binder_over_a_trait_argument {
+        #[decycle]
+        pub trait Eval<C> {
+            fn eval(&self, c: C, k: &dyn for<'a> Fn(&'a C) -> i64, n: u32) -> i64;
+        }
+        pub struct A;
+        pub struct B;
+        impl<'a> Eval<&'a str> for A where B: Eval<&'a str> {
+            fn eval(&self, c: &'a str, k: &dyn for<'x> Fn(&'x &'a str) -> i64, n: u32) -> i64 {
+                if n == 0 { k(&c) } else { B.eval(c, k, n - 1) + 1 }
+            }
+        }
+        impl<'a> Eval<&'a str> for B where A: Eval<&'a str> {
+            fn eval(&self, c: &'a str, k: &dyn for<'x> Fn(&'x &'a str) -> i64, n: u32) -> i64 {
+                if n == 0 { k(&c) } else { A.eval(c, k, n - 1) + 1 }
+            }
+        }
+    }
+    run {
+        let s = String::from("abc");
+        assert_eq!(A.eval(&s, &|c: &&str| c.len() as i64, 50), 53);
+    }
+}
+
+// No `&self`, and an elided output lifetime: it is the one input lifetime. With `P = &'a str` there
+// are two (`E0106`), so the impl's own signature is used.
+levels! {
+    elided_output_without_self {
+        #[decycle]
+        pub trait Pick<P> {
+            fn pick(p: P, q: &u8, n: u32) -> &u8;
+        }
+        pub struct A;
+        pub struct B;
+        impl<'a> Pick<&'a str> for A where B: Pick<&'a str> {
+            fn pick<'q>(p: &'a str, q: &'q u8, n: u32) -> &'q u8 {
+                if n == 0 { q } else { <B as Pick<&'a str>>::pick(p, q, n - 1) }
+            }
+        }
+        impl<'a> Pick<&'a str> for B where A: Pick<&'a str> {
+            fn pick<'q>(p: &'a str, q: &'q u8, n: u32) -> &'q u8 {
+                if n == 0 { q } else { <A as Pick<&'a str>>::pick(p, q, n - 1) }
+            }
+        }
+    }
+    run {
+        let s = String::from("x");
+        assert_eq!(*<A as Pick<&str>>::pick(&s, &7, 50), 7);
+    }
+}
+
+// The trait's `Q` is the module's struct, the impl's `Q` a parameter, so the impl's own signature
+// is used. Pasted as written, `Q` meant the parameter (`E0053`).
+levels! {
+    item_named_like_an_impl_parameter {
+        pub struct Q(pub i64);
+        #[decycle]
+        pub trait Eval {
+            fn eval(&self, q: &Q, n: u32) -> i64;
+        }
+        pub struct A<Q>(pub Q);
+        pub struct B<Q>(pub Q);
+        impl<Q: Copy> Eval for A<Q> where B<Q>: Eval {
+            fn eval(&self, q: &self::Q, n: u32) -> i64 {
+                if n == 0 { q.0 } else { B(self.0).eval(q, n - 1) + 1 }
+            }
+        }
+        impl<Q: Copy> Eval for B<Q> where A<Q>: Eval {
+            fn eval(&self, q: &self::Q, n: u32) -> i64 {
+                if n == 0 { q.0 } else { A(self.0).eval(q, n - 1) + 1 }
+            }
+        }
+    }
+    run {
+        assert_eq!(A(1u8).eval(&Q(5), 50), 55);
+    }
+}

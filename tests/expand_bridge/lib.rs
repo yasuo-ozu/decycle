@@ -3,8 +3,8 @@
 //! `ranked::process_module` cannot be called from a plain integration test: the ranked engine
 //! reports through `proc_macro_error`, whose API panics outside a proc-macro entry point. So the
 //! call is made here, inside a real `#[proc_macro_error]` function, exactly the way a wrapper macro
-//! crate would make it. The full-resolve macros also start an announce chain and read its end, as a
-//! macro that fetches announce data would.
+//! crate would make it. The flatten-bounds macros also start an announce chain and read its end, as
+//! a macro that fetches announce data would.
 
 use decycle_impl::analysis::{
     analyze_announced, analyze_items, fetch_announced, peel_generic_args, read_announced,
@@ -155,13 +155,17 @@ fn listed(attr: TokenStream) -> syn::Result<HashSet<PathKey>> {
     Ok(traits.into_iter().map(PathKey::from).collect())
 }
 
-/// `module` expanded with `full_resolve::process_module_with_graph`, over the graph
+/// `module` expanded with `flatten_bounds::process_module_with_graph`, over the graph
 /// `analyze_announced` gives for `traits` and `announced`. An error of the graph is a compile
 /// error, with the module as given.
-fn full_resolve(module: ItemMod, traits: &HashSet<PathKey>, announced: &Announced) -> TokenStream {
+fn flatten_bounds(
+    module: ItemMod,
+    traits: &HashSet<PathKey>,
+    announced: &Announced,
+) -> TokenStream {
     let items = module.content.as_ref().map_or(&[][..], |(_, items)| items);
     match analyze_announced(items, traits, announced) {
-        Ok(graph) => decycle_impl::full_resolve::process_module_with_graph(
+        Ok(graph) => decycle_impl::flatten_bounds::process_module_with_graph(
             module,
             &graph,
             &parse_quote!(::decycle),
@@ -174,38 +178,42 @@ fn full_resolve(module: ItemMod, traits: &HashSet<PathKey>, announced: &Announce
     }
 }
 
-/// Expands the module with `full_resolve::process_module_with_graph`, over the graph
+/// Expands the module with `flatten_bounds::process_module_with_graph`, over the graph
 /// `analyze_announced` gives for the traits listed in the attribute, with no announce data: each
 /// bound is followed through the module's impls.
 #[proc_macro_attribute]
 #[proc_macro_error]
-pub fn full_resolve_with_graph(attr: TokenStream, input: TokenStream) -> TokenStream {
+pub fn flatten_bounds_with_graph(attr: TokenStream, input: TokenStream) -> TokenStream {
     let module = parse_macro_input!(input as ItemMod);
     match listed(attr) {
-        Ok(traits) => full_resolve(module, &traits, &Announced::default()),
+        Ok(traits) => flatten_bounds(module, &traits, &Announced::default()),
         Err(e) => e.to_compile_error().into(),
     }
 }
 
-/// Expands the module with `full_resolve::process_module_with_graph`, over the graph
+/// Expands the module with `flatten_bounds::process_module_with_graph`, over the graph
 /// `analyze_items` gives with `peel_generic_args`: no node has leaves.
 #[proc_macro_attribute]
 #[proc_macro_error]
-pub fn full_resolve_with_peeled_graph(attr: TokenStream, input: TokenStream) -> TokenStream {
+pub fn flatten_bounds_with_peeled_graph(attr: TokenStream, input: TokenStream) -> TokenStream {
     let module = parse_macro_input!(input as ItemMod);
     let graph = match graph_of(attr, &module) {
         Ok(graph) => graph,
         Err(e) => return e.to_compile_error().into(),
     };
-    decycle_impl::full_resolve::process_module_with_graph(module, &graph, &parse_quote!(::decycle))
-        .into()
+    decycle_impl::flatten_bounds::process_module_with_graph(
+        module,
+        &graph,
+        &parse_quote!(::decycle),
+    )
+    .into()
 }
 
 /// The module, and `pub const GRAPH_ERROR: &str` after it: the message of the error that
 /// `analyze_announced` gives for the traits listed in the attribute, or `""`. A test reads the
 /// error of a graph that cannot be built, where a compile error would stop it.
 #[proc_macro_attribute]
-pub fn full_resolve_graph_error(attr: TokenStream, input: TokenStream) -> TokenStream {
+pub fn flatten_bounds_graph_error(attr: TokenStream, input: TokenStream) -> TokenStream {
     let module = parse_macro_input!(input as ItemMod);
     let traits = match listed(attr) {
         Ok(traits) => traits,
@@ -233,14 +241,14 @@ fn lists(input: ParseStream) -> syn::Result<(Vec<Path>, Vec<Path>)> {
     Ok((traits, fetched.into_iter().collect()))
 }
 
-/// `#[full_resolve_fetching(traits..; fetched..)]`: starts the announce chain that fetches the
+/// `#[flatten_bounds_fetching(traits..; fetched..)]`: starts the announce chain that fetches the
 /// definitions of the paths after `;` (`fetch_announced`), with the traits before it and the
-/// module passed along. It ends in [`full_resolve_fetched!`](macro@full_resolve_fetched), which
+/// module passed along. It ends in [`flatten_bounds_fetched!`](macro@flatten_bounds_fetched), which
 /// reads them (`read_announced`), builds the graph for the traits with `analyze_announced`, and
-/// expands the module with `full_resolve::process_module_with_graph`. The chain is emitted where
+/// expands the module with `flatten_bounds::process_module_with_graph`. The chain is emitted where
 /// the module is, so the paths must resolve there.
 #[proc_macro_attribute]
-pub fn full_resolve_fetching(attr: TokenStream, input: TokenStream) -> TokenStream {
+pub fn flatten_bounds_fetching(attr: TokenStream, input: TokenStream) -> TokenStream {
     let module = parse_macro_input!(input as ItemMod);
     let (traits, fetched) = match Parser::parse(lists, attr) {
         Ok(lists) => lists,
@@ -248,17 +256,17 @@ pub fn full_resolve_fetching(attr: TokenStream, input: TokenStream) -> TokenStre
     };
     fetch_announced(
         fetched,
-        parse_quote!(::expand_bridge::full_resolve_fetched),
+        parse_quote!(::expand_bridge::flatten_bounds_fetched),
         quote::quote!([#(#traits),*] #module),
     )
     .into()
 }
 
-/// The end of the announce chain that [`full_resolve_fetching`](macro@full_resolve_fetching)
+/// The end of the announce chain that [`flatten_bounds_fetching`](macro@flatten_bounds_fetching)
 /// starts.
 #[proc_macro]
 #[proc_macro_error]
-pub fn full_resolve_fetched(input: TokenStream) -> TokenStream {
+pub fn flatten_bounds_fetched(input: TokenStream) -> TokenStream {
     let (announced, rest) = match read_announced(input.into(), Vec::new()) {
         Ok(read) => read,
         Err(e) => return e.to_compile_error().into(),
@@ -275,7 +283,7 @@ pub fn full_resolve_fetched(input: TokenStream) -> TokenStream {
     match parsed {
         Ok((traits, module)) => {
             let traits = traits.into_iter().map(PathKey::from).collect();
-            full_resolve(module, &traits, &announced)
+            flatten_bounds(module, &traits, &announced)
         }
         Err(e) => e.to_compile_error().into(),
     }

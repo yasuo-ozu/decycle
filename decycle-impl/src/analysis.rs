@@ -61,7 +61,7 @@
 //! # A graph from announce data
 //!
 //! [`analyze_announced`] builds the same kind of graph with no `peel`. It follows each where bound
-//! the way `#[decycle(full_resolve)]` does: through the impls of the module whose headers it
+//! the way `#[decycle(flatten_bounds)]` does: through the impls of the module whose headers it
 //! reaches (an edge to each), filling in the predicates of a generic one that it matches one way,
 //! or else through a rule of its trait or an impl of an announced type. What nothing matches is a
 //! leaf, kept in the where clause of the `in_module = false` node that needs it (or a premise of
@@ -85,11 +85,11 @@
 //! `2 -> 3 -> 2`. `Pair<Stmt>: Tr` fills in `Stmt: Clone`, a leaf: no cycle goes through it.
 //!
 //! The rules and the announced types come from an [`Announced`]: what a
-//! `#[decycle(full_resolve)]` module reads from the announcements of the items it uses, the traits
-//! it works on with their rules ([`AnnouncedTrait`], [`Rule`]), and the announced types with
-//! their impls ([`AnnouncedType`]). [`fetch_announced`] starts the announce chain that fetches
-//! them for a macro of your own, and [`read_announced`] reads them where the chain ends. It can
-//! also be built by hand.
+//! `#[decycle(flatten_bounds)]` module reads from the announcements of the items it uses, the
+//! traits it works on with their rules ([`AnnouncedTrait`], [`Rule`]), and the announced types with
+//! their impls ([`AnnouncedType`]). [`fetch_announced`] starts the announce chain that fetches them
+//! for a macro of your own, and [`read_announced`] reads them where the chain ends. It can also be
+//! built by hand.
 //!
 //! The crate also reads a `#[decycle]` module's own graph by its spelling (bare names only), to
 //! find the cycle members for its growth check. That one is internal.

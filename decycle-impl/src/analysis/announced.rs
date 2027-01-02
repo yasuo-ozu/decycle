@@ -1,5 +1,5 @@
-//! What a `#[decycle(full_resolve)]` module reads from the announcements of the items it uses: the
-//! traits it works on, with their rules, and the announced types, with their impls.
+//! What a `#[decycle(flatten_bounds)]` module reads from the announcements of the items it uses:
+//! the traits it works on, with their rules, and the announced types, with their impls.
 
 use proc_macro2::{Ident, TokenStream};
 use std::collections::HashSet;
@@ -9,14 +9,14 @@ use syn::{Item, ItemImpl, Path};
 
 use super::{Graph, PathKey};
 
-use crate::full_resolve::announced::{check_relative, check_relative_rules, parse_impls_meta};
-pub use crate::full_resolve::rules::Rule;
-use crate::full_resolve::rules::{ends_with, is_rules_meta, parse_rules};
-use crate::full_resolve::Failure;
+use crate::flatten_bounds::announced::{check_relative, check_relative_rules, parse_impls_meta};
+pub use crate::flatten_bounds::rules::Rule;
+use crate::flatten_bounds::rules::{ends_with, is_rules_meta, parse_rules};
+use crate::flatten_bounds::Failure;
 use crate::written::written;
 
 /// The traits a module works on and the announced types it follows bounds through: what a
-/// `#[decycle(full_resolve)]` module has once its announce chain ends.
+/// `#[decycle(flatten_bounds)]` module has once its announce chain ends.
 ///
 /// [`read_announced`] reads it from the end of an announce chain that [`fetch_announced`] starts.
 /// It can also be built by hand, with [`Announced::new`] or its fields.
@@ -78,7 +78,7 @@ impl fmt::Debug for AnnouncedTrait {
     }
 }
 
-/// A struct, enum or union that another `#[decycle(full_resolve)]` module announces, with its
+/// A struct, enum or union that another `#[decycle(flatten_bounds)]` module announces, with its
 /// impls of that module's traits (`decycle::impls(..)`).
 #[derive(Clone)]
 pub struct AnnouncedType {
@@ -132,20 +132,20 @@ pub fn fetch_announced(
 /// Read what an announce chain that [`fetch_announced`] started gives the macro it ends in: the
 /// [`Announced`] data, and the tokens passed along (`rest`).
 ///
-/// Each definition is read as a `#[decycle(full_resolve)]` module reads what its `#[decycle] use`
+/// Each definition is read as a `#[decycle(flatten_bounds)]` module reads what its `#[decycle] use`
 /// items name:
 /// - a trait is an [`AnnouncedTrait`]: `local` the last segment of the path it is fetched by,
 ///   `original` the name of its definition, and `rules` from each `meta = decycle::rules(..)` of
 ///   its announcements;
 /// - a struct, enum or union is an [`AnnouncedType`], with the impls that its
-///   `#[decycle(full_resolve)]` module announces with it (`decycle::impls(..)`). One announced
+///   `#[decycle(flatten_bounds)]` module announces with it (`decycle::impls(..)`). One announced
 ///   without them is an error.
 ///
 /// `own` are the traits of the module that are not fetched, its own `#[decycle]` traits, with
 /// their rules. They come first in [`Announced::traits`], then the fetched ones, in the order of
 /// the chain. The rules of the fetched traits and the impls of the types may reach the module's
 /// `where` clauses, so a relative name in them is an error, as it is in a
-/// `#[decycle(full_resolve)]` module: a name that is not absolute (`crate::`, `$crate::`, `::`),
+/// `#[decycle(flatten_bounds)]` module: a name that is not absolute (`crate::`, `$crate::`, `::`),
 /// a parameter, `Self`, a primitive type, a type or trait of the prelude, or a trait of `own` or
 /// of the fetched ones. An error is at the path the definition is fetched by, and has any help
 /// after its message.
@@ -199,7 +199,7 @@ pub(crate) fn read_input(
                         at,
                         format!("decycle: `{}` is announced without its impls", local),
                     )
-                    .help("announce the type in a `#[decycle(full_resolve)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`"));
+                    .help("announce the type in a `#[decycle(flatten_bounds)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`"));
                 };
                 let impls = parse_impls_meta(meta.args.clone().unwrap_or_default(), at, &local)?;
                 types.push((at, AnnouncedType { local, impls }));
@@ -208,7 +208,7 @@ pub(crate) fn read_input(
                 return Err(Failure::new(
                     at,
                     format!(
-                        "decycle: `#[decycle] use` in a `#[decycle(full_resolve)]` module brings in a trait, or a struct, enum or union announced by such a module, and `{}` is neither",
+                        "decycle: `#[decycle] use` in a `#[decycle(flatten_bounds)]` module brings in a trait, or a struct, enum or union announced by such a module, and `{}` is neither",
                         local
                     ),
                 ))
@@ -220,7 +220,7 @@ pub(crate) fn read_input(
         types: Vec::new(),
     };
     let is_working =
-        |path: &Path| crate::full_resolve::solve::trait_named(&announced.traits, path).is_some();
+        |path: &Path| crate::flatten_bounds::solve::trait_named(&announced.traits, path).is_some();
     for &(at, ix) in &fetched {
         let t = &announced.traits[ix];
         check_relative_rules(&t.local, &t.rules, is_working, at)?;
@@ -236,7 +236,7 @@ pub(crate) fn read_input(
 
 /// The obligation graph of `items` for the traits in `traits`, with each bound followed through
 /// the impls of `items`, the rules of the traits and the impls of the announced types of
-/// `announced`, the way `#[decycle(full_resolve)]` follows it, in place of the `peel` of
+/// `announced`, the way `#[decycle(flatten_bounds)]` follows it, in place of the `peel` of
 /// [`analyze_items`](super::analyze_items).
 ///
 /// The graph has the nodes and edges of [`analyze_items`](super::analyze_items), read the same
@@ -292,7 +292,7 @@ pub(crate) fn read_input(
 /// concrete type (`Stmt<S>::Out` is ambiguous), on `Self::Out` of another impl with parameters,
 /// and a lifetime bound on a lifetime of the bound's `for<..>`. An impl with no parameters states
 /// its own as facts with no parameters, which rustc checks there: those are left out, and do not
-/// make a node unknown. `full_resolve::process_module_with_graph` rejects a cycle through an
+/// make a node unknown. `flatten_bounds::process_module_with_graph` rejects a cycle through an
 /// unknown node that the impls of the module do not explain.
 ///
 /// An `in_module = false` node is trimmed as in `analyze_items`: one with no binder and no
@@ -305,13 +305,13 @@ pub(crate) fn read_input(
 /// The rules of an [`AnnouncedTrait`] are read for a listed path that ends in its
 /// [`local`](AnnouncedTrait::local) name. A listed trait with no entry in `announced` has no
 /// rules. Rules and announced impls name a trait by a path that ends in the name of its definition
-/// ([`original`](AnnouncedTrait::original)) or in `local`, as in `#[decycle(full_resolve)]`. A
+/// ([`original`](AnnouncedTrait::original)) or in `local`, as in `#[decycle(flatten_bounds)]`. A
 /// predicate they fill in names it by the shortest listed path that ends in `local` (then the
 /// first as written), and a trait that no listed path ends in is not followed.
 ///
 /// # Errors
 ///
-/// As in `#[decycle(full_resolve)]`: a bound that comes back on a bigger type each time
+/// As in `#[decycle(flatten_bounds)]`: a bound that comes back on a bigger type each time
 /// (`G<T>` needs `G<W<T>>`) is an error at that type, and so are the bounds of one impl that reach
 /// more than 1000 obligations, at the impl's self type. A bound that two impls of `items` match
 /// one way is an error at its type: without `#[cfg]`, rustc rejects the two (`E0119`), and the
@@ -323,5 +323,5 @@ pub fn analyze_announced<'a>(
     announced: &Announced,
 ) -> syn::Result<Graph> {
     let items: Vec<&Item> = items.into_iter().collect();
-    crate::full_resolve::graph::analyze(&items, traits, announced).map_err(Failure::into_syn)
+    crate::flatten_bounds::graph::analyze(&items, traits, announced).map_err(Failure::into_syn)
 }

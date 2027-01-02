@@ -29,7 +29,7 @@ All features are on by default. A normal `std` user needs none of these flags.
 | feature | default | what turning it **off** does |
 | --- | --- | --- |
 | `std` | on | Drops the re-entry registry, a `thread_local!` map. The ranked engine then needs `support_infinite_cycle = false`; otherwise the build fails with an error naming `UnboundedReentryRequiresTheDecycleStdFeature`. The structural engine is not affected. |
-| `api` | on | Drops `decycle::{ranked, structural, full_resolve, analysis}`, the engines' entry points for macro authors. `no_std` needs it off. |
+| `api` | on | Drops `decycle::{ranked, structural, flatten_bounds, analysis}`, the engines' entry points for macro authors. `no_std` needs it off. |
 | `announce` | on | Drops `decycle::announce`, the re-export of [announce](https://docs.rs/announce) that `#[decycle]` on a trait outside a module uses. This feature works on a core-only target. |
 
 **`no_std` needs `default-features = false`.** With the default features, `api` pulls
@@ -187,8 +187,8 @@ mod cycle {
 ## Two algorithms
 
 `#[decycle]` on a module uses one of two engines: the default **ranked** engine, or the
-**structural** engine with `#[decycle(structural)]`. A third engine, `#[decycle(full_resolve)]`, works
-in another way: see [The full-resolve engine](#the-full-resolve-engine).
+**structural** engine with `#[decycle(structural)]`. A third engine, `#[decycle(flatten_bounds)]`, works
+in another way: see [The flatten-bounds engine](#the-flatten-bounds-engine).
 
 | | `#[decycle]` (ranked) | `#[decycle(structural)]` |
 | --- | --- | --- |
@@ -522,11 +522,12 @@ instantiations** of a generic method. Use the ranked engine for that. See
 The [coinduction](https://crates.io/crates/coinduction) crate
 ([docs.rs](https://docs.rs/coinduction)) solves the same problem in another way. It expands all
 related bounds into one flat set, which removes the loop at the type level.
-`#[decycle(full_resolve)]` does the same: see [The full-resolve engine](#the-full-resolve-engine).
+`#[decycle(flatten_bounds)]` does the same: see
+[The flatten-bounds engine](#the-flatten-bounds-engine).
 
-## The full-resolve engine
+## The flatten-bounds engine
 
-`#[decycle(full_resolve)]` solves a module the way the
+`#[decycle(flatten_bounds)]` solves a module the way the
 [coinduction](https://crates.io/crates/coinduction) crate does. It does not peel bounds. It builds
 the graph of what each impl needs, from what the module and the definitions it uses say, and finds
 the cycles in it. Each bound on a cycle is replaced by the bounds that the cycle needs outside
@@ -538,7 +539,7 @@ A bound on a trait of the module is followed only through:
 
 - an impl of the module;
 - a **rule** of the trait, written where the trait is defined;
-- an impl of an **announced type**, which another `#[decycle(full_resolve)]` module exports.
+- an impl of an **announced type**, which another `#[decycle(flatten_bounds)]` module exports.
 
 A bound that none of them matches is left as written, and rustc proves it. So
 `Vec<Box<Stmt>>: Size` closes a cycle only if `Size` has rules for `Vec` and `Box`:
@@ -572,7 +573,7 @@ impl<T: Size> Size for Box<T> {
 }
 
 // `Tree` is announced: its announcement carries its impl, `Vec<T>: Size`.
-#[decycle(full_resolve)]
+#[decycle(flatten_bounds)]
 pub mod trees {
     #[decycle]
     use super::Size;
@@ -590,7 +591,7 @@ pub mod trees {
     }
 }
 
-#[decycle(full_resolve)]
+#[decycle(flatten_bounds)]
 pub mod ast {
     #[decycle]
     use super::Size;
@@ -686,9 +687,9 @@ module can have rules too: announce it with them.
 
 ### Announced types
 
-In a `#[decycle(full_resolve)]` module, each struct, enum or union with
+In a `#[decycle(flatten_bounds)]` module, each struct, enum or union with
 [`#[announce]`](https://docs.rs/announce) carries its impls of the module's traits in its
-announcement (`decycle::impls(..)`). Another `#[decycle(full_resolve)]` module brings them in with
+announcement (`decycle::impls(..)`). Another `#[decycle(flatten_bounds)]` module brings them in with
 `#[decycle] use path::Type;`, and follows each bound on the type through them, with the type's
 parameters taken from the bound. This works across crates.
 
@@ -705,7 +706,7 @@ parameters taken from the bound. This works across crates.
   (`use super::Count as Cnt;` announces `Count`). The module that reads them matches that name
   with its own traits, by their definitions' names or the names it gives them. An impl of a trait
   it does not work on is ignored, as a bound on such a trait is not followed anyway.
-- A type announced outside a `#[decycle(full_resolve)]` module carries no impls, and its
+- A type announced outside a `#[decycle(flatten_bounds)]` module carries no impls, and its
   `#[decycle] use` is an error.
 
 ### What is left to rustc
@@ -768,7 +769,7 @@ Limits:
 
 ### From a graph
 
-For macro authors, `decycle::full_resolve::process_module_with_graph(module, &graph, &decycle)`
+For macro authors, `decycle::flatten_bounds::process_module_with_graph(module, &graph, &decycle)`
 (feature `api`) rewrites a module from a `decycle::analysis::Graph`, not from its `#[decycle]`
 markers, as the other engines' `process_module_with_graph` do. So the module may spell its traits
 and types by any path, as generated code does.
@@ -800,7 +801,7 @@ graph of `analyze_items` has `None` in every `in_module = false` node, so a cycl
 show `Stmt: Clone`. A missing leaf is a compile error, never a wrong program.
 
 `announced` is a `decycle::analysis::Announced`: the traits, with their rules, and the announced
-types, with their impls. A macro of your own fetches them the way a `#[decycle(full_resolve)]`
+types, with their impls. A macro of your own fetches them the way a `#[decycle(flatten_bounds)]`
 module does. `fetch_announced(paths, end, rest)` emits the announce chain that fetches what `paths`
 name and ends in your function-like proc macro `end`, with `rest` passed along. There,
 `read_announced(input, own)` gives the data, checked as this engine checks it, and `rest`. The data
@@ -834,7 +835,7 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
     let traits = [PathKey::new(parse_quote!(crate::ast::Size))].into();
     let decycle = parse_quote!(::decycle);
     match analyze_announced(items, &traits, &announced) {
-        Ok(graph) => decycle::full_resolve::process_module_with_graph(module, &graph, &decycle)
+        Ok(graph) => decycle::flatten_bounds::process_module_with_graph(module, &graph, &decycle)
             .into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -844,13 +845,13 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
 ## Attribute Arguments
 
 - **Module**:
-  - `#[decycle::decycle(structural | full_resolve, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
+  - `#[decycle::decycle(structural | flatten_bounds, module = path, recurse_level = N, support_infinite_cycle = true|false, decycle = path)]`
   - `structural`: use the structural engine instead of the ranked one (see
     [Two algorithms](#two-algorithms)). It cannot be combined with `recurse_level` or
     `support_infinite_cycle`.
-  - `full_resolve`: use the full-resolve engine (see
-    [The full-resolve engine](#the-full-resolve-engine)). It cannot be combined with `structural`,
-    `recurse_level` or `support_infinite_cycle`.
+  - `flatten_bounds`: use the flatten-bounds engine (see
+    [The flatten-bounds engine](#the-flatten-bounds-engine)). It cannot be combined with
+    `structural`, `recurse_level` or `support_infinite_cycle`.
   - `recurse_level`: the expansion depth (default 10, at least 1). Ranked engine only.
   - `support_infinite_cycle`: let recursion go past the floor (default `true`). Ranked engine
     only.
@@ -864,7 +865,7 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
     still use bare names. Fn bodies, macro invocations, nested modules, imported names and names
     shadowed by a generic parameter are left as written. The rewrite reads syntax only: a type
     under an inactive `#[cfg]` still counts as declared, and a type declared by a macro does not.
-  - The module must be inline and must not be empty. The ranked and full-resolve engines also
+  - The module must be inline and must not be empty. The ranked and flatten-bounds engines also
     need a `#[decycle]` trait or `use` in it (an error otherwise); the structural engine leaves a
     module without one unchanged.
 - **Naming cycle participants** (all engines):
@@ -899,11 +900,11 @@ pub fn __my_end(input: TokenStream) -> TokenStream {
     module cannot accept: `async fn`, return-position `impl Trait`, and defaulted generics.
     `decycle::check(structural)` allows defaulted generics.
   - `meta = decycle::rules((<pattern>) => { <predicates> }, ...)` (an option of `#[announce]`):
-    the rules of the trait, which the full-resolve engine follows a bound through (see
+    the rules of the trait, which the flatten-bounds engine follows a bound through (see
     [Rules](#rules)). The other engines ignore them.
-- **Announced types** (in a `#[decycle(full_resolve)]` module):
+- **Announced types** (in a `#[decycle(flatten_bounds)]` module):
   - A struct, enum or union with `#[announce]` carries its impls of the module's traits. Another
-    `#[decycle(full_resolve)]` module brings them in with `#[decycle] use path::Type;` (see
+    `#[decycle(flatten_bounds)]` module brings them in with `#[decycle] use path::Type;` (see
     [Announced types](#announced-types)).
 
 ## Contributing

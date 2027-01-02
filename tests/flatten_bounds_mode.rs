@@ -1,7 +1,7 @@
-//! `#[decycle(full_resolve)]`: the module's impls are solved by following each bound through the
+//! `#[decycle(flatten_bounds)]`: the module's impls are solved by following each bound through the
 //! impls of the module, the rules of the traits and the impls of announced types.
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod calculator {
     #[decycle]
     pub trait Evaluate {
@@ -95,7 +95,7 @@ impl<T: Size> Size for Option<T> {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod wrappers {
     #[decycle]
     use super::Size;
@@ -168,7 +168,7 @@ impl ProcessData for String {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod data_types {
     #[decycle]
     use super::ProcessData;
@@ -190,7 +190,7 @@ pub mod data_types {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod circular_impls {
     use std::marker::PhantomData;
 
@@ -261,7 +261,7 @@ fn announced_generic_type() {
 
 // ----- cross-trait cycles ------------------------------------------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod cross {
     #[decycle]
     pub trait Even {
@@ -315,7 +315,7 @@ impl Describe for String {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod leaf {
     #[decycle]
     use super::Describe;
@@ -360,7 +360,7 @@ fn unmatched_bound_is_left_to_rustc() {
 
 // ----- `module = path`: announced impls that name other types of their module ---------------------
 
-#[decycle::decycle(full_resolve, module = crate::shapes)]
+#[decycle::decycle(flatten_bounds, module = crate::shapes)]
 pub mod shapes {
     #[decycle]
     use super::Size;
@@ -394,7 +394,7 @@ pub mod shapes {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod uses_shapes {
     #[decycle]
     use super::shapes::{Holder, Pair};
@@ -479,7 +479,7 @@ where
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod trait_generics {
     #[decycle]
     use super::{TraitA, TraitB};
@@ -562,7 +562,7 @@ impl Count for u8 {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod lifetimes {
     #[decycle]
     use super::Count;
@@ -594,7 +594,7 @@ fn rule_lifetime_bounds() {
 
 // ----- a self-loop, and a blanket impl of the module ---------------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod self_loop {
     #[decycle]
     pub trait Depth {
@@ -634,7 +634,7 @@ fn self_loop_and_blanket_impl() {
 
 pub trait Never {}
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod cfg_wrappers {
     #[decycle]
     use super::Count;
@@ -665,7 +665,7 @@ pub mod cfg_wrappers {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod cfg_user {
     #[decycle]
     use super::cfg_wrappers::Boxed;
@@ -694,7 +694,7 @@ fn cfg_impls() {
 }
 
 // `cfg` inside `cfg_attr` is evaluated too.
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod cfg_attr_impls {
     #[decycle]
     use super::Count;
@@ -743,7 +743,7 @@ fn cfg_attr_impls() {
 
 // A conditional impl keeps its place: a bound is followed through the first impl that matches it in
 // the order of the source.
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod cfg_order {
     #[decycle]
     pub trait Tr {
@@ -797,7 +797,7 @@ pub trait Elem {
     type E;
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod arrays {
     #[decycle]
     use super::Count;
@@ -815,7 +815,7 @@ pub mod arrays {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod tree {
     #[decycle]
     use super::arrays::Arr;
@@ -887,10 +887,10 @@ fn const_arguments_and_projections() {
 
 // ----- a trait with rules and an announced type of another crate ---------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod across_crates {
     #[decycle]
-    use traitdef::full_resolve::{boxes::Labeled, Weight};
+    use traitdef::flatten_bounds::{boxes::Labeled, Weight};
 
     pub struct Node(pub Labeled<Node>);
 
@@ -910,7 +910,7 @@ mod across_crates {
 #[test]
 fn across_crates() {
     use across_crates::Node;
-    use traitdef::full_resolve::{boxes::Labeled, Weight};
+    use traitdef::flatten_bounds::{boxes::Labeled, Weight};
     let leaf = Node(Labeled((2, Vec::new())));
     let node = Node(Labeled((3, vec![leaf, Node(Labeled((4, Vec::new())))])));
     // Node(1) + 3 + [Node(1) + 2] + [Node(1) + 4]
@@ -920,35 +920,35 @@ fn across_crates() {
 // ----- a trait of another crate, and one of this crate, with one name ---------------------------
 
 /// A trait of this crate with the path of the one that the rule of `Walk` needs, but for its crate:
-/// `crate::full_resolve::Tag`, where the rule says `$crate::full_resolve::Tag`.
-pub mod full_resolve {
+/// `crate::flatten_bounds::Tag`, where the rule says `$crate::flatten_bounds::Tag`.
+pub mod flatten_bounds {
     pub trait Tag {
         fn tag(&self) -> usize;
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod two_tags {
     #[decycle]
-    use traitdef::full_resolve::Walk;
-    use traitdef::full_resolve::Wrap;
+    use traitdef::flatten_bounds::Walk;
+    use traitdef::flatten_bounds::Wrap;
 
     pub struct A<T>(pub T, pub Option<Box<Wrap<B<T>>>>);
     pub struct B<T>(pub T, pub Option<Box<Wrap<A<T>>>>);
 
-    impl<T: Copy + Into<usize>> traitdef::full_resolve::Tag for A<T> {
+    impl<T: Copy + Into<usize>> traitdef::flatten_bounds::Tag for A<T> {
         fn tag(&self) -> usize {
             self.0.into() * 10
         }
     }
 
-    impl<T: Copy + Into<usize>> traitdef::full_resolve::Tag for B<T> {
+    impl<T: Copy + Into<usize>> traitdef::flatten_bounds::Tag for B<T> {
         fn tag(&self) -> usize {
             self.0.into() * 100
         }
     }
 
-    impl<T> crate::full_resolve::Tag for A<T> {
+    impl<T> crate::flatten_bounds::Tag for A<T> {
         fn tag(&self) -> usize {
             1000
         }
@@ -963,25 +963,25 @@ mod two_tags {
         }
     }
 
-    // The cycle needs `A<T>: $crate::full_resolve::Tag` (the rule of `Wrap`, read from
-    // `traitdef`) and `A<T>: crate::full_resolve::Tag` (this impl): two bounds, both kept.
+    // The cycle needs `A<T>: $crate::flatten_bounds::Tag` (the rule of `Wrap`, read from
+    // `traitdef`) and `A<T>: crate::flatten_bounds::Tag` (this impl): two bounds, both kept.
     impl<T> Walk for B<T>
     where
         Wrap<A<T>>: Walk,
-        A<T>: crate::full_resolve::Tag,
+        A<T>: crate::flatten_bounds::Tag,
     {
         fn walk(&self) -> usize {
             1 + self
                 .1
                 .as_ref()
-                .map_or(0, |w| w.walk() + crate::full_resolve::Tag::tag(&w.0))
+                .map_or(0, |w| w.walk() + crate::flatten_bounds::Tag::tag(&w.0))
         }
     }
 }
 
 #[test]
 fn a_foreign_and_a_local_trait_with_one_name() {
-    use traitdef::full_resolve::{Walk, Wrap};
+    use traitdef::flatten_bounds::{Walk, Wrap};
     use two_tags::{A, B};
     let b = B(2u8, Some(Box::new(Wrap(A(3u8, None)))));
     // B(1) + [A(1) + A's traitdef tag (30)] + A's crate tag (1000)
@@ -993,7 +993,7 @@ fn a_foreign_and_a_local_trait_with_one_name() {
 // The rule of `Measure` names `Weight` of `traitdef` by its absolute path.
 #[decycle::announce::announce(
     announce = ::decycle::announce,
-    meta = decycle::rules((Pair<$t:ty>) => { $t: ::traitdef::full_resolve::Weight })
+    meta = decycle::rules((Pair<$t:ty>) => { $t: ::traitdef::flatten_bounds::Weight })
 )]
 pub trait Measure {
     fn measure(&self) -> usize;
@@ -1001,23 +1001,23 @@ pub trait Measure {
 
 pub struct Pair<T>(pub Option<Box<T>>);
 
-impl<T: traitdef::full_resolve::Weight> Measure for Pair<T> {
+impl<T: traitdef::flatten_bounds::Weight> Measure for Pair<T> {
     fn measure(&self) -> usize {
         self.0.as_ref().map_or(0, |t| t.weight())
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod absolute_rule_path {
     #[decycle]
     use super::Measure;
     use super::Pair;
     #[decycle]
-    use traitdef::full_resolve::Weight;
+    use traitdef::flatten_bounds::Weight;
 
     pub struct Node(pub Pair<Node>);
 
-    // `Pair<Node>: Measure` -> `Node: ::traitdef::full_resolve::Weight` (the rule), which is
+    // `Pair<Node>: Measure` -> `Node: ::traitdef::flatten_bounds::Weight` (the rule), which is
     // `Weight`: a cycle.
     impl Weight for Node
     where
@@ -1032,7 +1032,7 @@ mod absolute_rule_path {
 #[test]
 fn rule_names_a_trait_by_its_absolute_path() {
     use absolute_rule_path::Node;
-    use traitdef::full_resolve::Weight;
+    use traitdef::flatten_bounds::Weight;
     let node = Node(Pair(Some(Box::new(Node(Pair(None))))));
     assert_eq!(node.weight(), 2);
 }
@@ -1041,7 +1041,7 @@ fn rule_names_a_trait_by_its_absolute_path() {
 
 // `async fn` and return-position `impl Trait`, which the other engines reject, are fine: only the
 // `where` clauses change.
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod items_as_written {
     #[decycle]
     pub trait Walk {
@@ -1117,7 +1117,7 @@ impl Unsized for str {
     }
 }
 
-#[decycle::decycle(full_resolve, module = crate::sized_wrappers)]
+#[decycle::decycle(flatten_bounds, module = crate::sized_wrappers)]
 pub mod sized_wrappers {
     #[decycle]
     use super::Unsized;
@@ -1146,7 +1146,7 @@ pub mod sized_wrappers {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod sized_user {
     #[decycle]
     use super::sized_wrappers::{Pair, Wrap};
@@ -1188,7 +1188,7 @@ fn maybe_sized() {
 
 // ----- the implicit `T: Sized` of an impl on a cycle ---------------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod implicit_sized {
     #[decycle]
     pub trait Marker {
@@ -1250,7 +1250,7 @@ impl<T: Deep, U: Deep> Deep for (T, U) {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod chain {
     #[decycle]
     use super::Deep;
@@ -1299,7 +1299,7 @@ fn chain_depth() {
 
 // ----- a trait renamed by its `use` ---------------------------------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod renamed {
     // The rules of `Size` name it `Size`; this module names it `Measure`.
     #[decycle]
@@ -1327,7 +1327,7 @@ fn renamed_trait() {
 
 // ----- a trait renamed by the module that announces a type ---------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod renamed_announcer {
     // The impls of `Data` are announced with the trait's own name, `Count`, which the modules
     // reading them know.
@@ -1347,7 +1347,7 @@ pub mod renamed_announcer {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod renamed_announcer_user {
     #[decycle]
     use super::renamed_announcer::Data;
@@ -1377,7 +1377,7 @@ fn announcer_renames_the_trait() {
 
 // ----- `Self` in the bounds of an announced impl -------------------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 pub mod self_announcer {
     #[decycle]
     use super::Size;
@@ -1399,7 +1399,7 @@ pub mod self_announcer {
     }
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod self_announcer_user {
     #[decycle]
     use super::self_announcer::Data;
@@ -1430,7 +1430,7 @@ fn self_in_announced_impl() {
 
 // ----- a self type with an elided lifetime ---------------------------------------------------------
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod elided {
     #[decycle]
     pub trait Look {
@@ -1468,7 +1468,7 @@ fn elided_self_type() {
     assert_eq!((&foo).look(), 3);
 }
 
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod elided_named {
     #[decycle]
     pub trait Look {
@@ -1512,7 +1512,7 @@ fn elided_lifetime_named() {
 
 /// `List` needs `Sub<'r>` for every `'r`, and `Sub<'r>` needs `List`: a cycle through a bound under
 /// `for<'r>`, which rustc alone cannot prove (`E0275`).
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod hrtb {
     #[decycle]
     pub trait Tr<A> {
@@ -1557,7 +1557,7 @@ fn a_cycle_through_a_bound_under_for() {
 /// `Sub<'r, T>` needs `&'r T: Clone`, and the cycle through `for<'r> Sub<'r, T>` carries
 /// `for<'r1> &'r1 T: Clone` into `Sub`'s impl. The two would be ambiguous to rustc (`E0283`), so
 /// the one it states is dropped: `T` is the impl's own `T`, a fixed name.
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod instance_on_a_parameter {
     #[decycle]
     pub trait Tr<A> {
@@ -1593,7 +1593,7 @@ mod instance_on_a_parameter {
 }
 
 /// The same with an associated-type constraint on both, which must be the same.
-#[decycle::decycle(full_resolve)]
+#[decycle::decycle(flatten_bounds)]
 mod instance_with_a_constraint {
     pub trait Show {
         type Out;
@@ -1641,7 +1641,7 @@ mod instance_with_a_constraint {
 /// written and elided.
 macro_rules! instance_through_self {
     ($m:ident, $($header:tt)*) => {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod $m {
             #[decycle]
             pub trait Tr {

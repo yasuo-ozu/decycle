@@ -1,6 +1,6 @@
 //! `decycle::analysis::analyze_announced`: the graph of `analyze_items`, with each bound followed
 //! through the impls of the module, the rules of the traits and the impls of announced types, the
-//! way `#[decycle(full_resolve)]` follows it.
+//! way `#[decycle(flatten_bounds)]` follows it.
 
 use decycle::analysis::safegraph::graph::Graph as _;
 use decycle::analysis::{

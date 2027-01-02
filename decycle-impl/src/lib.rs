@@ -25,13 +25,13 @@ pub use structural::{
     process_module as process_module_structural, process_module_at as process_module_structural_at,
 };
 
-// ===== Full-resolve engine (`#[decycle(full_resolve)]`) =====
-pub mod full_resolve;
+// ===== Flatten-bounds engine (`#[decycle(flatten_bounds)]`) =====
+pub mod flatten_bounds;
 // Root re-exports for `decycle-macro`.
 #[doc(hidden)]
-pub use full_resolve::{
-    callback as full_resolve_callback, process_module as process_module_full_resolve,
-    process_module_at as process_module_full_resolve_at,
+pub use flatten_bounds::{
+    callback as flatten_bounds_callback, process_module as process_module_flatten_bounds,
+    process_module_at as process_module_flatten_bounds_at,
 };
 
 // Shared by the engines from here on.
@@ -186,7 +186,7 @@ fn reject_inner_decycle_args(args: proc_macro2::Span) -> ! {
     proc_macro_error::abort!(
         args,
         "#[decycle] takes no arguments on an item inside a #[decycle] module";
-        hint = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        hint = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )
 }
 

@@ -37,7 +37,7 @@ default = ["std", "api", "announce"]
 # unaffected — it emits no runtime machinery at all.
 std = []
 # The programmatic surface: the engines' entry points (`decycle::ranked`, `decycle::structural`,
-# `decycle::full_resolve`) and `decycle::analysis`, for macro authors wrapping `#[decycle]`. Off,
+# `decycle::flatten_bounds`) and `decycle::analysis`, for macro authors wrapping `#[decycle]`. Off,
 # `decycle-impl` is not compiled for your target at all, which is what makes `no_std` work.
 api = ["dep:decycle-impl"]
 # `decycle::announce`, the re-export of the announce crate: a trait outside a `#[decycle] mod` is

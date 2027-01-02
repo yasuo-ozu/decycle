@@ -6,7 +6,7 @@
 //!   * the structural engine, which emits no runtime machinery;
 //!   * the ranked engine with `support_infinite_cycle = false`, which needs no re-entry registry
 //!     (the registry is a `thread_local!`, so it needs `std`); and
-//!   * the full-resolve engine, which only rewrites `where` clauses.
+//!   * the flatten-bounds engine, which only rewrites `where` clauses.
 //!
 //! It also announces a trait (`#[announce]` with `decycle::check`, via the `announce` feature)
 //! and brings it into a module of each kind with `#[decycle] use`.
@@ -224,10 +224,10 @@ impl<T: Sized2> Sized2 for &'static T {
     }
 }
 
-/// The full-resolve engine, with a `#[decycle] use` of an announced trait and an announced type of
-/// its own.
-#[decycle(full_resolve, module = crate::full_resolve_cycle)]
-pub mod full_resolve_cycle {
+/// The flatten-bounds engine, with a `#[decycle] use` of an announced trait and an announced type
+/// of its own.
+#[decycle(flatten_bounds, module = crate::flatten_bounds_cycle)]
+pub mod flatten_bounds_cycle {
     #[decycle]
     use super::Sized2;
 

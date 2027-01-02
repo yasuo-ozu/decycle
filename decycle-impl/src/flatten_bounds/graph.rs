@@ -1,6 +1,6 @@
 //! The obligation graph of `crate::analysis::analyze_announced`: the graph of
 //! `crate::analysis::analyze_items`, with each bound followed the way the solver follows it. And
-//! the rewrite of a module from such a graph, for `full_resolve::process_module_with_graph`
+//! the rewrite of a module from such a graph, for `flatten_bounds::process_module_with_graph`
 //! ([`rewrite`]).
 //!
 //! For each impl of a listed trait (its `in_module = true` node), the solver's graph of the impl is
@@ -547,8 +547,8 @@ fn overlapping(pred: &TraitPred, a: &ItemImpl, b: &ItemImpl) -> Failure {
 // ----- rewriting a module from a graph -----------------------------------------------------------
 
 /// `module` with the impl of each `in_module = true` node of `graph` rewritten the way the engine
-/// rewrites it, as `full_resolve::process_module_with_graph` describes it, its `#[decycle]` markers
-/// taken.
+/// rewrites it, as `flatten_bounds::process_module_with_graph` describes it, its `#[decycle]`
+/// markers taken.
 pub(crate) fn rewrite(module: ItemMod, graph: &Graph, decycle: &Path) -> syn::Result<ItemMod> {
     let (nodes, edges) = crate::graph::decompose(graph);
     // Any node may be written as a bound: each one must be one.

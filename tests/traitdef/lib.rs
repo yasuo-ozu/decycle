@@ -220,16 +220,19 @@ pub mod checked {
     }
 }
 
-// For `#[decycle(full_resolve)]` modules in other crates: a trait with rules, and a module that
+// For `#[decycle(flatten_bounds)]` modules in other crates: a trait with rules, and a module that
 // announces a generic type with its impls.
-pub mod full_resolve {
+pub mod flatten_bounds {
     // The rules name the trait by its absolute path, which other crates read as `$crate::..`.
     #[decycle::announce::announce(
         announce = ::decycle::announce,
         allow_std_prelude = true,
         meta = decycle::rules(
-            (Vec<$t:ty>) => { $t: crate::full_resolve::Weight },
-            (($a:ty, $b:ty)) => { $a: crate::full_resolve::Weight, $b: crate::full_resolve::Weight }
+            (Vec<$t:ty>) => { $t: crate::flatten_bounds::Weight },
+            (($a:ty, $b:ty)) => {
+                $a: crate::flatten_bounds::Weight,
+                $b: crate::flatten_bounds::Weight
+            }
         )
     )]
     pub trait Weight {
@@ -263,11 +266,11 @@ pub mod full_resolve {
     /// The wrapper that the rule of `Walk` is for.
     pub struct Wrap<T>(pub T);
 
-    // The rule needs `crate::full_resolve::Tag`, which other crates read as `$crate::..`.
+    // The rule needs `crate::flatten_bounds::Tag`, which other crates read as `$crate::..`.
     #[decycle::announce::announce(
         announce = ::decycle::announce,
         meta = decycle::rules(
-            (Wrap<$t:ty>) => { $t: crate::full_resolve::Walk + crate::full_resolve::Tag }
+            (Wrap<$t:ty>) => { $t: crate::flatten_bounds::Walk + crate::flatten_bounds::Tag }
         )
     )]
     pub trait Walk {
@@ -282,10 +285,10 @@ pub mod full_resolve {
 
     // Announces `Labeled` with its impl, which names only its parameter and prelude types: the
     // modules using it follow `(u8, Vec<T>): Weight` through the rules of `Weight`.
-    #[decycle::decycle(full_resolve, module = crate::full_resolve::boxes)]
+    #[decycle::decycle(flatten_bounds, module = crate::flatten_bounds::boxes)]
     pub mod boxes {
         #[decycle]
-        use crate::full_resolve::Weight;
+        use crate::flatten_bounds::Weight;
 
         #[decycle::announce::announce(announce = ::decycle::announce)]
         pub struct Labeled<T>(pub (u8, ::std::vec::Vec<T>));

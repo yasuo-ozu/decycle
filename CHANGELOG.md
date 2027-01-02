@@ -160,7 +160,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   taken, so code that uses the module's items gets no follow-on `E0432`. The nodes' impls keep only
   their premises there, so the cycle does not overflow (`E0275`) on top. There is no
   `module = path` form.
-- **New engine: `#[decycle(full_resolve)]`, after the [coinduction](https://crates.io/crates/coinduction)
+- **New engine: `#[decycle(flatten_bounds)]`, after the [coinduction](https://crates.io/crates/coinduction)
   crate.** It peels no bound. It builds the graph of what each impl of the module needs, and
   replaces each bound on a cycle by the bounds that the cycle needs outside itself. It emits only
   your impls with new `where` clauses: no helper trait, no cast, nothing at run time. So it builds
@@ -188,7 +188,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     the arguments of the bound. Other names in the predicates of a trait brought in by
     `#[decycle] use` must be absolute, and a rule cannot name `Self`. Repetitions (`$(..)*`) are not
     supported.
-  - **Announced types**: in a `#[decycle(full_resolve)]` module, a struct, enum or union with
+  - **Announced types**: in a `#[decycle(flatten_bounds)]` module, a struct, enum or union with
     `#[announce]` carries its impls of the module's traits (`decycle::impls(..)`). Another such
     module, also in another crate, follows the bounds on it after `#[decycle] use path::Type;`.
     With `module = path`, the impls name the module's own types by `path::X`, so they can name
@@ -200,10 +200,10 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   - Errors, each one alone: a type announced without its impls, a relative path in announced
     impls or in the rules of a trait brought in by `#[decycle] use`, `Self` in a rule, a rule that
     cannot be read, a bound that grows without end, and an impl whose bounds reach more than 1000
-    obligations. `full_resolve` cannot be combined with `structural`, `recurse_level` or
+    obligations. `flatten_bounds` cannot be combined with `structural`, `recurse_level` or
     `support_infinite_cycle`, nor written on a trait.
-  - New hidden macro `decycle::__full_resolve`: the end of the announce chain that fetches what the
-    `#[decycle] use` items of such a module name.
+  - New hidden macro `decycle::__flatten_bounds`: the end of the announce chain that fetches what
+    the `#[decycle] use` items of such a module name.
   - A bound under one `for<..>` (`for<'r> Sub<'r>: Tr<A>`, or `Leaf: for<'r> Tr<&'r u8>`) is
     followed like any other, its lifetimes read as fixed names, so a cycle through one is broken
     (`impl<A> Tr<A> for List where for<'r> Sub<'r>: Tr<A>` with
@@ -213,7 +213,7 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
     there, `Self` is the impl's type, and an associated-type constraint must be the same on both. A
     bound under two `for<..>` is left as written.
 - **`decycle::analysis::analyze_announced(items, &traits, &announced)`**: the graph of
-  `analyze_items`, built the way `#[decycle(full_resolve)]` follows bounds instead of with a
+  `analyze_items`, built the way `#[decycle(flatten_bounds)]` follows bounds instead of with a
   `peel`. Each where bound of an impl of a listed trait goes to the `in_module = true` node of each
   impl whose header it reaches, and the one that it matches one way fills in its predicates, with
   the impl's parameters put in: `Wrap<Stmt>: Tr` toward `impl<T: Tr> Tr for Wrap<T>` also has an
@@ -230,14 +230,15 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   and a bound that two impls match one way (one for each `#[cfg]`, which is not evaluated) are an
   error (`syn::Result`).
 - **`decycle::analysis::Announced`**, with `AnnouncedTrait`, `AnnouncedType` and `Rule`: what a
-  `#[decycle(full_resolve)]` module reads at the end of its announce chain (the traits it works on,
-  with their rules, and the announced types, with their impls), as public data. `fetch_announced`
-  starts such a chain for a macro of one's own, and `read_announced` reads its end, with the checks
-  of the engine (rules, announced impls, relative paths), and gives back the tokens passed along.
-  `Rule::parse` reads `decycle::rules(..)`, so the data can also be built by hand.
-- **`decycle::full_resolve`** (feature `api`), with `process_module`, `process_module_at` and
+  `#[decycle(flatten_bounds)]` module reads at the end of its announce chain (the traits it works
+  on, with their rules, and the announced types, with their impls), as public data.
+  `fetch_announced` starts such a chain for a macro of one's own, and `read_announced` reads its
+  end, with the checks of the engine (rules, announced impls, relative paths), and gives back the
+  tokens passed along. `Rule::parse` reads `decycle::rules(..)`, so the data can also be built by
+  hand.
+- **`decycle::flatten_bounds`** (feature `api`), with `process_module`, `process_module_at` and
   **`process_module_with_graph(module, &graph, &decycle)`**, which rewrites a module from a
-  `Graph` the way `#[decycle(full_resolve)]` rewrites it, not from its markers. The impl of each
+  `Graph` the way `#[decycle(flatten_bounds)]` rewrites it, not from its markers. The impl of each
   `in_module = true` node is found by its whole header, as in the other engines. It sees the nodes
   reached from its node, not through the node of another impl with generic parameters (what such
   an impl gives is filled in, in the impl's own terms; an elided lifetime in a header is such a
@@ -250,7 +251,8 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   so are the cycles that the engine rejects. No spelling changes: the output is the module without
   its markers, and these impls, with nothing at run time. A malformed graph is a compile error,
   with the module as given.
-- The error for an argument on an inner `#[decycle]` lists `full_resolve` among the engine options.
+- The error for an argument on an inner `#[decycle]` lists `flatten_bounds` among the engine
+  options.
 
 ### Fixed
 

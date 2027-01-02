@@ -1,4 +1,4 @@
-//! The full-resolve engine (`#[decycle(full_resolve)]`), after the `coinduction` crate.
+//! The flatten-bounds engine (`#[decycle(flatten_bounds)]`), after the `coinduction` crate.
 //!
 //! It reads the whole obligation graph of each impl from what the module and the definitions it
 //! uses say, and peels nothing:
@@ -6,14 +6,14 @@
 //! - the impls of the module;
 //! - the rules of a trait, `#[announce(meta = decycle::rules((<pattern>) => { <predicates> }))]`
 //!   on its definition;
-//! - the impls of an announced type, which a `#[decycle(full_resolve)]` module adds to the
+//! - the impls of an announced type, which a `#[decycle(flatten_bounds)]` module adds to the
 //!   announcement of each of its announced structs, enums and unions (`decycle::impls(..)`).
 //!
 //! The module marks the traits it works on as the other engines do (`#[decycle] trait`,
 //! `#[decycle] use`). A `#[decycle] use` may also bring in an announced type, whose impls the
 //! module then follows. The definitions of what the `#[decycle] use` items name are fetched with
-//! one announce chain, which ends in `decycle::__full_resolve`. It solves the impls: each bound on
-//! a cycle is replaced by the bounds that the cycle depends on outside itself. The output is the
+//! one announce chain, which ends in `decycle::__flatten_bounds`. It solves the impls: each bound
+//! on a cycle is replaced by the bounds that the cycle depends on outside itself. The output is the
 //! impls with these `where` clauses, and nothing else: no helper trait, nothing at run time.
 //!
 //! [`process_module_with_graph`] rewrites a module from a [`Graph`](crate::analysis::Graph)
@@ -40,8 +40,8 @@ use template_quote::{quote, ToTokens};
 
 use crate::analysis::AnnouncedTrait;
 
-/// The first token of the state that the module passes to `__full_resolve`.
-const STATE_TAG: &str = "decycle-full-resolve";
+/// The first token of the state that the module passes to `__flatten_bounds`.
+const STATE_TAG: &str = "decycle-flatten-bounds";
 
 /// An error of the reading and solving that the engine shares with [`crate::analysis`]: a message
 /// at some tokens, and a help. The engine aborts with it ([`abort`](Self::abort)), and the API of
@@ -112,15 +112,15 @@ impl Failure {
     }
 }
 
-/// Apply `#[decycle(full_resolve)]` to `module`, for macro authors. `decycle` is the path to the
+/// Apply `#[decycle(flatten_bounds)]` to `module`, for macro authors. `decycle` is the path to the
 /// decycle crate. It reports its errors through `proc_macro_error`, so call it from a
 /// `#[proc_macro_error]` entry point. A module with `#[decycle] use` items ends its announce chain
-/// in `<decycle>::__full_resolve`.
+/// in `<decycle>::__flatten_bounds`.
 pub fn process_module(module: ItemMod, decycle: &Path) -> TokenStream {
     process(module, None, decycle, true)
 }
 
-/// `process_module` for `#[decycle(full_resolve, module = path)]`. The items emitted as written,
+/// `process_module` for `#[decycle(flatten_bounds, module = path)]`. The items emitted as written,
 /// and the impls added to the announcements of the module's types, name the module's own types
 /// and traits by `<module_path>::X`.
 pub fn process_module_at(module: ItemMod, module_path: &Path, decycle: &Path) -> TokenStream {
@@ -200,7 +200,7 @@ pub fn process_module_with_graph(
     }
 }
 
-/// A `#[decycle]` trait of the module, as the state carries it to `__full_resolve`.
+/// A `#[decycle]` trait of the module, as the state carries it to `__flatten_bounds`.
 struct LocalTrait {
     ident: Ident,
     generics: Generics,
@@ -232,7 +232,7 @@ fn working_traits(traits: &[LocalTrait]) -> Vec<AnnouncedTrait> {
         .unwrap_or_else(|failure| failure.abort())
 }
 
-/// What the module passes to `__full_resolve` (the REST of the announce chain): its `#[decycle]`
+/// What the module passes to `__flatten_bounds` (the REST of the announce chain): its `#[decycle]`
 /// traits, the impls that take part, and its types that are always sized
 /// ([`solve::module_sized_types`]).
 struct State {
@@ -460,7 +460,7 @@ fn eval_cfg_impls(
         macro_rules! #last {
             ([$($__decycle_items:tt)*]) => {
                 #[#decycle::decycle(
-                    full_resolve, decycle = #decycle
+                    flatten_bounds, decycle = #decycle
                     #(if let Some(module_path) = module_path) { , module = #module_path }
                 )]
                 #(#outer_attrs)*
@@ -882,16 +882,16 @@ fn process(
         };
         crate::analysis::fetch_announced(
             uses.iter().map(crate::ident_to_path),
-            parse_quote!(#decycle::__full_resolve),
+            parse_quote!(#decycle::__flatten_bounds),
             quote!(#state),
         )
     };
     emit(solved)
 }
 
-/// `decycle::__full_resolve`: the end of the announce chain that a `#[decycle(full_resolve)]` module
-/// with `#[decycle] use` items starts. It receives the definitions of what they name, and the
-/// module's state as REST, and emits the module's rewritten impls.
+/// `decycle::__flatten_bounds`: the end of the announce chain that a `#[decycle(flatten_bounds)]`
+/// module with `#[decycle] use` items starts. It receives the definitions of what they name, and
+/// the module's state as REST, and emits the module's rewritten impls.
 #[doc(hidden)]
 pub fn callback(input: TokenStream) -> TokenStream {
     let input: announce::format::Input =

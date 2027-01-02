@@ -251,7 +251,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Tr`",
         should_error = "overflow evaluating the requirement `B: Tr`"
     )]
@@ -295,7 +295,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`",
         should_error = "overflow evaluating the requirement `A: Ev`",
         should_error = "overflow evaluating the requirement `B: Ev`"
     )]
@@ -343,7 +343,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args {
         use decycle::decycle;
@@ -372,7 +372,7 @@ mod arguments {
     #[subcrate(
         ::decycle,
         should_error = "#[decycle] takes no arguments on an item inside a #[decycle] module",
-        should_error = "engine options (`structural`, `full_resolve`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
+        should_error = "engine options (`structural`, `flatten_bounds`, `recurse_level`, `support_infinite_cycle`) belong on the enclosing `#[decycle] mod`"
     )]
     mod duplicate_marker_args_structural {
         use decycle::decycle;
@@ -4206,17 +4206,18 @@ mod growth {
     }
 }
 
-/// The full-resolve engine, `#[decycle(full_resolve)]`: its arguments, rules and announced types.
-mod full_resolve {
+/// The flatten-bounds engine, `#[decycle(flatten_bounds)]`: its arguments, rules and announced
+/// types.
+mod flatten_bounds {
     use subcrate::subcrate;
 
     #[subcrate(
         ::decycle,
-        should_error = "`full_resolve` and `structural` are two engines: pick one",
+        should_error = "`flatten_bounds` and `structural` are two engines: pick one",
         error_count = 1
     )]
     mod with_structural {
-        #[decycle::decycle(full_resolve, structural)]
+        #[decycle::decycle(flatten_bounds, structural)]
         mod m {
             #[decycle]
             pub trait Tr {
@@ -4229,11 +4230,11 @@ mod full_resolve {
 
     #[subcrate(
         ::decycle,
-        should_error = "recurse_level / support_infinite_cycle are not supported with `full_resolve`",
+        should_error = "recurse_level / support_infinite_cycle are not supported with `flatten_bounds`",
         error_count = 1
     )]
     mod with_recurse_level {
-        #[decycle::decycle(full_resolve, recurse_level = 3)]
+        #[decycle::decycle(flatten_bounds, recurse_level = 3)]
         mod m {
             #[decycle]
             pub trait Tr {
@@ -4247,12 +4248,12 @@ mod full_resolve {
     #[subcrate(
         ::decycle,
         error_count = 1,
-        should_error = "`full_resolve` applies to a `#[decycle]` module, not a trait",
+        should_error = "`flatten_bounds` applies to a `#[decycle]` module, not a trait",
         should_error = "write it on the enclosing `#[decycle] mod`",
-        should_spanned = "#[decycle::decycle(full_resolve)]"
+        should_spanned = "#[decycle::decycle(flatten_bounds)]"
     )]
     mod on_a_trait {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub trait T {
             fn f(&self) -> usize;
         }
@@ -4264,10 +4265,10 @@ mod full_resolve {
         ::decycle,
         error_count = 1,
         should_error = "cannot detect traits nor `use` statement annotated with #[decycle]",
-        should_spanned = "#[decycle::decycle(full_resolve)]"
+        should_spanned = "#[decycle::decycle(flatten_bounds)]"
     )]
     mod no_decycle_trait {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             pub trait Ev {
                 fn ev(&self) -> i64;
@@ -4297,7 +4298,7 @@ mod full_resolve {
             }
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             use super::Count;
@@ -4326,7 +4327,7 @@ mod full_resolve {
         should_error = "the size for values of type `str` cannot be known at compilation time"
     )]
     mod implicit_sized_on_a_cycle {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub mod m {
             #[decycle]
             pub trait Marker {
@@ -4371,7 +4372,7 @@ mod full_resolve {
         should_error = "a bound that comes back on a bigger type each time never closes a cycle; bound the type itself"
     )]
     mod growing_type {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             pub trait Count {
@@ -4406,7 +4407,7 @@ mod full_resolve {
         should_error = "name the trait of the associated type (`<T as Trait>::Out`): such a bound is carried as written, if the trait is not on the cycle"
     )]
     mod bound_on_an_associated_type_through_a_cycle {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub mod m {
             use std::marker::PhantomData;
 
@@ -4462,7 +4463,7 @@ mod full_resolve {
         should_error = "rustc must prove `Stmt<S>: Tr<A>` to read the type, which needs this impl again (`E0275`); once the cycle is broken, rustc reads the type from the impl that proves it, so leave the bound out, or bound the type that impl gives it"
     )]
     mod bound_on_an_associated_type_of_a_type_on_the_cycle {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub mod m {
             #[decycle]
             pub trait Tr<A> {
@@ -4511,7 +4512,7 @@ mod full_resolve {
         should_error = "write the bound without the constraint: once it is replaced, rustc reads the associated type from the impl that proves it"
     )]
     mod constraint_on_a_cycle {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub mod m {
             #[decycle]
             pub trait Tr<A> {
@@ -4557,7 +4558,7 @@ mod full_resolve {
         should_error = "write one rule for each shape, as `($a:ty, $b:ty)` and `($a:ty, $b:ty, $c:ty)`"
     )]
     mod rule_repetition {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             #[decycle::announce::announce(
@@ -4580,7 +4581,7 @@ mod full_resolve {
         should_spanned = "ident"
     )]
     mod rule_fragment {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             #[decycle::announce::announce(
@@ -4602,7 +4603,7 @@ mod full_resolve {
         should_spanned = "u"
     )]
     mod rule_unbound_metavariable {
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             #[decycle::announce::announce(
@@ -4638,7 +4639,7 @@ mod full_resolve {
             fn size(&self) -> usize;
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             use super::Size;
@@ -4681,7 +4682,7 @@ mod full_resolve {
             }
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             use super::defs::Size;
@@ -4704,12 +4705,12 @@ mod full_resolve {
         fn main() {}
     }
 
-    // A type announced outside a `#[decycle(full_resolve)]` module carries no impls.
+    // A type announced outside a `#[decycle(flatten_bounds)]` module carries no impls.
     #[subcrate(
         ::decycle,
         error_count = 1,
         should_error = "decycle: `Plain` is announced without its impls",
-        should_error = "announce the type in a `#[decycle(full_resolve)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`",
+        should_error = "announce the type in a `#[decycle(flatten_bounds)]` module, which adds its impls to the announcement; or give the traits rules for it with `decycle::rules(..)` and drop it from `#[decycle] use`",
         should_spanned = "Plain"
     )]
     mod type_without_impls {
@@ -4721,7 +4722,7 @@ mod full_resolve {
         #[decycle::announce::announce(announce = ::decycle::announce)]
         pub struct Plain<T>(pub T);
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             use super::{Count, Plain};
@@ -4744,14 +4745,14 @@ mod full_resolve {
     #[subcrate(
         ::decycle,
         error_count = 1,
-        should_error = "decycle: `#[decycle] use` in a `#[decycle(full_resolve)]` module brings in a trait, or a struct, enum or union announced by such a module, and `Alias` is neither",
+        should_error = "decycle: `#[decycle] use` in a `#[decycle(flatten_bounds)]` module brings in a trait, or a struct, enum or union announced by such a module, and `Alias` is neither",
         should_spanned = "Alias"
     )]
     mod use_not_a_trait_or_type {
         #[decycle::announce::announce(announce = ::decycle::announce)]
         pub type Alias = u8;
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod m {
             #[decycle]
             use super::Alias;
@@ -4771,7 +4772,7 @@ mod full_resolve {
         ::decycle,
         error_count = 1,
         should_error = "decycle: `Helper`, in the impls announced with `Data`, is a relative path, which resolves only in the module that announces them: this module cannot follow it",
-        should_error = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(full_resolve)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths",
+        should_error = "write it by its absolute path in the impls (`::core::fmt::Debug`, `crate::m::Helper`), or give the `#[decycle(flatten_bounds)]` module that announces them `module = crate::path::to::module`, which writes its own types and traits by their absolute paths",
         should_spanned = "Data"
     )]
     mod relative_announced_path {
@@ -4780,7 +4781,7 @@ mod full_resolve {
             fn count(&self) -> usize;
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub mod data {
             #[decycle]
             use super::Count;
@@ -4807,7 +4808,7 @@ mod full_resolve {
             }
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod user {
             #[decycle]
             use super::data::Data;
@@ -4843,7 +4844,7 @@ mod full_resolve {
             fn tagged(&self) -> usize;
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         pub mod data {
             #[decycle]
             use super::Tagged;
@@ -4863,7 +4864,7 @@ mod full_resolve {
             }
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod user {
             #[decycle]
             use super::data::Data;
@@ -4901,7 +4902,7 @@ mod full_resolve {
             fn size(&self) -> usize;
         }
 
-        #[decycle::decycle(full_resolve, module = crate::trees)]
+        #[decycle::decycle(flatten_bounds, module = crate::trees)]
         pub mod trees {
             #[decycle]
             use super::Size;
@@ -4917,7 +4918,7 @@ mod full_resolve {
             }
         }
 
-        #[decycle::decycle(full_resolve)]
+        #[decycle::decycle(flatten_bounds)]
         mod user {
             #[decycle]
             use super::trees::Tree;

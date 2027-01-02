@@ -191,8 +191,9 @@ fn expand(
             .iter()
             .filter_map(|t| syn::parse_str(t).ok())
             .collect();
+        let own_types = crate::ranked::opt_out::ModuleTypes::of(brace_items, &routed, scope);
         for item in brace_items.iter_mut() {
-            *item = crate::ranked::opt_out::quiet(item.clone(), &routed);
+            *item = crate::ranked::opt_out::quiet(item.clone(), &routed, &own_types);
         }
         let err = e.to_compile_error();
         let module = as_written(module, scope);

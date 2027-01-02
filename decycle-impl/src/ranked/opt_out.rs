@@ -42,16 +42,18 @@
 //! One error per such bound, at the type as written, naming the cycle by the module's types
 //! (`A` → `C` → `A`), with the bare spelling as the fix. The module is then emitted without the
 //! engine. Its impls would overflow on their own cycles, so `quiet` drops the global bounds of the
-//! `#[decycle]` traits: the impls hold unconditionally, the bodies still type-check, and the new
-//! errors stand alone.
+//! `#[decycle]` traits on the module's types: the impls hold unconditionally, the bodies still
+//! type-check, and the new errors stand alone. The ranked engine emits the same fallback after any
+//! other error of its own, and the structural engine after its supertrait error.
 
 use crate::module_path::ModuleScope;
 use crate::names::bare_ident;
 use crate::unify::{Names, Params};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use syn::visit::Visit;
 use syn::{
-    Attribute, Ident, Item, ItemImpl, Path, TraitBound, TraitBoundModifier, Type, TypeParamBound,
-    TypePath, WherePredicate,
+    Attribute, Ident, Item, ItemImpl, Path, PathArguments, TraitBound, TraitBoundModifier, Type,
+    TypeParamBound, TypePath, WherePredicate,
 };
 
 /// An opt-out bound on a cycle, as `opt_out_cycles` reports it.
@@ -353,13 +355,85 @@ fn report(
     }
 }
 
-/// `item` for the fallback emitted after the errors: each `where` predicate that names no generic
-/// parameter of the impl (nor `Self`) loses its bounds on the traits in `routed`.
+/// The module's own types, as the fallback (`quiet`) tells them from other types.
+pub(crate) struct ModuleTypes<'s> {
+    /// The types declared in the module (struct, enum, union, type alias) and the self types of its
+    /// impls of the routed traits without type parameters (`impl Tr for u8`), by their bare names.
+    /// A generic impl (`impl<T: Tr> Tr for Box<T>`) forwards to its parameter, which a bound on
+    /// the module's types names.
+    names: HashSet<String>,
+    /// Under `module = path`, a path to a type declared in the module (`crate::m::C`) names it too.
+    scope: Option<&'s ModuleScope>,
+}
+
+impl<'s> ModuleTypes<'s> {
+    /// The own types of a module with `items`, whose routed traits are `routed`. A type a macro
+    /// declares is not seen.
+    pub(crate) fn of(
+        items: &[Item],
+        routed: &HashSet<Ident>,
+        scope: Option<&'s ModuleScope>,
+    ) -> Self {
+        let names = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Struct(it) => Some(it.ident.clone()),
+                Item::Enum(it) => Some(it.ident.clone()),
+                Item::Union(it) => Some(it.ident.clone()),
+                Item::Type(it) => Some(it.ident.clone()),
+                Item::Impl(im)
+                    if impls_routed(im, routed) && im.generics.type_params().next().is_none() =>
+                {
+                    crate::names::local_type_head_ident(&im.self_ty)
+                }
+                _ => None,
+            })
+            .map(|ident| crate::helper::unraw(&ident))
+            .collect();
+        ModuleTypes { names, scope }
+    }
+
+    /// Whether `ty` names one of the module's types anywhere in it: `B`, `self::B`, `Box<B>`, or
+    /// `crate::m::B` under `module = crate::m`.
+    fn named_in(&self, ty: &Type) -> bool {
+        struct Find<'a, 's> {
+            types: &'a ModuleTypes<'s>,
+            found: bool,
+        }
+        impl<'ast> Visit<'ast> for Find<'_, '_> {
+            fn visit_type_path(&mut self, tp: &'ast TypePath) {
+                self.found |= tp.qself.is_none() && self.types.names(&tp.path);
+                syn::visit::visit_type_path(self, tp);
+            }
+        }
+        let mut find = Find {
+            types: self,
+            found: false,
+        };
+        find.visit_type(ty);
+        find.found
+    }
+
+    fn names(&self, path: &Path) -> bool {
+        bare_ident(path).is_some_and(|ident| self.names.contains(&crate::helper::unraw(ident)))
+            || self
+                .scope
+                .is_some_and(|scope| scope.declared_type_by_path(path).is_some())
+    }
+}
+
+/// `item` for the fallback emitted after an error, with the module's spelling (before
+/// `ModuleScope::qualify_item`). Each `where` predicate that names no generic parameter of the
+/// impl (nor `Self`), and whose type names one of the module's types (`types`), loses its bounds on
+/// the traits in `routed`.
 ///
 /// rustc proves such a global predicate where it is written, so on a cycle each one is an E0275
 /// of its own. Without them the impls hold unconditionally, which is all the bodies need. Bounds
-/// on generic parameters, which bodies rely on, stay.
-pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
+/// on generic parameters, which bodies rely on, stay. So do bounds on other types
+/// (`crate::other::Leaf: Tr`, `u8: Tr`) and bounds with parenthesized arguments (`Tr(u8)`). They
+/// take no part in a cycle of the module's impls, and rustc's errors on them are real: a misspelt
+/// type, or a type that does not implement the trait.
+pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>, types: &ModuleTypes<'_>) -> Item {
     let Item::Impl(im) = &mut item else {
         return item;
     };
@@ -373,7 +447,7 @@ pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
         let names = Names::of_predicate(&pred);
         let global = !names.idents.contains("Self") && !params.mentioned_by(&names);
         if let WherePredicate::Type(pt) = &mut pred {
-            if global && pt.lifetimes.is_none() {
+            if global && pt.lifetimes.is_none() && types.named_in(&pt.bounded_ty) {
                 let bounds = std::mem::take(&mut pt.bounds);
                 pt.bounds = bounds
                     .into_iter()
@@ -392,11 +466,24 @@ pub(crate) fn quiet(mut item: Item, routed: &HashSet<Ident>) -> Item {
     item
 }
 
-/// Whether a bound names a routed trait by its last segment, in any spelling. The fallback drops
-/// a path-spelled opt-out (`crate::m::Loop`) too.
+/// Whether `im` implements a routed trait, by the trait's last segment.
+fn impls_routed(im: &ItemImpl, routed: &HashSet<Ident>) -> bool {
+    im.trait_.as_ref().is_some_and(|(_, path, _)| {
+        path.segments
+            .last()
+            .is_some_and(|seg| routed.contains(&seg.ident))
+    })
+}
+
+/// Whether a bound names a routed trait by its last segment, in any spelling, without
+/// parenthesized arguments. The fallback drops a path-spelled opt-out (`crate::m::Loop`) too.
 fn names_routed(bound: &TypeParamBound, routed: &HashSet<Ident>) -> bool {
-    matches!(bound, TypeParamBound::Trait(TraitBound { path, .. })
-        if path.segments.last().is_some_and(|seg| routed.contains(&seg.ident)))
+    let TypeParamBound::Trait(TraitBound { path, .. }) = bound else {
+        return false;
+    };
+    path.segments.last().is_some_and(|seg| {
+        routed.contains(&seg.ident) && !matches!(seg.arguments, PathArguments::Parenthesized(_))
+    })
 }
 
 #[cfg(test)]

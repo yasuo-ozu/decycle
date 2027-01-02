@@ -101,7 +101,28 @@ impl ModuleScope {
     /// Segments compare by name (`$crate` as `crate`, `r#X` as `X`). This only proves something
     /// together with `path_check`, which rejects a wrong module path.
     pub(crate) fn own_type_by_path(&self, path: &Path) -> Option<String> {
-        if path.segments.iter().any(|seg| !seg.arguments.is_none()) {
+        let last = path.segments.last()?;
+        self.own_by_path(path)
+            .filter(|name| last.arguments.is_none() && self.nominal.contains(name))
+    }
+
+    /// Like `own_type_by_path`, for any type or trait declared in the module (a type alias too),
+    /// and with arguments allowed on the last segment (`crate::m::Wrap<u8>`).
+    pub(crate) fn declared_type_by_path(&self, path: &Path) -> Option<String> {
+        self.own_by_path(path)
+            .filter(|name| self.declared.contains(name))
+    }
+
+    /// The name of `path`'s last segment, when the segments before it spell the module's path and
+    /// carry no arguments.
+    fn own_by_path(&self, path: &Path) -> Option<String> {
+        if path
+            .segments
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|seg| !seg.arguments.is_none())
+        {
             return None;
         }
         let module: Vec<String> = self
@@ -125,7 +146,7 @@ impl ModuleScope {
             _ => written,
         };
         let (name, prefix) = resolved.split_last()?;
-        (prefix == module.as_slice() && self.nominal.contains(name)).then(|| name.clone())
+        (prefix == module.as_slice()).then(|| name.clone())
     }
 
     /// Whether bare `ident` names a struct, enum or union declared directly in the module.

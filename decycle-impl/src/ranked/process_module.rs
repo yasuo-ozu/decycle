@@ -657,12 +657,13 @@ fn process_module_inner(
         .chain(traits.iter().map(|ItemTrait { ident, .. }| ident.clone()))
         .collect();
     // The fallback for any abort below: the module with its markers taken, and without the routed
-    // traits' global bounds (`crate::ranked::opt_out::quiet`). So the impls do not overflow, and
-    // the reported error stands alone.
+    // traits' global bounds on its own types (`crate::ranked::opt_out::quiet`). So the impls do not
+    // overflow, and the reported error stands alone, with rustc's errors on other types.
+    let own_types = crate::ranked::opt_out::ModuleTypes::of(contents, &all_traits, scope.as_ref());
     proc_macro_error::set_dummy(quote! {
         #{&module.vis} #{&module.unsafety} mod #{&module.ident} {
             #(for content in contents.iter()) {
-                #{crate::ranked::opt_out::quiet(qualify(content), &all_traits)}
+                #{qualify(&crate::ranked::opt_out::quiet(content.clone(), &all_traits, &own_types))}
             }
             #path_check
         }

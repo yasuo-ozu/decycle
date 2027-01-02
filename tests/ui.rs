@@ -1884,6 +1884,69 @@ mod signatures {
         fn main() {}
     }
 
+    // After an error of the engine, the module is emitted without the bounds of its `#[decycle]`
+    // traits on its own types: a member (`B`), a wrapper of one (`Box<A>`), and a type the module
+    // implements the trait for (`u16`). So rustc does not overflow. A bound on any other type stays,
+    // and rustc reports that it does not hold.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: `#[track_caller]` on method `n` in an unbounded #[decycle] cycle is not supported — the re-entry fn-pointer indirection loses the caller location past the recursion floor",
+        should_error = "the trait bound `u8: Tr` is not satisfied",
+        should_error = "the trait bound `other::Stmt: Tr` is not satisfied",
+        should_not_error = "overflow evaluating the requirement",
+        error_count = 3
+    )]
+    mod ranked_error_keeps_bounds_on_other_types {
+        pub mod other {
+            pub struct Stmt;
+        }
+
+        #[decycle::decycle]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn n(&self) -> usize;
+            }
+            pub struct A;
+            pub struct B;
+            impl Tr for A
+            where
+                B: Tr,
+                u16: Tr,
+                u8: Tr,
+                crate::other::Stmt: Tr,
+            {
+                #[track_caller]
+                fn n(&self) -> usize {
+                    1
+                }
+            }
+            impl Tr for B
+            where
+                Box<A>: Tr,
+            {
+                fn n(&self) -> usize {
+                    1
+                }
+            }
+            impl Tr for u16
+            where
+                A: Tr,
+            {
+                fn n(&self) -> usize {
+                    1
+                }
+            }
+            impl<T: Tr> Tr for Box<T> {
+                fn n(&self) -> usize {
+                    (**self).n()
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
     // Without this check the dispatch would `transmute_copy` an unpolled future: silent UB when its
     // size happens to match the return type's.
     #[subcrate(
@@ -2230,12 +2293,16 @@ mod signatures {
 
     // The ranked path has no room for the rank argument next to `(usize) -> usize`. The rank used
     // to be dropped silently, which gave a broken `CbRanked<(usize,), Output = usize>` and
-    // confusing errors.
+    // confusing errors. The fallback keeps the parenthesized bound, so rustc's own errors on it
+    // follow, but not an overflow.
     #[subcrate(
         ::decycle,
         should_error = "unsupported parenthesized generic arguments on a #[decycle] trait",
-        should_spanned = "(usize) -> usize",
-        error_count = 1
+        should_error = "parenthetical notation is only stable when used with `Fn`-family traits",
+        should_error = "trait takes 0 generic arguments but 1 generic argument was supplied",
+        should_error = "associated type `Output` not found for `Cb`",
+        should_not_error = "overflow evaluating the requirement",
+        should_spanned = "(usize) -> usize"
     )]
     mod fn_sugar_bound {
         #[decycle::decycle]
@@ -3512,14 +3579,16 @@ mod opt_out {
     // The `self::` twin of `peel_foreign_last_segment`. `validate_impl_where_bounds` used to
     // compare only the last path segment, so this bound passed and gave a wall of `TrRanked`
     // errors. A `self::` bound is always taken as cyclic, so this one clear error replaces the
-    // wall.
+    // wall. The fallback keeps the bound, which is not on one of the module's types, so rustc
+    // says that it does not hold.
     #[subcrate(
         ::decycle,
         should_error = "decycle: this cyclic bound's target is not a type the ranked engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through",
         should_error = "use `#[decycle(structural)]` (it forwards a wrapped bound via a blanket `impl<T: Tr> Tr for Box<T>`), spell the trait bare to state the bound as a premise on the original trait, or bound a bare cycle type instead",
+        should_error = "the trait bound `other::Stmt: Tr` is not satisfied",
         should_spanned = "crate::other::Stmt",
         should_not_error = "other::Stmt: TrRanked",
-        error_count = 1
+        error_count = 2
     )]
     mod self_qualified_foreign_last_segment {
         use decycle::decycle;
@@ -3540,6 +3609,44 @@ mod opt_out {
             impl Tr for Stmt
             where
                 crate::other::Stmt: self::Tr,
+            {
+                fn f(&self) -> usize {
+                    1
+                }
+            }
+        }
+
+        fn main() {}
+    }
+
+    // A misspelt type in such a bound. The fallback after the error keeps the bound, so rustc
+    // still says that the type does not exist. It used to drop it, and the error above then
+    // described a type that is not there. The member's own bound is dropped, so no E0275 follows.
+    #[subcrate(
+        ::decycle,
+        should_error = "decycle: this cyclic bound's target is not a type the ranked engine can rank-lower — its head is a container or non-cycle type (e.g. `Box<Stmt>`), so the ranked chain has no floor impl to descend through",
+        should_error = "cannot find type `Stmtt` in module `crate::other`",
+        should_spanned = "crate::other::Stmtt",
+        error_count = 2
+    )]
+    mod self_qualified_misspelt_type {
+        pub mod other {
+            pub struct Stmt;
+        }
+
+        #[decycle::decycle]
+        mod m {
+            #[decycle]
+            pub trait Tr {
+                fn f(&self) -> usize;
+            }
+
+            pub struct Stmt(pub Option<Box<Stmt>>);
+
+            impl Tr for Stmt
+            where
+                crate::other::Stmtt: self::Tr,
+                Stmt: Tr,
             {
                 fn f(&self) -> usize {
                     1

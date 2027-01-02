@@ -23,18 +23,21 @@ Notable changes, following [Keep a Changelog](https://keepachangelog.com/) and
   rejected, now with an error that says why, and to write the impl out or make the call outside the
   module.
 - **Ranked: an error from the engine no longer comes with an `E0275` per cyclic bound.** After an
-  error, the module is emitted without its markers and without the global bounds on its
-  `#[decycle]` traits, as it already was for an opt-out bound that closes a cycle. So rustc does not
-  overflow on the impls. An error found while the markers are read (a glob `#[decycle] use`,
-  arguments on an inner `#[decycle]`) can still be followed by `E0275`.
+  error, the module is emitted without its markers, and without the global bounds of its
+  `#[decycle]` traits on the module's own types (`B: Tr`, `Box<B>: Tr`, or `u8: Tr` when the module
+  implements `Tr` for `u8`), as it already was for an opt-out bound that closes a cycle. So rustc
+  does not overflow on the impls. A bound on another type (`crate::other::Leaf: Tr`) or with
+  parenthesized arguments stays, so rustc's errors on it (a misspelt type, a missing impl) still
+  show. An error found while the markers are read (a glob `#[decycle] use`, arguments on an inner
+  `#[decycle]`) can still be followed by `E0275`.
 - **Structural: a `#[decycle]` supertrait off the cycle is reported by the engine.** With
   `trait Eval: Base`, a type whose `Eval` impl is on a cycle but whose `Base` impl is not (for
   example, when the cycle reaches `Base` only for another type, through a cross-trait bound) failed
   with `E0277` on the engine's twin type (`__TermTerm_..: Base`). Now the engine reports it at the
   `Eval` impl, says why, and suggests the ranked engine, which accepts such a module, or putting
   that `Base` impl on the cycle. The module is then emitted without its markers and without the
-  global bounds on its `#[decycle]` traits, so no `E0275` follows. A supertrait implemented only
-  outside the module still gives `E0277`.
+  global bounds of its `#[decycle]` traits on its own types, so no `E0275` follows. A supertrait
+  implemented only outside the module still gives `E0277`.
 
 ## [0.9.2] — 2027-01-02
 
